@@ -7367,11 +7367,8 @@ async fn get_prs(
         for run in &runs {
             let mut r_plans: Vec<&Plan> = plans.iter().filter(|p| p.run_id == run.id).collect();
             r_plans.sort_by_key(|a| std::cmp::Reverse(a.version));
-            if let Some(ap) = r_plans
-                .iter()
-                .find(|p| p.status == PlanStatus::Active)
-                .or_else(|| r_plans.first())
-            {
+            // Match `FactoryStore::get_active_plan` strictly (`PlanStatus::Active` only — never falling back to superseded plans!).
+            if let Some(ap) = r_plans.iter().find(|p| p.status == PlanStatus::Active) {
                 active_plan_by_run.insert(run.id.clone(), ap.id.clone());
             }
         }
@@ -7462,6 +7459,11 @@ async fn post_poll_single_pr(
     Path(pr_id): Path<String>,
 ) -> ApiResult<Json<PollPrResponse>> {
     validate_safe_id(&pr_id, "pr_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "live PR polling is disabled in daemon demo mode".into(),
+        ));
+    }
     let run_id = {
         let store = state
             .store
@@ -7525,14 +7527,20 @@ async fn post_poll_prs(
     {
         validate_safe_id(rid.trim(), "run_id")?;
     }
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "live PR polling is disabled in daemon demo mode".into(),
+        ));
+    }
     if state.engine.pr_plugin_info().is_none() {
         return Err(ApiError::Conflict(
             "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
         ));
     }
 
-    // Collect open active-plan PRs grouped by run_id so we lock each run cleanly once.
-    let targets: Vec<(String, String)> = {
+    // Group open active-plan PRs strictly by `run_id` so each Run lock is acquired ONCE
+    // and multi-repo PRs sharing a single active `ExternalWait` are polled ONCE (P1 #6)!
+    let targets_by_run: std::collections::BTreeMap<String, Vec<String>> = {
         let store = state
             .store
             .lock()
@@ -7547,16 +7555,13 @@ async fn post_poll_prs(
         for run in &runs {
             let mut r_plans: Vec<&Plan> = plans.iter().filter(|p| p.run_id == run.id).collect();
             r_plans.sort_by_key(|a| std::cmp::Reverse(a.version));
-            if let Some(ap) = r_plans
-                .iter()
-                .find(|p| p.status == PlanStatus::Active)
-                .or_else(|| r_plans.first())
-            {
+            if let Some(ap) = r_plans.iter().find(|p| p.status == PlanStatus::Active) {
                 active_plan_by_run.insert(run.id.clone(), ap.id.clone());
             }
         }
 
-        let mut list = Vec::new();
+        let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         for pr in all_prs {
             if pr.pr_number.is_none()
                 || matches!(
@@ -7587,9 +7592,9 @@ async fn post_poll_prs(
                     continue;
                 }
             }
-            list.push((pr.run_id, pr.id));
+            grouped.entry(pr.run_id).or_default().push(pr.id);
         }
-        list
+        grouped
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -7597,22 +7602,90 @@ async fn post_poll_prs(
     let mut advanced_run_ids = std::collections::BTreeSet::new();
     let mut errors = Vec::new();
 
-    for (run_id, pr_id) in targets {
+    for (run_id, pr_ids) in targets_by_run {
         let run_lock = state.run_lock(&run_id)?;
         let _run_guard = run_lock.lock().await;
-        match state
-            .engine
-            .poll_single_pr_now(&state.store, &pr_id, now_ms)
-            .await
-        {
-            Ok((pr, advanced)) => {
-                if advanced {
-                    advanced_run_ids.insert(run_id);
+
+        let (wait_groups, direct_pr_ids) = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            let advanceable = store.is_run_advanceable(&run_id)?;
+            let pending_waits = if advanceable {
+                store.list_external_waits(Some(&run_id), true)?
+            } else {
+                Vec::new()
+            };
+            let attempts = store.list_stage_attempts(Some(&run_id))?;
+            let mut wait_to_prs: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut direct = Vec::new();
+            for pr_id in pr_ids {
+                let Some(pr) = store.get_change_repo_pr(&pr_id)? else {
+                    continue;
+                };
+                let matched_wait = pending_waits.iter().find(|w| {
+                    attempts.iter().any(|a| {
+                        a.id == w.attempt_id
+                            && a.stage_kind == StageKind::Wait
+                            && a.status == StageAttemptStatus::WaitingForExternal
+                            && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                    })
+                });
+                if let Some(w) = matched_wait {
+                    wait_to_prs.entry(w.id.clone()).or_default().push(pr_id);
+                } else {
+                    direct.push(pr_id);
                 }
-                polled_prs.push(pr);
             }
-            Err(err) => {
-                errors.push(format!("{pr_id}: {err}"));
+            (wait_to_prs, direct)
+        };
+
+        for (wait_id, group_pr_ids) in wait_groups {
+            match state
+                .engine
+                .poll_specific_external_wait_now(&state.store, &run_id, &wait_id, now_ms)
+                .await
+            {
+                Ok(outcome) => {
+                    if matches!(
+                        outcome,
+                        factory_engine::SensorEvaluationOutcome::TransitionTriggered { .. }
+                    ) {
+                        advanced_run_ids.insert(run_id.clone());
+                    }
+                    let store = state
+                        .store
+                        .lock()
+                        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                    for pid in group_pr_ids {
+                        if let Ok(Some(refreshed)) = store.get_change_repo_pr(&pid) {
+                            polled_prs.push(refreshed);
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("{wait_id}: {err}"));
+                }
+            }
+        }
+
+        for pr_id in direct_pr_ids {
+            match state
+                .engine
+                .poll_single_pr_now(&state.store, &pr_id, now_ms)
+                .await
+            {
+                Ok((pr, advanced)) => {
+                    if advanced {
+                        advanced_run_ids.insert(run_id.clone());
+                    }
+                    polled_prs.push(pr);
+                }
+                Err(err) => {
+                    errors.push(format!("{pr_id}: {err}"));
+                }
             }
         }
     }
@@ -7639,6 +7712,11 @@ async fn post_merge_pr(
     payload: Result<Json<MergePrRequest>, JsonRejection>,
 ) -> ApiResult<Json<MergePrResponse>> {
     validate_safe_id(&pr_id, "pr_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "live PR Active Merge is disabled in daemon demo mode".into(),
+        ));
+    }
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     if req.expected_head_sha.trim().is_empty() {
         return Err(ApiError::BadRequest(

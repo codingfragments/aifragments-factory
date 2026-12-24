@@ -719,15 +719,22 @@ function handlePoll(params) {
 		});
 	}
 
-	// Strict check-outcome evaluation (CANCELLED / unrecognized conclusions are NEVER treated as green — P1 #11!)
-	const checks = pr.statusCheckRollup || [];
+	// Strict check-outcome evaluation (missing/non-array rollup or CANCELLED/unrecognized conclusions
+	// are NEVER treated as green — P1 #10 & P1 #11 fail-closed!).
+	const hasRollupArray = Array.isArray(pr.statusCheckRollup);
+	const checks = hasRollupArray ? pr.statusCheckRollup : [];
 	const failedChecks = [];
 	let passedChecksCount = 0;
 	let pendingChecksCount = 0;
 	let pendingChecks = false;
-	let allChecksAcceptable = true;
+	let allChecksAcceptable = hasRollupArray;
 
 	for (const ck of checks) {
+		if (!ck || typeof ck !== 'object') {
+			allChecksAcceptable = false;
+			pendingChecksCount += 1;
+			continue;
+		}
 		const name = ck.name || ck.context || 'check';
 		const status = (ck.status || '').toUpperCase();
 		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
@@ -746,21 +753,27 @@ function handlePoll(params) {
 		}
 	}
 
-	const checksSummary = {
-		passed: passedChecksCount,
-		failed: failedChecks.length,
-		pending: pendingChecksCount,
-		total: checks.length
-	};
+	const checksSummary = hasRollupArray
+		? {
+				passed: passedChecksCount,
+				failed: failedChecks.length,
+				pending: pendingChecksCount,
+				total: checks.length
+			}
+		: null;
 
-	const reviewStatus =
-		pr.reviewDecision === 'APPROVED'
+	const hasReviewDecision = Object.prototype.hasOwnProperty.call(pr, 'reviewDecision');
+	const reviewStatus = !hasReviewDecision
+		? 'unknown'
+		: pr.reviewDecision === 'APPROVED'
 			? 'approved'
 			: pr.reviewDecision === 'CHANGES_REQUESTED'
 				? 'changes_requested'
 				: pr.reviewDecision === 'REVIEW_REQUIRED'
 					? 'review_required'
-					: 'none';
+					: pr.reviewDecision === '' || pr.reviewDecision === null
+						? 'none'
+						: 'unknown';
 
 	if (pr.state === 'OPEN' && failedChecks.length > 0) {
 		events.push({

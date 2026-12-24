@@ -147,6 +147,7 @@ pub struct PrChecksSummary {
 }
 
 /// Vendor-neutral PR review status normalized by external PR plugins (Track 2A).
+/// Defaults to `Unknown` (fail-closed) when a plugin omits or cannot determine review state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -154,8 +155,11 @@ pub enum PrReviewStatus {
     Approved,
     ChangesRequested,
     ReviewRequired,
-    #[default]
+    /// Explicitly verified by the provider that no review rule applies (e.g. solo repo with empty/null `reviewDecision`).
     None,
+    /// Missing or unrecognized provider review evidence — always fails closed.
+    #[default]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

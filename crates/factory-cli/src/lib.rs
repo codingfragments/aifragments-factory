@@ -3266,10 +3266,10 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             entry
                                 .pr
                                 .expected_head_sha
-                                .or(entry.pr.remote_head_sha)
+                                .filter(|s| !s.trim().is_empty())
                                 .ok_or_else(|| {
                                     CliError::Message(format!(
-                                        "PR `{id}` has no recorded head SHA — run `factory pr poll {id}` or pass --expected-head-sha"
+                                        "PR `{id}` has no Factory-authorized expected_head_sha — pass --expected-head-sha only if verified"
                                     ))
                                 })?
                         }

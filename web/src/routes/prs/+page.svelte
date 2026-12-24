@@ -6,7 +6,9 @@
 		countPrBuckets,
 		filterPrRows,
 		groupPrRowsByProject,
+		isConfirmingMergeStillValid,
 		isPrPluginActiveInSnapshot,
+		type PinnedMergeConfirmation,
 		type PrStatusBucket
 	} from '$lib/prs';
 	import type { ChangePrState, MergeMode } from '$lib/generated';
@@ -32,7 +34,9 @@
 	let pollingAll = $state(false);
 	let pollingPrIds = $state<Set<string>>(new Set());
 	let mergingPrIds = $state<Set<string>>(new Set());
-	let confirmingMergePrId = $state<string | null>(null);
+	// P1 #8: Pin the confirmation strictly to `(prId, expectedHeadSha, baseBranch)` so an SSE head
+	// change NEVER silently merges a different commit than the operator inspected!
+	let confirmingMerge = $state<PinnedMergeConfirmation | null>(null);
 	let mergeModeOverride = $state<'' | MergeMode>('');
 	let mergeErrorByPr = $state<Record<string, string>>({});
 
@@ -48,13 +52,14 @@
 	);
 	const projectGroups = $derived(groupPrRowsByProject(visibleRows));
 
-	// SSE-safe guard: automatically close an open merge confirmation if the PR becomes ineligible
+	// SSE-safe guard: automatically invalidate an open merge confirmation if the PR becomes
+	// ineligible OR its expected head / base branch changes (P1 #8)!
 	$effect(() => {
-		const cid = confirmingMergePrId;
-		if (!cid) return;
-		const row = allRows.find((r) => r.pr.id === cid);
-		if (!row || !row.canActiveMerge || !missionStore.canMutate) {
-			confirmingMergePrId = null;
+		const cur = confirmingMerge;
+		if (!cur) return;
+		const row = allRows.find((r) => r.pr.id === cur.prId);
+		if (!isConfirmingMergeStillValid(cur, row, missionStore.canMutate)) {
+			confirmingMerge = null;
 			mergeModeOverride = '';
 		}
 	});
@@ -126,17 +131,19 @@
 		}
 	}
 
-	async function handleConfirmMerge(prId: string) {
+	async function handleConfirmMerge(pinned: PinnedMergeConfirmation) {
+		const prId = pinned.prId;
 		if (mergingPrIds.has(prId) || !missionStore.canMutate) return;
 		const currentRow = allRows.find((r) => r.pr.id === prId);
-		if (!currentRow || !currentRow.canActiveMerge || !currentRow.mergeHeadSha) {
-			if (confirmingMergePrId === prId) {
-				confirmingMergePrId = null;
+		if (!isConfirmingMergeStillValid(pinned, currentRow, missionStore.canMutate)) {
+			if (confirmingMerge?.prId === prId) {
+				confirmingMerge = null;
 				mergeModeOverride = '';
 			}
 			return;
 		}
-		const targetSha = currentRow.mergeHeadSha;
+		// Submit STRICTLY the SHA captured when the operator opened confirmation!
+		const targetSha = pinned.expectedHeadSha;
 		const mode = mergeModeOverride || undefined;
 		const next = new Set(mergingPrIds);
 		next.add(prId);
@@ -145,8 +152,8 @@
 		try {
 			const res = await missionStore.mergePr(prId, targetSha, mode);
 			if (res.ok) {
-				if (confirmingMergePrId === prId) {
-					confirmingMergePrId = null;
+				if (confirmingMerge?.prId === prId && confirmingMerge.expectedHeadSha === targetSha) {
+					confirmingMerge = null;
 					mergeModeOverride = '';
 				}
 			} else {
@@ -407,6 +414,7 @@
 										{#if row.pr.pr_number != null}
 											<button
 												type="button"
+												aria-label={`Poll PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
 												disabled={isPolling || !missionStore.canMutate || !prPluginActive}
 												onclick={() => void handlePollSingle(row.pr.id)}
 												class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-ctp-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
@@ -415,14 +423,24 @@
 											</button>
 										{/if}
 										{#if row.pr.state !== 'merged' && row.pr.state !== 'closed_without_merge'}
+											{@const isConfirmingThis = confirmingMerge?.prId === row.pr.id}
 											<button
 												type="button"
+												aria-label={`Merge ${row.pr.pr_number != null ? `PR #${row.pr.pr_number}` : row.pr.id} in ${row.pr.repo_slug}`}
+												aria-expanded={isConfirmingThis}
 												disabled={!row.canActiveMerge || isMerging || !missionStore.canMutate}
 												title={row.activeMergeBlockedReason ??
 													`Head-SHA-pinned Active Merge (${row.mergeHeadSha?.slice(0, 8)})`}
 												onclick={() => {
-													confirmingMergePrId =
-														confirmingMergePrId === row.pr.id ? null : row.pr.id;
+													if (isConfirmingThis) {
+														confirmingMerge = null;
+													} else if (row.mergeHeadSha) {
+														confirmingMerge = {
+															prId: row.pr.id,
+															expectedHeadSha: row.mergeHeadSha,
+															baseBranch: row.pr.base_branch
+														};
+													}
 													mergeModeOverride = '';
 												}}
 												class="rounded-md px-2.5 py-1 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed {row.canActiveMerge
@@ -461,15 +479,16 @@
 									</div>
 								{/if}
 
-								{#if confirmingMergePrId === row.pr.id && row.canActiveMerge && row.mergeHeadSha && missionStore.canMutate}
+								{#if confirmingMerge && confirmingMerge.prId === row.pr.id && isConfirmingMergeStillValid(confirmingMerge, row, missionStore.canMutate)}
+									{@const pinned = confirmingMerge}
 									<div class="rounded-lg border border-ctp-green/45 bg-ctp-green/10 p-2.5 flex flex-wrap items-center gap-2 text-xs">
 										<span class="font-medium text-ctp-status-green">
 											Merge PR #{row.pr.pr_number} @
-											<code class="font-mono">{row.mergeHeadSha.slice(0, 10)}</code> →
-											<code class="font-mono">{row.pr.base_branch}</code>
+											<code class="font-mono">{pinned.expectedHeadSha.slice(0, 10)}</code> →
+											<code class="font-mono">{pinned.baseBranch}</code>
 										</span>
 										<select
-											aria-label="Merge mode"
+											aria-label={`Merge mode for PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
 											bind:value={mergeModeOverride}
 											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
 										>
@@ -480,8 +499,9 @@
 										</select>
 										<button
 											type="button"
+											aria-label={`Confirm merge of PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
 											disabled={isMerging}
-											onclick={() => void handleConfirmMerge(row.pr.id)}
+											onclick={() => void handleConfirmMerge(pinned)}
 											class="rounded bg-ctp-green/90 hover:bg-ctp-green px-3 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-50"
 										>
 											{isMerging ? 'Merging…' : 'Confirm Merge'}
@@ -489,7 +509,7 @@
 										<button
 											type="button"
 											onclick={() => {
-												confirmingMergePrId = null;
+												confirmingMerge = null;
 												mergeModeOverride = '';
 											}}
 											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"

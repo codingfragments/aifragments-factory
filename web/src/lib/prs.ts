@@ -91,10 +91,9 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 	const activePlanIdByRun = new Map<string, string>();
 	for (const run of snapshot.runs) {
 		const runPlans = (snapshot.plans ?? [])
-			.filter((p) => p.run_id === run.id)
+			.filter((p) => p.run_id === run.id && p.status === 'active')
 			.sort((a, b) => b.version - a.version);
-		const ap = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
-		if (ap) activePlanIdByRun.set(run.id, ap.id);
+		if (runPlans[0]) activePlanIdByRun.set(run.id, runPlans[0].id);
 	}
 
 	const allPrs = snapshot.change_repo_prs ?? [];
@@ -112,6 +111,30 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 		if (att.status === 'paused_for_takeover') {
 			if (att.change_id) pausedChangeIds.add(att.change_id);
 			else pausedRunIds.add(att.run_id);
+		}
+	}
+
+	const attemptsById = new Map(snapshot.stage_attempts.map((a) => [a.id, a]));
+	const pendingGateRunIds = new Set<string>();
+	const pendingGateChangeIds = new Set<string>();
+	for (const g of snapshot.gates) {
+		if (g.status !== 'pending') continue;
+		const att = attemptsById.get(g.attempt_id);
+		if (!att || !att.change_id) pendingGateRunIds.add(g.run_id);
+		else pendingGateChangeIds.add(att.change_id);
+	}
+	const activeNonWaitChangeIds = new Set<string>();
+	for (const att of snapshot.stage_attempts) {
+		if (
+			att.change_id &&
+			att.stage_kind !== 'wait' &&
+			(att.status === 'queued' ||
+				att.status === 'running' ||
+				att.status === 'waiting_for_human' ||
+				att.status === 'needs_intervention' ||
+				att.status === 'paused_for_takeover')
+		) {
+			activeNonWaitChangeIds.add(att.change_id);
 		}
 	}
 
@@ -148,11 +171,20 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 		const change = changeById.get(pr.change_id);
 		const isActivePlan = activePlanIdByRun.get(pr.run_id) === pr.plan_id;
 		const parentPr = findParentPr(pr);
-		const mergeHeadSha = pr.expected_head_sha ?? pr.remote_head_sha ?? null;
+		// P1 #5: Strictly use Factory-authorized `expected_head_sha` (NEVER falling back to unverified `remote_head_sha`)!
+		const mergeHeadSha = pr.expected_head_sha?.trim() || null;
+		const headDrifted =
+			Boolean(mergeHeadSha) &&
+			Boolean(pr.remote_head_sha?.trim()) &&
+			pr.remote_head_sha!.trim() !== mergeHeadSha;
 		const runStatus: RunStatus = run?.status ?? 'cancelled';
 		const changeStatus: ChangeStatus = change?.status ?? 'queued';
-		const isRunTerminal =
-			runStatus === 'completed' || runStatus === 'failed' || runStatus === 'cancelled';
+		const isRunBlocked =
+			runStatus === 'completed' ||
+			runStatus === 'failed' ||
+			runStatus === 'cancelled' ||
+			runStatus === 'needs_intervention' ||
+			runStatus === 'paused';
 
 		let blockedReason: string | null = null;
 		if (!isActivePlan) {
@@ -165,10 +197,16 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 			blockedReason = 'Draft — PR not opened on remote yet';
 		} else if (!prPluginActive) {
 			blockedReason = 'No active PR plugin (--pr-plugin) configured on daemon';
-		} else if (isRunTerminal) {
+		} else if (isRunBlocked) {
 			blockedReason = `Run is ${runStatus}`;
 		} else if (pausedRunIds.has(pr.run_id) || pausedChangeIds.has(pr.change_id)) {
 			blockedReason = 'Blocked by active Human Takeover (hand back first)';
+		} else if (changeStatus !== 'waiting_for_external') {
+			blockedReason = `Change is currently ${changeStatus} (must be in PR review wait)`;
+		} else if (pendingGateRunIds.has(pr.run_id) || pendingGateChangeIds.has(pr.change_id)) {
+			blockedReason = 'Blocked by a pending human gate';
+		} else if (activeNonWaitChangeIds.has(pr.change_id)) {
+			blockedReason = 'An active stage attempt is still in flight for this Change';
 		} else if (pr.restack_state !== 'idle') {
 			blockedReason = `Waiting for restack (${pr.restack_state})`;
 		} else if (pr.parent_change_id && parentPr?.state !== 'merged') {
@@ -177,7 +215,9 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 		} else if (repo && pr.base_branch !== repo.default_branch) {
 			blockedReason = `Base branch is ${pr.base_branch} (expected ${repo.default_branch})`;
 		} else if (!mergeHeadSha) {
-			blockedReason = 'Missing head commit SHA — Poll Now first';
+			blockedReason = 'Missing Factory expected_head_sha — cannot pin merge safely';
+		} else if (headDrifted) {
+			blockedReason = 'Remote head SHA drifted from Factory expected head — verify new commits first';
 		} else if (pr.state === 'changes_requested') {
 			blockedReason = 'Blocked by CHANGES_REQUESTED review';
 		} else if (pr.state === 'checks_failed') {
@@ -352,4 +392,28 @@ export function groupPrRowsByProject(rows: PrRegistryRow[]): PrProjectGroup[] {
 	}
 
 	return groups;
+}
+
+export interface PinnedMergeConfirmation {
+	prId: string;
+	expectedHeadSha: string;
+	baseBranch: string;
+}
+
+/**
+ * Verify that an inline Active Merge confirmation panel is STILL pinned to the exact PR,
+ * `expectedHeadSha`, and `baseBranch` the operator opened it for (Track 2A P1 #8).
+ */
+export function isConfirmingMergeStillValid(
+	confirming: PinnedMergeConfirmation | null,
+	row: PrRegistryRow | undefined,
+	canMutate: boolean
+): boolean {
+	if (!confirming || !row || !canMutate) return false;
+	return (
+		row.pr.id === confirming.prId &&
+		row.canActiveMerge &&
+		row.mergeHeadSha === confirming.expectedHeadSha &&
+		row.pr.base_branch === confirming.baseBranch
+	);
 }

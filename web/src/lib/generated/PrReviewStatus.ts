@@ -2,5 +2,6 @@
 
 /**
  * Vendor-neutral PR review status normalized by external PR plugins (Track 2A).
+ * Defaults to `Unknown` (fail-closed) when a plugin omits or cannot determine review state.
  */
-export type PrReviewStatus = "approved" | "changes_requested" | "review_required" | "none";
+export type PrReviewStatus = "approved" | "changes_requested" | "review_required" | "none" | "unknown";

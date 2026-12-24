@@ -89,6 +89,7 @@ struct MockPrState {
     checks_summary: PrChecksSummary,
     review_status: PrReviewStatus,
     poll_calls: u32,
+    fail_next_poll: bool,
     recorded_merge_modes: Vec<MergeMode>,
 }
 
@@ -107,6 +108,14 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
     async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
         let mut st = self.state.lock().unwrap();
         st.poll_calls += 1;
+        if st.fail_next_poll {
+            st.fail_next_poll = false;
+            return Err(factory_plugins::PluginError::RpcError {
+                plugin_id: "github-pr-test".into(),
+                code: -32000,
+                message: "simulated GitHub API timeout".into(),
+            });
+        }
         let approved_and_green =
             st.checks_green && matches!(st.review_status, PrReviewStatus::Approved);
         let events = if st.state == ChangePrState::Merged {
@@ -233,6 +242,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         },
         review_status: PrReviewStatus::None, // Solo repo: no required-review rule!
         poll_calls: 0,
+        fail_next_poll: false,
         recorded_merge_modes: vec![],
     }));
     let pr_plugin: Arc<dyn PrSensorPlugin> = Arc::new(ProgrammablePrPlugin {
@@ -360,7 +370,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         implicit: false,
         status: PlanStatus::Active,
         summary: "active plan".into(),
-        plan_yaml: "".into(),
+        plan_yaml: "plan_version: 2\nsummary: active plan\nchanges:\n  - id: ch-1\n    slug: parent-change\n    title: Parent Change\n    target_repos: [api]\n  - id: ch-2\n    slug: child-change\n    title: Stacked Child Change\n    target_repos: [api]\n    depends_on: [ch-1]\n".into(),
         delivery_override_json: None,
         created_at_ms: now_ms,
         approved_at_ms: Some(now_ms),
@@ -601,15 +611,206 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // 4. Guardrail: Head SHA drift returns 409 Conflict!
+    // 4. Guardrail: Live remote head SHA drift returns 409 Conflict, refreshes remote_head_sha,
+    //    and preserves `cursor_json` untouched (P1 #7)!
+    let cursor_before_preflight = app_state
+        .store
+        .lock()
+        .unwrap()
+        .get_change_repo_pr("pr-101")
+        .unwrap()
+        .unwrap()
+        .cursor_json;
+    mock_state.lock().unwrap().head_sha = "sha-remote-unexpected-push".into();
     let (st, _) = send_json(
         &app,
         "POST",
         "/api/prs/pr-101/merge",
-        Some(serde_json::json!({ "expected_head_sha": "sha-wrong-old" })),
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+    {
+        let refreshed = app_state
+            .store
+            .lock()
+            .unwrap()
+            .get_change_repo_pr("pr-101")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed.remote_head_sha.as_deref(),
+            Some("sha-remote-unexpected-push")
+        );
+        assert_eq!(refreshed.cursor_json, cursor_before_preflight);
+    }
+    mock_state.lock().unwrap().head_sha = "sha-head-101".into();
+
+    // 4b. Guardrail: Missing persisted `expected_head_sha` fails closed (409 — P1 #5)!
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut no_expected = s.get_change_repo_pr("pr-101").unwrap().unwrap();
+        no_expected.expected_head_sha = None;
+        s.upsert_change_repo_pr(&no_expected).unwrap();
+    }
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut restore = s.get_change_repo_pr("pr-101").unwrap().unwrap();
+        restore.expected_head_sha = Some("sha-head-101".into());
+        s.upsert_change_repo_pr(&restore).unwrap();
+    }
+
+    // 4c. Guardrail: Invalid external merge of stacked child PR #102 into feature branch `feat/ch1`
+    //     on direct Poll Now MUST NOT mark PR #102 Merged (P0 #1)!
+    {
+        let mut st_guard = mock_state.lock().unwrap();
+        st_guard.state = ChangePrState::Merged;
+        st_guard.base_branch = "feat/ch1".into();
+        st_guard.head_sha = "sha-head-102".into();
+    }
+    let (st, _) = send_json(&app, "POST", "/api/prs/pr-102/poll", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(
+        app_state
+            .store
+            .lock()
+            .unwrap()
+            .get_change_repo_pr("pr-102")
+            .unwrap()
+            .unwrap()
+            .state,
+        ChangePrState::Merged
+    );
+    {
+        let mut st_guard = mock_state.lock().unwrap();
+        st_guard.state = ChangePrState::Open;
+        st_guard.base_branch = "main".into();
+        st_guard.head_sha = "sha-head-101".into();
+    }
+
+    // 4d. Guardrail: Forced poll failure propagates HTTP 500 (never silent 200 ok:true) and records `last_poll_error` (P1 #6)!
+    mock_state.lock().unwrap().fail_next_poll = true;
+    let (st, _) = send_json(&app, "POST", "/api/prs/pr-101/poll", None).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        app_state
+            .store
+            .lock()
+            .unwrap()
+            .get_change_repo_pr("pr-101")
+            .unwrap()
+            .unwrap()
+            .last_poll_error
+            .is_some()
+    );
+
+    // 4e. Guardrail: Change back in `Running` (`implement`) rejects Active Merge (409 — P0 #2)!
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut ch_running = s
+            .list_changes(Some(&run.id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-1")
+            .unwrap();
+        ch_running.status = ChangeStatus::Running;
+        s.upsert_change(&ch_running).unwrap();
+    }
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut ch_back = s
+            .list_changes(Some(&run.id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-1")
+            .unwrap();
+        ch_back.status = ChangeStatus::WaitingForExternal;
+        s.upsert_change(&ch_back).unwrap();
+    }
+
+    // 4f. Guardrail: `PrReviewStatus::Unknown` fails closed on Active Merge (409 — P1 #10)!
+    mock_state.lock().unwrap().review_status = PrReviewStatus::Unknown;
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    mock_state.lock().unwrap().review_status = PrReviewStatus::None;
+
+    // 4g. Guardrail: Remote-node ownership mismatch rejects Poll & Merge BEFORE calling plugin (409 — P0 #4)!
+    let calls_before_remote = mock_state.lock().unwrap().poll_calls;
+    {
+        let s = app_state.store.lock().unwrap();
+        s.upsert_node(&Node {
+            id: NodeId("remote-ssh-1".into()),
+            label: "Remote SSH".into(),
+            transport_kind: TransportKind::Ssh,
+            mux_kind: MuxKind::Rex,
+            ssh_host: Some("devbox".into()),
+            work_root: "/remote/work".into(),
+            projects_root: None,
+            max_concurrent_stages: None,
+            provided_harnesses: vec![],
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: now_ms,
+            },
+        })
+        .unwrap();
+        let mut r_remote = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run.id)
+            .unwrap();
+        r_remote.node_id = NodeId("remote-ssh-1".into());
+        s.upsert_run(&r_remote).unwrap();
+    }
+    let (st_p, _) = send_json(&app, "POST", "/api/prs/pr-101/poll", None).await;
+    let (st_m, _) = send_json(
+        &app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st_p, StatusCode::CONFLICT);
+    assert_eq!(st_m, StatusCode::CONFLICT);
+    assert_eq!(mock_state.lock().unwrap().poll_calls, calls_before_remote);
+    {
+        let s = app_state.store.lock().unwrap();
+        let mut r_local = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run.id)
+            .unwrap();
+        r_local.node_id = NodeId::local();
+        s.upsert_run(&r_local).unwrap();
+    }
 
     // 5. Guardrail: Failing CI checks return 409 Conflict!
     mock_state.lock().unwrap().checks_green = false;
@@ -691,4 +892,49 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         mock_state.lock().unwrap().recorded_merge_modes,
         vec![MergeMode::Rebase]
     );
+
+    // Verify durable SQLite state: ExternalWait consumed, Change 1 Merged, PR #101 Merged!
+    {
+        let s = app_state.store.lock().unwrap();
+        let wait_after = s
+            .list_external_waits(Some(&run.id), false)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == "wait-1")
+            .unwrap();
+        assert_eq!(wait_after.status, ExternalWaitStatus::Resolved);
+        assert!(wait_after.consumed_at_ms.is_some());
+        let ch1_after = s
+            .list_changes(Some(&run.id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "ch-1")
+            .unwrap();
+        assert_eq!(ch1_after.status, ChangeStatus::Merged);
+    }
+
+    // 9. Demo-mode isolation: daemon in demo_mode rejects live PR poll & merge with 409 (P2 #3)!
+    let demo_store = FactoryStore::open_in_memory().unwrap();
+    let demo_state = AppState::new_with_pr_plugin(
+        demo_store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(DummyMux),
+        Arc::new(PiHarnessAdapter::new()),
+        tmp.join("demo-work"),
+        true,
+        Some(Arc::new(ProgrammablePrPlugin {
+            state: mock_state.clone(),
+        })),
+    );
+    let demo_app = build_app(demo_state);
+    let (st_dp, _) = send_json(&demo_app, "POST", "/api/prs/pr-101/poll", None).await;
+    let (st_dm, _) = send_json(
+        &demo_app,
+        "POST",
+        "/api/prs/pr-101/merge",
+        Some(serde_json::json!({ "expected_head_sha": "sha-head-101" })),
+    )
+    .await;
+    assert_eq!(st_dp, StatusCode::CONFLICT);
+    assert_eq!(st_dm, StatusCode::CONFLICT);
 }
