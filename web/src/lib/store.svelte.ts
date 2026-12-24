@@ -38,8 +38,12 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
+	MergeMode,
+	MergePrResponse,
 	NodeGroup,
 	PatchRequirementRequest,
+	PollPrRequest,
+	PollPrResponse,
 	Project,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
@@ -931,6 +935,156 @@ export class FactoryMissionStore {
 			const error = err instanceof Error ? err.message : String(err);
 			if (gen !== this.modeGeneration) return { ok: false, error };
 			this.showNotice('error', 'Failed to update requirement', error);
+			return { ok: false, error };
+		}
+	}
+
+	/** Track 2A: Force an on-demand PR poll bypassing watcher backoff (`POST /api/prs/{id}/poll`). */
+	async pollSinglePr(
+		prId: string
+	): Promise<{ ok: true; response: PollPrResponse } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			const pr = (this.snapshot.change_repo_prs ?? []).find((p) => p.id === prId);
+			if (!pr) return { ok: false, error: `PR ${prId} not found.` };
+			pr.last_polled_at_ms = Date.now();
+			pr.last_poll_error = null;
+			pr.updated_at_ms = Date.now();
+			this.showNotice('info', `Polled PR #${pr.pr_number ?? pr.id} (Demo)`);
+			return {
+				ok: true,
+				response: { ok: true, polled_count: 1, advanced_runs: 0, prs: [pr], errors: [] }
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const response = await factoryApi.pollSinglePr(prId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before poll completed.' };
+			}
+			await this.refreshState();
+			this.showNotice(
+				'success',
+				`Polled PR (${response.advanced_runs > 0 ? 'run advanced' : 'up to date'})`
+			);
+			return { ok: true, response };
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen === this.modeGeneration) {
+				await this.refreshState();
+				this.showNotice('error', 'Failed to poll PR', error);
+			}
+			return { ok: false, error };
+		}
+	}
+
+	/** Track 2A: Bulk poll open active-plan PRs (`POST /api/prs/poll`). */
+	async pollAllPrs(
+		req: PollPrRequest = {}
+	): Promise<{ ok: true; response: PollPrResponse } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			const now = Date.now();
+			const open = (this.snapshot.change_repo_prs ?? []).filter(
+				(p) => p.pr_number != null && p.state !== 'merged' && p.state !== 'closed_without_merge'
+			);
+			for (const p of open) {
+				p.last_polled_at_ms = now;
+				p.last_poll_error = null;
+				p.updated_at_ms = now;
+			}
+			this.showNotice('info', `Polled ${open.length} open PR(s) (Demo)`);
+			return {
+				ok: true,
+				response: {
+					ok: true,
+					polled_count: open.length,
+					advanced_runs: 0,
+					prs: open,
+					errors: []
+				}
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const response = await factoryApi.pollPrs(req, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before poll completed.' };
+			}
+			await this.refreshState();
+			this.showNotice(
+				response.errors.length > 0 ? 'warn' : 'success',
+				`Polled ${response.polled_count} PR(s) · ${response.advanced_runs} run(s) advanced`,
+				response.errors.length > 0 ? response.errors.join('; ') : undefined
+			);
+			return { ok: true, response };
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen === this.modeGeneration) {
+				this.showNotice('error', 'Failed to poll PRs', error);
+			}
+			return { ok: false, error };
+		}
+	}
+
+	/** Track 2A: Head-SHA-pinned 1-click Active Merge (`POST /api/prs/{id}/merge`). */
+	async mergePr(
+		prId: string,
+		expectedHeadSha: string,
+		mergeMode?: MergeMode
+	): Promise<{ ok: true; response: MergePrResponse } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			const pr = (this.snapshot.change_repo_prs ?? []).find((p) => p.id === prId);
+			if (!pr) return { ok: false, error: `PR ${prId} not found.` };
+			if (pr.state === 'merged') return { ok: false, error: 'PR is already merged.' };
+			pr.state = 'merged';
+			pr.merge_commit_sha = `demo-merge-${Date.now().toString(16)}`;
+			pr.last_polled_at_ms = Date.now();
+			pr.last_poll_error = null;
+			pr.updated_at_ms = Date.now();
+			this.showNotice('success', `Merged PR #${pr.pr_number ?? pr.id} (Demo)`);
+			return {
+				ok: true,
+				response: {
+					ok: true,
+					pr,
+					change_merged: true,
+					run_advanced: true,
+					restacks_triggered: 0,
+					already_merged_externally: false
+				}
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const response = await factoryApi.mergePr(
+				prId,
+				{
+					expected_head_sha: expectedHeadSha,
+					merge_mode: mergeMode
+				},
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before merge completed.' };
+			}
+			await this.refreshState();
+			this.showNotice(
+				'success',
+				`Merged PR #${response.pr.pr_number ?? response.pr.id}`,
+				response.run_advanced
+					? 'Change merged and workflow advanced.'
+					: 'PR merged.'
+			);
+			return { ok: true, response };
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen === this.modeGeneration) {
+				await this.refreshState();
+				this.showNotice('error', 'Active Merge blocked', error);
+			}
 			return { ok: false, error };
 		}
 	}
@@ -2299,6 +2453,9 @@ export class FactoryMissionStore {
 			if (payload.arch_role !== undefined) cur.arch_role = payload.arch_role.trim();
 			if (payload.in_repo_memory_paths !== undefined) {
 				cur.in_repo_memory_paths = [...payload.in_repo_memory_paths];
+			}
+			if (payload.approval_policy !== undefined) {
+				cur.approval_policy = payload.approval_policy;
 			}
 			list[idx] = cur;
 			this.snapshot.repositories = list;

@@ -124,6 +124,11 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: PluginCommand,
     },
+    /// Inspect factory-created PRs, force on-demand polling, and run head-SHA-pinned Active Merge.
+    Pr {
+        #[command(subcommand)]
+        command: PrCommand,
+    },
     /// Capture, list, promote, and export local SQLite feedback items.
     Feedback {
         #[command(subcommand)]
@@ -625,6 +630,61 @@ pub enum NodeCommand {
 pub enum PluginCommand {
     /// List registered built-in and external plugins.
     List,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliMergeMode {
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl From<CliMergeMode> for MergeMode {
+    fn from(value: CliMergeMode) -> Self {
+        match value {
+            CliMergeMode::Squash => MergeMode::Squash,
+            CliMergeMode::Merge => MergeMode::Merge,
+            CliMergeMode::Rebase => MergeMode::Rebase,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum PrCommand {
+    /// List all factory-created PRs grouped across projects.
+    List {
+        /// Filter to a single project ID.
+        #[arg(long)]
+        project: Option<String>,
+        /// Filter by PR state (`open`, `approved`, `checks_failed`, `changes_requested`, `merged`, `closed_without_merge`, `draft`).
+        #[arg(long)]
+        state: Option<String>,
+        /// Include PRs from superseded historical plans.
+        #[arg(long, default_value_t = false)]
+        include_superseded: bool,
+    },
+    /// Poll one PR or all open active-plan PRs immediately (bypassing watcher poll backoff).
+    Poll {
+        /// Optional specific PR record ID (`pr-...`). Omit to poll all open active-plan PRs.
+        id: Option<String>,
+        /// Restrict bulk poll to a project ID.
+        #[arg(long)]
+        project: Option<String>,
+        /// Restrict bulk poll to a run ID.
+        #[arg(long)]
+        run: Option<String>,
+    },
+    /// Execute a head-SHA-pinned Active Merge for an open PR record.
+    Merge {
+        /// Factory PR record ID (`pr-...`).
+        id: String,
+        /// Explicit expected head commit SHA (defaults to the recorded head SHA from the PR Registry).
+        #[arg(long)]
+        expected_head_sha: Option<String>,
+        /// Optional merge mode override (`squash`, `merge`, `rebase`).
+        #[arg(long, value_enum)]
+        mode: Option<CliMergeMode>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -3117,6 +3177,122 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 p.capabilities.join(", ")
                             );
                         }
+                    }
+                }
+            }
+            Ok(0)
+        }
+        TopCommand::Pr { command } => {
+            let client = FactoryClient::new(&url)?;
+            match command {
+                PrCommand::List {
+                    project,
+                    state,
+                    include_superseded,
+                } => {
+                    let resp = client
+                        .list_prs(project.as_deref(), state.as_deref(), include_superseded)
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else if resp.prs.is_empty() {
+                        println!("No factory PRs match the current filter.");
+                    } else {
+                        for entry in &resp.prs {
+                            let pr_num = entry
+                                .pr
+                                .pr_number
+                                .map(|n| format!("#{n}"))
+                                .unwrap_or_else(|| "—".into());
+                            let title = entry.pr.pr_title.as_deref().unwrap_or(&entry.change_title);
+                            let url_s = entry.pr.pr_url.as_deref().unwrap_or("");
+                            println!(
+                                "{:<24} {:<18} {:<8} {:<16} {}  {}",
+                                entry.pr.id,
+                                entry.project_name,
+                                pr_num,
+                                format!("{:?}", entry.pr.state).to_lowercase(),
+                                title,
+                                url_s
+                            );
+                        }
+                    }
+                }
+                PrCommand::Poll { id, project, run } => {
+                    let resp = if let Some(pr_id) = id {
+                        client.poll_single_pr(&pr_id).await?
+                    } else {
+                        client
+                            .poll_prs(&PollPrRequest {
+                                project_id: project,
+                                run_id: run,
+                            })
+                            .await?
+                    };
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Polled {} PR(s), advanced {} run(s){}",
+                            resp.polled_count,
+                            resp.advanced_runs,
+                            if resp.errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " ({} error(s): {})",
+                                    resp.errors.len(),
+                                    resp.errors.join("; ")
+                                )
+                            }
+                        );
+                    }
+                    if !resp.ok {
+                        return Ok(1);
+                    }
+                }
+                PrCommand::Merge {
+                    id,
+                    expected_head_sha,
+                    mode,
+                } => {
+                    let sha = match expected_head_sha {
+                        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                        _ => {
+                            let listed = client.list_prs(None, None, true).await?;
+                            let entry = listed.prs.into_iter().find(|e| e.pr.id == id).ok_or_else(
+                                || CliError::Message(format!("PR `{id}` not found in registry")),
+                            )?;
+                            entry
+                                .pr
+                                .expected_head_sha
+                                .filter(|s| !s.trim().is_empty())
+                                .ok_or_else(|| {
+                                    CliError::Message(format!(
+                                        "PR `{id}` has no Factory-authorized expected_head_sha — pass --expected-head-sha only if verified"
+                                    ))
+                                })?
+                        }
+                    };
+                    let resp = client
+                        .merge_pr(
+                            &id,
+                            &MergePrRequest {
+                                expected_head_sha: sha,
+                                merge_mode: mode.map(Into::into),
+                            },
+                        )
+                        .await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Merged PR `{}` (change_merged={}, run_advanced={}, restacks_triggered={})",
+                            resp.pr.id,
+                            resp.change_merged,
+                            resp.run_advanced,
+                            resp.restacks_triggered
+                        );
                     }
                 }
             }

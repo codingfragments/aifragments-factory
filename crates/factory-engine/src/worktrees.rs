@@ -1215,6 +1215,7 @@ mod tests {
             default_branch: "main".into(),
             arch_role: "service".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let err_unborn = mgr
             .prepare_workspace(
@@ -1243,6 +1244,7 @@ mod tests {
             default_branch: "main".into(),
             arch_role: "workspace".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let err_master = mgr
             .prepare_workspace(
@@ -1312,6 +1314,7 @@ mod tests {
             default_branch: "main".into(),
             arch_role: "service".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let failing_b_repo = Repository {
             id: "repo-fail-b".into(),
@@ -1323,6 +1326,7 @@ mod tests {
             default_branch: "main".into(),
             arch_role: "service".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let multi_err = mgr
             .prepare_workspace(
@@ -1375,6 +1379,7 @@ mod tests {
                 default_branch: "main".into(),
                 arch_role: "service".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             };
             let hook_err = mgr
                 .prepare_workspace(
@@ -1562,6 +1567,7 @@ mod tests {
                 default_branch: "main".into(),
                 arch_role: "service".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             };
             let flaky_err = mgr
                 .prepare_workspace(

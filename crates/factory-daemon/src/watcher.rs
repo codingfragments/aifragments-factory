@@ -481,15 +481,19 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 ts_ms: now_ms,
             });
         }
-        if let Ok(n) = state
+        if let Ok((n, metadata_updated)) = state
             .engine
-            .poll_external_waits_for_run(&state.store, &run_id, now_ms)
+            .poll_external_waits_for_run_detailed(&state.store, &run_id, now_ms)
             .await
-            && n > 0
+            && (n > 0 || metadata_updated)
         {
             total += n;
             state.broadcast(DaemonSseEvent::StateUpdated {
-                reason: "external_wait_advanced".into(),
+                reason: if n > 0 {
+                    "external_wait_advanced".into()
+                } else {
+                    "pr_metadata_polled".into()
+                },
                 ts_ms: now_ms,
             });
         }
@@ -1850,6 +1854,7 @@ mod tests {
                     default_branch: "main".into(),
                     arch_role: "service".into(),
                     in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
                 }],
             )
             .unwrap();

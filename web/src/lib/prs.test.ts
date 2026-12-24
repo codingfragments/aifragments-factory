@@ -1,0 +1,253 @@
+import { describe, expect, it } from 'vitest';
+import { createStaticDemoSnapshot } from './demo-snapshot';
+import {
+	buildPrRegistryRows,
+	countOpenActivePlanPrs,
+	countPrBuckets,
+	filterPrRows,
+	groupPrRowsByProject,
+	isConfirmingMergeStillValid
+} from './prs';
+
+describe('PR Registry helpers (#32 / Track 2A)', () => {
+	it('groups PRs by project, preserves stacked parent->child ordering, and explains Active Merge blockers', () => {
+		const snap = createStaticDemoSnapshot();
+		snap.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge', 'pr.retarget_base'],
+			status: 'active',
+			message: '/plugins/factory-plugin-github.mjs'
+		});
+
+		// Ensure the demo Change for `pr-gw-sdk` is parked in `waiting_for_external` with no active non-wait attempt
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		sdkChange.status = 'waiting_for_external';
+		snap.stage_attempts = snap.stage_attempts.filter(
+			(a) => !(a.change_id === 'ch-gw-v2-sdk' && a.stage_kind !== 'wait')
+		);
+
+		const rows = buildPrRegistryRows(snap);
+		expect(countOpenActivePlanPrs(snap)).toBe(2);
+
+		const sdkPr = rows.find((r) => r.pr.id === 'pr-gw-sdk')!;
+		expect(sdkPr.isActivePlan).toBe(true);
+		expect(sdkPr.canActiveMerge).toBe(true);
+		expect(sdkPr.activeMergeBlockedReason).toBeNull();
+		expect(sdkPr.stackDepth).toBe(0);
+
+		// P1 #8: Confirm panel stays valid for matching head/base, and immediately invalidates if SSE replaces head or base!
+		const pinned = {
+			prId: sdkPr.pr.id,
+			expectedHeadSha: sdkPr.mergeHeadSha!,
+			baseBranch: sdkPr.pr.base_branch
+		};
+		expect(isConfirmingMergeStillValid(pinned, sdkPr, true)).toBe(true);
+		expect(
+			isConfirmingMergeStillValid(
+				pinned,
+				{ ...sdkPr, mergeHeadSha: 'new-sse-head-sha' },
+				true
+			)
+		).toBe(false);
+		expect(
+			isConfirmingMergeStillValid(
+				pinned,
+				{ ...sdkPr, pr: { ...sdkPr.pr, base_branch: 'develop' } },
+				true
+			)
+		).toBe(false);
+
+		// P1 #6: Consuming or removing the matching `external_wait` immediately invalidates `canActiveMerge` & confirmation!
+		const snapConsumedWait = structuredClone(snap);
+		snapConsumedWait.external_waits[0].consumed_at_ms = Date.now();
+		const sdkConsumedRow = buildPrRegistryRows(snapConsumedWait).find((r) => r.pr.id === 'pr-gw-sdk')!;
+		expect(sdkConsumedRow.canActiveMerge).toBe(false);
+		expect(isConfirmingMergeStillValid(pinned, sdkConsumedRow, true)).toBe(false);
+
+		// P1 #4: A historical recovered `needs_intervention` attempt older than the current wait MUST NOT block Active Merge!
+		const snapRecovered = structuredClone(snap);
+		const waitAtt = snapRecovered.stage_attempts.find((a) => a.id === 'att-gw-sdk-wait-1')!;
+		snapRecovered.stage_attempts.push({
+			...waitAtt,
+			id: 'att-historical-intervention',
+			stage_id: 'implement',
+			stage_kind: 'harness',
+			status: 'needs_intervention',
+			started_at_ms: waitAtt.started_at_ms - 5_000,
+			ended_at_ms: waitAtt.started_at_ms - 3_000
+		});
+		const sdkRecoveredRow = buildPrRegistryRows(snapRecovered).find((r) => r.pr.id === 'pr-gw-sdk')!;
+		expect(sdkRecoveredRow.canActiveMerge).toBe(true);
+
+		const childPr = rows.find((r) => r.pr.id === 'pr-gw-web-sdk')!;
+		expect(childPr.parentPrId).toBe('pr-gw-sdk');
+		expect(childPr.parentPrNumber).toBe(102);
+		expect(childPr.stackDepth).toBe(1);
+		expect(childPr.canActiveMerge).toBe(false);
+
+		const grouped = groupPrRowsByProject(
+			filterPrRows(rows, {
+				projectId: 'all',
+				bucket: 'all',
+				query: '',
+				includeSuperseded: false
+			})
+		);
+		expect(grouped.length).toBe(1);
+		expect(grouped[0].projectId).toBe('proj-atlas');
+		const ids = grouped[0].rows.map((r) => r.pr.id);
+		expect(ids.indexOf('pr-gw-sdk')).toBeLessThan(ids.indexOf('pr-gw-web-sdk'));
+	});
+
+	it('enforces non-empty expected_head_sha, remote head drift block, waiting_for_external stage, takeover, parent order, and strict Active plan status', () => {
+		const snap = createStaticDemoSnapshot();
+		snap.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge'],
+			status: 'active',
+			message: null
+		});
+
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		const webChange = snap.changes.find((c) => c.id === 'ch-gw-v2-web')!;
+		sdkChange.status = 'waiting_for_external';
+		webChange.status = 'waiting_for_external';
+		snap.stage_attempts = snap.stage_attempts.filter(
+			(a) => !(a.change_id === 'ch-gw-v2-sdk' && a.stage_kind !== 'wait')
+		);
+		snap.stage_attempts = snap.stage_attempts.filter(
+			(a) => !(a.change_id === 'ch-gw-v2-web' && a.stage_kind !== 'wait')
+		);
+
+		// Seed a pending wait for `ch-gw-v2-web` too so gate & parent-order checks are exercised cleanly
+		snap.stage_attempts.push({
+			id: 'att-gw-web-wait-1',
+			run_id: 'run-atlas-stacked-v2',
+			change_id: 'ch-gw-v2-web',
+			stage_id: 'pr_review_wait',
+			stage_kind: 'wait',
+			board_column: 'pr_and_merge',
+			stage_label: 'Waiting on PR #103',
+			attempt_no: 1,
+			persona_id: null,
+			harness_id: null,
+			node_id: 'local',
+			status: 'waiting_for_external',
+			mux_handle: null,
+			last_event_offset: 0,
+			verdict: null,
+			outcome_transition: null,
+			transition_reason: null,
+			intervention_reason: undefined,
+			parent_attempt_id: null,
+			started_at_ms: 999_999,
+			ended_at_ms: null
+		});
+		snap.external_waits.push({
+			id: 'wait-gw-web-103',
+			run_id: 'run-atlas-stacked-v2',
+			attempt_id: 'att-gw-web-wait-1',
+			plugin_id: 'github',
+			status: 'pending',
+			sensor_config_json: '{}',
+			created_at_ms: 999_999,
+			resolved_at_ms: null,
+			consumed_at_ms: null
+		});
+
+		// Give stacked child PR a real pr_number & head SHA so parent-order blocker triggers cleanly
+		const child = snap.change_repo_prs.find((p) => p.id === 'pr-gw-web-sdk')!;
+		child.pr_number = 103;
+		child.state = 'open';
+		child.expected_head_sha = 'abc123';
+		child.remote_head_sha = 'abc123';
+
+		// P2 #1: Superseded-only plan must NOT be treated as active!
+		snap.plans.push({
+			id: 'plan-superseded',
+			run_id: 'run-atlas-stacked-v2',
+			version: 1,
+			implicit: false,
+			status: 'superseded',
+			summary: 'old',
+			plan_yaml: '',
+			delivery_override_json: null,
+			created_at_ms: 1,
+			approved_at_ms: null
+		});
+		snap.change_repo_prs.push({
+			...child,
+			id: 'pr-superseded',
+			plan_id: 'plan-superseded',
+			pr_number: 88,
+			parent_change_id: null,
+			state: 'closed_without_merge'
+		});
+
+		// P0 #2: Pending human gate blocks Active Merge on `ch-gw-v2-web` first, then clearing gates exposes parent PR #102 order!
+		let rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-web-sdk')!.activeMergeBlockedReason).toContain(
+			'pending human gate'
+		);
+
+		snap.gates = snap.gates.filter((g) => g.run_id !== 'run-atlas-stacked-v2');
+		rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-web-sdk')!.activeMergeBlockedReason).toContain(
+			'PR #102'
+		);
+
+		const countsDefault = countPrBuckets(rows, {
+			projectId: 'all',
+			query: '',
+			includeSuperseded: false
+		});
+		const countsAll = countPrBuckets(rows, {
+			projectId: 'all',
+			query: '',
+			includeSuperseded: true
+		});
+		expect(countsAll.all).toBe(countsDefault.all + 1);
+		expect(countsDefault.closed).toBe(0);
+
+		// P1 #5: Missing expected_head_sha (even when remote_head_sha exists) MUST block Active Merge!
+		const sdkPrObj = snap.change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		const origExpected = sdkPrObj.expected_head_sha;
+		sdkPrObj.expected_head_sha = null;
+		rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.canActiveMerge).toBe(false);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.mergeHeadSha).toBeNull();
+
+		// P1 #8: Remote head drift relative to expected_head_sha MUST block Active Merge!
+		sdkPrObj.expected_head_sha = origExpected;
+		sdkPrObj.remote_head_sha = 'drifted-remote-sha';
+		rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.canActiveMerge).toBe(false);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.activeMergeBlockedReason).toContain(
+			'drifted'
+		);
+		sdkPrObj.remote_head_sha = origExpected;
+
+		// P0 #2: Change back in `running` (`implement`) MUST block Active Merge!
+		sdkChange.status = 'running';
+		rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.canActiveMerge).toBe(false);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.activeMergeBlockedReason).toContain(
+			'running'
+		);
+		sdkChange.status = 'waiting_for_external';
+
+		// Active takeover blocks merge too
+		const run = snap.runs.find((r) => r.id === 'run-atlas-stacked-v2')!;
+		run.status = 'paused_for_takeover';
+		rows = buildPrRegistryRows(snap);
+		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.activeMergeBlockedReason).toContain(
+			'Human Takeover'
+		);
+	});
+});

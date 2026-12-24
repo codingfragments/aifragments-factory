@@ -1,5 +1,6 @@
 import type {
 	Project,
+	RepoApprovalPolicy,
 	Repository,
 	UpdateProjectRequest,
 	UpdateRepositorySettingsRequest
@@ -21,6 +22,7 @@ export interface RepoSettingsDraft {
 	default_branch: string;
 	arch_role: string;
 	in_repo_memory_paths: string[];
+	approval_policy: RepoApprovalPolicy;
 }
 
 const ALL_FIELDS: ProjectDraftField[] = [
@@ -224,6 +226,9 @@ export function buildDirtyRepoPatch(
 	}
 	if (pathsChanged) {
 		patch.in_repo_memory_paths = draft.in_repo_memory_paths;
+	}
+	if (draft.approval_policy !== (repo.approval_policy ?? 'allow_green_without_review_rule')) {
+		patch.approval_policy = draft.approval_policy;
 	}
 	return patch;
 }

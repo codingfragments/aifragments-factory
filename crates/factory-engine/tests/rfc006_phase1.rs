@@ -224,6 +224,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     default_branch: "main".into(),
                     arch_role: "api".into(),
                     in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
                 },
                 Repository {
                     id: "repo-web".into(),
@@ -235,6 +236,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     default_branch: "main".into(),
                     arch_role: "web".into(),
                     in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
                 },
             ],
         )
@@ -610,6 +612,7 @@ stages:
                 default_branch: "main".into(),
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             }],
             None,
         )
@@ -633,6 +636,7 @@ stages:
                 default_branch: "main".into(),
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             }],
             None,
         )

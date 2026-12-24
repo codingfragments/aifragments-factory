@@ -52,6 +52,10 @@ impl PrSensorPlugin for MockPrPlugin {
             live_base_branch: None,
             live_state: None,
             approved_and_green_for_head_and_base: false,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         })
     }
 
@@ -369,6 +373,10 @@ stages:
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
         updated_at_ms: 1,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     };
     assert!(
         select_ready_changes(
@@ -563,6 +571,10 @@ changes:
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 115,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -588,6 +600,10 @@ changes:
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 115,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         // Wait attempt #1 on ch-2
@@ -648,6 +664,10 @@ changes:
             live_base_branch: Some("main".into()),
             live_state: Some(ChangePrState::Merged),
             approved_and_green_for_head_and_base: true,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         },
     )];
     let res_partial = evaluate_poll_batch_in_store(
@@ -691,6 +711,10 @@ changes:
             live_base_branch: Some("main".into()),
             live_state: Some(ChangePrState::ChecksFailed),
             approved_and_green_for_head_and_base: false,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         },
     )];
     assert_eq!(
@@ -793,6 +817,10 @@ changes:
             live_base_branch: Some("main".into()),
             live_state: Some(ChangePrState::Open),
             approved_and_green_for_head_and_base: false,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         },
     )];
     assert_eq!(
@@ -959,6 +987,10 @@ changes:
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 154,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -984,6 +1016,10 @@ changes:
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 155,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         s.upsert_stage_attempt(&StageAttempt {
@@ -1041,6 +1077,10 @@ changes:
             live_base_branch: Some("feat/parent-unmerged".into()),
             live_state: Some(ChangePrState::Merged),
             approved_and_green_for_head_and_base: true,
+            pr_title: None,
+            checks_summary: None,
+            checks_green: None,
+            review_status: None,
         },
     )];
     let bad_merge_res = evaluate_poll_batch_in_store(
@@ -1442,6 +1482,10 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             state: ChangePrState::Merged,
             cursor_json: "{}".into(),
             updated_at_ms: 1,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -1467,6 +1511,10 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 1,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
         s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -1492,6 +1540,10 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
             updated_at_ms: 1,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
         })
         .unwrap();
     }

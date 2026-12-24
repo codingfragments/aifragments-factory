@@ -212,6 +212,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             default_branch: "main".into(),
             arch_role: "workspace".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let ws = RequirementWorkspace::new(
             "/tmp/w/p1/req1",

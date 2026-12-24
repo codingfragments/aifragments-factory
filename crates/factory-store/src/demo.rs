@@ -436,6 +436,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             default_branch: "main".into(),
             arch_role: "monorepo-core".into(),
             in_repo_memory_paths: vec!["AGENTS.md".into()],
+            approval_policy: Default::default(),
         },
         Repository {
             id: "repo-atlas-api".into(),
@@ -447,6 +448,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             default_branch: "main".into(),
             arch_role: "backend-api".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         },
         Repository {
             id: "repo-atlas-sdk".into(),
@@ -458,6 +460,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             default_branch: "main".into(),
             arch_role: "client-sdk".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         },
         Repository {
             id: "repo-atlas-web".into(),
@@ -469,6 +472,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             default_branch: "main".into(),
             arch_role: "frontend-web".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         },
     ];
 
@@ -1470,6 +1474,10 @@ stages:
         state: ChangePrState::Merged,
         cursor_json: "{}".into(),
         updated_at_ms: BASE_TS + 40_000,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     })?;
     store.upsert_change_repo_pr(&ChangeRepoPr {
         id: "pr-gw-sdk".into(),
@@ -1494,6 +1502,10 @@ stages:
         state: ChangePrState::Open,
         cursor_json: r#"{"poll_interval_secs":90}"#.into(),
         updated_at_ms: BASE_TS + 58_000,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     })?;
     store.upsert_change_repo_pr(&ChangeRepoPr {
         id: "pr-gw-web-sdk".into(),
@@ -1518,6 +1530,10 @@ stages:
         state: ChangePrState::Draft,
         cursor_json: "{}".into(),
         updated_at_ms: BASE_TS + 61_500,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     })?;
 
     for att in [

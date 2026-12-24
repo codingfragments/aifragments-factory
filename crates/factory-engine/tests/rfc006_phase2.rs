@@ -222,6 +222,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         default_branch: "main".into(),
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     };
     let mut ssh_node = Node {
         id: NodeId::from("devbox-linux"),
@@ -367,6 +368,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         default_branch: "main".into(),
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     };
 
     let wt_mgr = WorktreeManager::new(work_root.clone());
@@ -540,6 +542,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             default_branch: "main".into(),
             arch_role: "api".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         }],
     )
     .unwrap();
@@ -663,6 +666,10 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         state: ChangePrState::Merged,
         cursor_json: "{}".into(),
         updated_at_ms: 102,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     })
     .unwrap();
     src.upsert_change_repo_pr(&ChangeRepoPr {
@@ -688,6 +695,10 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         state: ChangePrState::Merged,
         cursor_json: "{}".into(),
         updated_at_ms: 103,
+        pr_title: None,
+        checks_summary: None,
+        last_polled_at_ms: None,
+        last_poll_error: None,
     })
     .unwrap();
     // Completed attempt with verdict Pass (must be marked `consumed_at_ms` on import so recovery ignores it — P0 #3)!
@@ -1067,6 +1078,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             default_branch: "main".into(),
             arch_role: "api".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         }],
     )
     .unwrap();
@@ -1121,6 +1133,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         default_branch: "main".into(),
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
+        approval_policy: Default::default(),
     });
     let mut foreign_req_bundle = cfg_only_bundle.clone();
     foreign_req_bundle.data.requirements.push(Requirement {
@@ -1436,6 +1449,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 default_branch: "main".into(),
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             }],
         )
         .unwrap();

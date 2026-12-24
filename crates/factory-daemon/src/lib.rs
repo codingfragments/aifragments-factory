@@ -833,6 +833,7 @@ mod tests {
             default_branch: "main".into(),
             arch_role: "workspace".into(),
             in_repo_memory_paths: vec![],
+            approval_policy: Default::default(),
         };
         let ws = RequirementWorkspace::new(
             "/work/custom/req-1",
@@ -3936,6 +3937,7 @@ mod tests {
                 default_branch: "main".into(),
                 arch_role: "collision".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             })
             .unwrap();
         let colliding_legacy_prop = MemoryProposal {
@@ -6010,6 +6012,10 @@ changes:
                 state: ChangePrState::Merged,
                 cursor_json: "{}".into(),
                 updated_at_ms: now + 10,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             // Seed coordinator `stack/parent_links` on `ch-s2` as if branched from `ch-s1` before `ch-s1` merged
@@ -6272,6 +6278,10 @@ changes:
                 state: ChangePrState::Merged,
                 cursor_json: "{}".into(),
                 updated_at_ms: now + 30,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -6297,6 +6307,10 @@ changes:
                 state: ChangePrState::Approved,
                 cursor_json: "{}".into(),
                 updated_at_ms: now + 30,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         }
@@ -6991,6 +7005,10 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 state: ChangePrState::Merged,
                 cursor_json: "{}".into(),
                 updated_at_ms: now,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -7016,6 +7034,10 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: now,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -7041,6 +7063,10 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: now,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         }
@@ -7590,6 +7616,10 @@ stages:
                     state: ChangePrState::Approved,
                     cursor_json: "{}".into(),
                     updated_at_ms: mr_now,
+                    pr_title: None,
+                    checks_summary: None,
+                    last_polled_at_ms: None,
+                    last_poll_error: None,
                 })
                 .unwrap();
             }
@@ -8119,6 +8149,10 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                     state: st,
                     cursor_json: "{}".into(),
                     updated_at_ms: now,
+                    pr_title: None,
+                    checks_summary: None,
+                    last_polled_at_ms: None,
+                    last_poll_error: None,
                 })
                 .unwrap();
             }
@@ -9255,6 +9289,10 @@ stages:
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: now,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
         }
@@ -9623,6 +9661,10 @@ if (req.method === 'pr.poll') {{
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: t0,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             s.open_wait_stage_and_external_wait_atomic(
@@ -9968,6 +10010,10 @@ if (req.method === 'pr.poll') {{
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
                 updated_at_ms: ct,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
             })
             .unwrap();
             s.open_wait_stage_and_external_wait_atomic(
@@ -10501,6 +10547,7 @@ if (req.method === 'pr.poll') {{
                 default_branch: "main".into(),
                 arch_role: "service".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             };
             let race_ws = RequirementWorkspace::new(
                 "/tmp/race-repo",
@@ -12379,6 +12426,10 @@ if (req.method === 'pr.poll') {{
                     live_base_branch: Some("main".into()),
                     live_state: Some(ChangePrState::Approved),
                     approved_and_green_for_head_and_base: true,
+                    pr_title: None,
+                    checks_summary: None,
+                    checks_green: None,
+                    review_status: None,
                 })
             }
 
@@ -12842,6 +12893,10 @@ stages:
                         branch_point_sha: None,
                         cursor_json: "{}".into(),
                         updated_at_ms: 100,
+                        pr_title: None,
+                        checks_summary: None,
+                        last_polled_at_ms: None,
+                        last_poll_error: None,
                     })
                     .unwrap();
             }

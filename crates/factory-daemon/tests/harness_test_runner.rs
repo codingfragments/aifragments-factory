@@ -624,6 +624,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 default_branch: "main".into(),
                 arch_role: "app".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             })
             .unwrap();
 
@@ -652,6 +653,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 default_branch: "main".into(),
                 arch_role: "app".into(),
                 in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
             })
             .unwrap();
     }
