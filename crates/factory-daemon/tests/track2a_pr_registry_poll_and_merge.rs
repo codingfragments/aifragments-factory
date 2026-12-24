@@ -805,6 +805,14 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+    // Ordered merge path MUST also fail closed with zero `merge_pr` calls on partial normalized evidence!
+    let ordered_res = app_state
+        .engine
+        .execute_ordered_change_merge(&app_state.store, &run.id, &ch1.id, now_ms)
+        .await
+        .unwrap();
+    assert!(!ordered_res);
+    assert!(mock_state.lock().unwrap().recorded_merge_modes.is_empty());
     {
         let mut st_g = mock_state.lock().unwrap();
         st_g.review_status = Some(PrReviewStatus::None);

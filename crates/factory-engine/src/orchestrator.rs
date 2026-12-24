@@ -4574,12 +4574,19 @@ impl FactoryEngine {
             let Some(live_base) = live.live_base_branch.as_deref() else {
                 return Ok(false);
             };
+            let Some(repo_ref) = repo else {
+                return Ok(false);
+            };
+            // P0 #1a: Apply the exact same fail-closed normalized CI + RepoApprovalPolicy gate on
+            // the fresh pre-mutation poll (legacy aggregate fallback ONLY when both normalized fields are None!).
+            let policy_and_checks_ok =
+                Self::check_active_merge_policy_and_checks(repo_ref, pr_num, &live).is_ok();
             if !pr.is_merge_eligible(
                 parent_state,
                 default_branch,
                 live_base,
                 live_head,
-                live.approved_and_green_for_head_and_base,
+                policy_and_checks_ok,
             ) {
                 return Ok(false);
             }
@@ -4635,9 +4642,6 @@ impl FactoryEngine {
                 .await?;
             // P0 #1b & P0 #5: Shared strict confirmation (rejects whitespace SHAs and revalidates
             // `already_merged_externally` via a fresh poll + RFC-004 §5.2 validator!).
-            let Some(repo_ref) = repo else {
-                return Ok(false);
-            };
             let Ok((confirmed_merge_sha, _)) =
                 Self::confirm_merge_response_and_revalidate_external(
                     plugin.as_ref(),
