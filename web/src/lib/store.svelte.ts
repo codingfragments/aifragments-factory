@@ -31,11 +31,13 @@ import type {
 	JsonValue,
 	LaunchStageRequest,
 	MemoryDoc,
-	Project,
-	Repository,
 	NodeGroup,
+	PatchRequirementRequest,
+	Project,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
+	Repository,
+	Requirement,
 	ResolvedPersona,
 	RunComment,
 	StartHarnessTestRequest,
@@ -795,6 +797,68 @@ export class FactoryMissionStore {
 				String(err)
 			);
 			return false;
+		}
+	}
+
+	async updateRequirement(
+		requirementId: string,
+		patch: PatchRequirementRequest
+	): Promise<Requirement | null> {
+		if (this.staticMode) {
+			const req = this.snapshot.requirements.find((r) => r.id === requirementId);
+			if (!req) return null;
+			if (req.status !== 'queued') {
+				this.showNotice(
+					'error',
+					'Only queued requirements can be edited (Demo)',
+					`Requirement status is ${req.status}`
+				);
+				return null;
+			}
+			if (patch.title !== undefined) req.title = patch.title.trim();
+			if (patch.description !== undefined) req.description = patch.description.trim();
+			if (patch.work_kind !== undefined) req.work_kind = patch.work_kind;
+			if (patch.priority !== undefined) req.priority = patch.priority;
+			if (patch.labels !== undefined) req.labels = [...patch.labels];
+			if (patch.target_repo_ids !== undefined) req.target_repo_ids = [...patch.target_repo_ids];
+			if (patch.preferred_workflow_id !== undefined) {
+				req.preferred_workflow_id = patch.preferred_workflow_id ?? null;
+			}
+			if (patch.preferred_harness_id !== undefined) {
+				req.preferred_harness_id = patch.preferred_harness_id ?? null;
+			}
+			if (patch.archive) {
+				req.status = 'archived';
+			}
+			this.showNotice(
+				'success',
+				patch.archive ? 'Queued requirement archived (Demo)' : 'Requirement updated (Demo)',
+				req.title
+			);
+			return req;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const updated = await factoryApi.patchRequirement(
+				requirementId,
+				patch,
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return null;
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice(
+				'success',
+				patch.archive ? 'Queued requirement archived' : 'Requirement updated',
+				updated.title
+			);
+			return updated;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return null;
+			this.showNotice('error', 'Failed to update requirement', String(err));
+			return null;
 		}
 	}
 

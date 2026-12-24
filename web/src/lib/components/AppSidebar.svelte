@@ -132,8 +132,8 @@
 
 {#snippet expandedNavTree(isMobile: boolean)}
 	<nav aria-label={isMobile ? 'Mobile Factory Navigation' : 'Primary Factory Navigation'} class="flex-1 overflow-y-auto px-2 py-3 space-y-3 text-xs">
-		<!-- Level 1: Swimlane Board -->
-		<div>
+		<!-- Level 1: Swimlane Board + All Runs -->
+		<div class="space-y-0.5">
 			<a
 				href="/"
 				aria-current={currentPath === '/' ? 'page' : undefined}
@@ -144,6 +144,17 @@
 			>
 				<span class="shrink-0 w-4 text-center font-mono text-sm" aria-hidden="true">▦</span>
 				<span class="truncate">Board</span>
+			</a>
+			<a
+				href="/runs"
+				aria-current={currentPath === '/runs' ? 'page' : undefined}
+				onclick={() => isMobile && closeMobile()}
+				class="flex items-center gap-2.5 rounded-md px-2.5 py-2 transition {currentPath === '/runs'
+					? 'bg-ctp-lavender/18 text-ctp-lavender font-semibold border border-ctp-lavender/35'
+					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
+			>
+				<span class="shrink-0 w-4 text-center font-mono text-sm" aria-hidden="true">☰</span>
+				<span class="truncate">All Runs</span>
 				{#if missionStore.snapshot.runs.length > 0}
 					<span class="ml-auto font-mono text-[10px] text-ctp-overlay1">
 						{missionStore.snapshot.runs.length}
@@ -422,6 +433,17 @@
 					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
 			>
 				<span class="font-mono text-sm" aria-hidden="true">▦</span>
+			</a>
+			<a
+				href="/runs"
+				aria-label={`All Runs (${missionStore.snapshot.runs.length})`}
+				aria-current={currentPath === '/runs' ? 'page' : undefined}
+				title={`All Runs (${missionStore.snapshot.runs.length})`}
+				class="w-full flex items-center justify-center rounded-md py-2 transition {currentPath === '/runs'
+					? 'bg-ctp-lavender/18 text-ctp-lavender border border-ctp-lavender/35'
+					: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border border-transparent'}"
+			>
+				<span class="font-mono text-sm" aria-hidden="true">☰</span>
 			</a>
 			<button
 				type="button"

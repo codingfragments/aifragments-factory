@@ -35,7 +35,7 @@ function isTerminalStatus(status: Run['status']): boolean {
  * Mirror `board.ts`'s active-plan PR selection so superseded-plan PR conflicts never surface as
  * stale current attention in the sidebar or Attention Inbox (Track 1B P1 #5).
  */
-function activePlanPrsForRun(snapshot: FactorySnapshot, runId: string): ChangeRepoPr[] {
+export function activePlanPrsForRun(snapshot: FactorySnapshot, runId: string): ChangeRepoPr[] {
 	const runPlans = snapshot.plans
 		.filter((p) => p.run_id === runId)
 		.sort((a, b) => b.version - a.version);

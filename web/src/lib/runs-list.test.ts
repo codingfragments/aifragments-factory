@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest';
+import { createStaticDemoSnapshot } from './demo-snapshot';
+import {
+	buildRunListRows,
+	countRunListStatusBuckets,
+	extractRunQuickCopyTargets,
+	filterAndSortRunRows,
+	type RunListFilterState
+} from './runs-list';
+
+describe('runs-list helpers (Track 1B PR 2)', () => {
+	it('builds enriched rows, filters by status/project/workflow/query, and excludes archived runs from non-archived buckets', () => {
+		const snap = createStaticDemoSnapshot();
+
+		// Mark one terminal run as archived to verify bucket separation
+		const doneRun = snap.runs.find((r) => r.status === 'completed')!;
+		doneRun.archived_at_ms = Date.now() - 10_000;
+
+		const rows = buildRunListRows(snap);
+		const counts = countRunListStatusBuckets(rows, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: ''
+		});
+
+		expect(counts.archived).toBeGreaterThanOrEqual(1);
+		expect(counts.all).toBe(snap.runs.length - counts.archived);
+
+		const archivedOnly = filterAndSortRunRows(rows, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'archived',
+			sort: 'updated_desc'
+		});
+		expect(archivedOnly.some((r) => r.run.id === doneRun.id)).toBe(true);
+
+		const allNonArchived = filterAndSortRunRows(rows, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'all',
+			sort: 'attention_first'
+		});
+		expect(allNonArchived.some((r) => r.run.id === doneRun.id)).toBe(false);
+		// Attention-needing runs must sort ahead of quiet active/terminal runs
+		expect(allNonArchived[0].needsAttention).toBe(true);
+	});
+
+	it('searches across branch names, run IDs, and PR numbers and ignores superseded-plan conflicts', () => {
+		const snap = createStaticDemoSnapshot();
+		const targetRun = snap.runs.find((r) => r.status !== 'completed')!;
+		targetRun.status = 'running';
+		snap.gates = snap.gates.filter((g) => g.run_id !== targetRun.id);
+		snap.plans = (snap.plans ?? []).filter((p) => p.run_id !== targetRun.id);
+		snap.change_repo_prs = (snap.change_repo_prs ?? []).filter((p) => p.run_id !== targetRun.id);
+		targetRun.workspace.repos[0].branch = 'feat/unique-copy-branch-42';
+
+		// Seed a superseded plan with a conflict + clean active plan
+		snap.plans = [
+			...(snap.plans ?? []),
+			{
+				id: 'plan-old',
+				run_id: targetRun.id,
+				version: 1,
+				implicit: false,
+				status: 'superseded',
+				summary: 'old',
+				plan_yaml: '',
+				delivery_override_json: null,
+				created_at_ms: 100,
+				approved_at_ms: null
+			},
+			{
+				id: 'plan-new',
+				run_id: targetRun.id,
+				version: 2,
+				implicit: false,
+				status: 'active',
+				summary: 'new',
+				plan_yaml: '',
+				delivery_override_json: null,
+				created_at_ms: 200,
+				approved_at_ms: null
+			}
+		];
+		snap.change_repo_prs = [
+			...(snap.change_repo_prs ?? []),
+			{
+				id: 'pr-old-conflict',
+				run_id: targetRun.id,
+				plan_id: 'plan-old',
+				change_id: 'ch-old',
+				repo_id: targetRun.workspace.repos[0].repo_id,
+				repo_slug: targetRun.workspace.repos[0].slug,
+				branch: 'feat/superseded-conflict',
+				base_branch: 'main',
+				merge_order: 1,
+				pr_number: 999,
+				pr_url: null,
+				expected_head_sha: null,
+				remote_head_sha: null,
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: null,
+				branch_point_sha: null,
+				restack_state: 'conflict',
+				merge_commit_sha: null,
+				state: 'open',
+				cursor_json: '{}',
+				updated_at_ms: 100
+			},
+			{
+				id: 'pr-active-clean',
+				run_id: targetRun.id,
+				plan_id: 'plan-new',
+				change_id: 'ch-new',
+				repo_id: targetRun.workspace.repos[0].repo_id,
+				repo_slug: targetRun.workspace.repos[0].slug,
+				branch: 'feat/active-pr-branch',
+				base_branch: 'main',
+				merge_order: 1,
+				pr_number: 777,
+				pr_url: 'https://github.com/org/repo/pull/777',
+				expected_head_sha: null,
+				remote_head_sha: null,
+				pre_push_remote_sha: null,
+				pending_push_head_sha: null,
+				parent_change_id: null,
+				branch_point_sha: null,
+				restack_state: 'idle',
+				merge_commit_sha: null,
+				state: 'open',
+				cursor_json: '{}',
+				updated_at_ms: 200
+			}
+		];
+
+		const rows = buildRunListRows(snap);
+		const row = rows.find((r) => r.run.id === targetRun.id)!;
+		// Superseded conflict must NOT mark the run as needing attention!
+		expect(row.activePlanPrs.map((p) => p.id)).toEqual(['pr-active-clean']);
+		expect(row.needsAttention).toBe(false);
+
+		// Quick copy targets prioritize active-plan PR branch, then workspace branches
+		const copy = extractRunQuickCopyTargets(targetRun, row.activePlanPrs);
+		expect(copy.runId).toBe(targetRun.id);
+		expect(copy.branch).toBe('feat/active-pr-branch');
+		expect(copy.extraBranches).toContain('feat/unique-copy-branch-42');
+		expect(copy.worktree).toBe(targetRun.workspace.active_cwd);
+
+		const filter: RunListFilterState = {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '#777',
+			status: 'all',
+			sort: 'updated_desc'
+		};
+		expect(filterAndSortRunRows(rows, filter).map((r) => r.run.id)).toEqual([targetRun.id]);
+	});
+});

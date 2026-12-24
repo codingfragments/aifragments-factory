@@ -6,7 +6,12 @@
 	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
-	import type { Requirement, RequirementWorkKind } from '$lib/generated';
+	import type {
+		PatchRequirementRequest,
+		Requirement,
+		RequirementPriority,
+		RequirementWorkKind
+	} from '$lib/generated';
 	import {
 		getWorkflowDisplayMeta,
 		LEGACY_V1_WORKFLOW_META,
@@ -71,6 +76,102 @@
 
 	function isRunArchived(run: { archived_at_ms?: number | null; requirement_id: string }): boolean {
 		return run.archived_at_ms != null || archivedRequirementIds.has(run.requirement_id);
+	}
+
+	// Track 1B PR 2: Edit Queued Requirement modal on Intake cards
+	let editQueuedReq = $state<Requirement | null>(null);
+	let editReqTitle = $state('');
+	let editReqDesc = $state('');
+	let editReqKind = $state<RequirementWorkKind>('feature');
+	let editReqPriority = $state<RequirementPriority>('normal');
+	let editReqLabels = $state('');
+	let editReqRepoIds = $state<string[]>([]);
+	let editReqWorkflowId = $state('');
+	let editReqHarnessId = $state('');
+	let editReqSaving = $state(false);
+	let editReqError = $state<string | null>(null);
+	let editReqConfirmArchive = $state(false);
+
+	const editReqProjectRepos = $derived(
+		editQueuedReq
+			? missionStore.snapshot.repositories.filter(
+					(r) => r.project_id === editQueuedReq!.project_id
+				)
+			: []
+	);
+
+	function openEditQueuedModal(req: Requirement) {
+		editQueuedReq = req;
+		editReqTitle = req.title;
+		editReqDesc = req.description;
+		editReqKind = req.work_kind;
+		editReqPriority = req.priority;
+		editReqLabels = (req.labels ?? []).join(', ');
+		editReqRepoIds = [...req.target_repo_ids];
+		editReqWorkflowId = req.preferred_workflow_id ?? '';
+		editReqHarnessId = req.preferred_harness_id ?? '';
+		editReqError = null;
+		editReqConfirmArchive = false;
+	}
+
+	function toggleEditQueuedRepo(repoId: string) {
+		if (editReqRepoIds.includes(repoId)) {
+			if (editReqRepoIds.length <= 1) return;
+			editReqRepoIds = editReqRepoIds.filter((id) => id !== repoId);
+		} else {
+			editReqRepoIds = [...editReqRepoIds, repoId];
+		}
+	}
+
+	async function handleSaveEditQueued(ev: SubmitEvent) {
+		ev.preventDefault();
+		if (!editQueuedReq || editReqSaving) return;
+		const trimmedTitle = editReqTitle.trim();
+		if (!trimmedTitle) {
+			editReqError = 'Title is required.';
+			return;
+		}
+		if (editReqRepoIds.length === 0) {
+			editReqError = 'Select at least one target repository.';
+			return;
+		}
+		editReqSaving = true;
+		editReqError = null;
+		try {
+			const labels = editReqLabels
+				.split(',')
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const patch: PatchRequirementRequest = {
+				title: trimmedTitle,
+				description: editReqDesc.trim(),
+				work_kind: editReqKind,
+				priority: editReqPriority,
+				labels,
+				target_repo_ids: [...editReqRepoIds],
+				preferred_workflow_id: editReqWorkflowId.trim() || null,
+				preferred_harness_id: editReqHarnessId.trim() || null
+			};
+			const updated = await missionStore.updateRequirement(editQueuedReq.id, patch);
+			if (updated) {
+				editQueuedReq = null;
+			}
+		} finally {
+			editReqSaving = false;
+		}
+	}
+
+	async function handleArchiveEditQueued() {
+		if (!editQueuedReq || editReqSaving) return;
+		editReqSaving = true;
+		try {
+			const updated = await missionStore.updateRequirement(editQueuedReq.id, { archive: true });
+			if (updated) {
+				editQueuedReq = null;
+			}
+		} finally {
+			editReqSaving = false;
+		}
 	}
 
 	function boardSnapshot() {
@@ -684,15 +785,26 @@
 										{backlogErrors[queued.id]}
 									</div>
 								{/if}
-								{#if !missionStore.staticMode}
-									<button
-										type="button"
-										onclick={() => openStartQueuedModal(queued)}
-										class="w-full rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
-									>
-										Review &amp; Start…
-									</button>
-								{/if}
+								<div class="flex items-center gap-1.5">
+									{#if missionStore.canMutate}
+										<button
+											type="button"
+											onclick={() => openEditQueuedModal(queued)}
+											class="rounded border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+										>
+											Edit
+										</button>
+									{/if}
+									{#if !missionStore.staticMode}
+										<button
+											type="button"
+											onclick={() => openStartQueuedModal(queued)}
+											class="flex-1 rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer"
+										>
+											Review &amp; Start…
+										</button>
+									{/if}
+								</div>
 							</div>
 						{/each}
 
@@ -1503,6 +1615,196 @@
 					>
 						{startingQueuedModal ? 'Starting Pipeline…' : 'Start Pipeline'}
 					</button>
+				</div>
+			</form>
+		</div>
+	</div>
+{/if}
+
+{#if editQueuedReq}
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4"
+		role="dialog"
+		aria-modal="true"
+		aria-label="Edit Queued Requirement"
+	>
+		<div class="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-xl border border-ctp-surface1 bg-ctp-mantle shadow-2xl">
+			<div class="px-5 py-4 border-b border-ctp-surface0 flex items-center justify-between gap-2">
+				<div>
+					<h2 class="text-sm font-semibold text-ctp-text">Edit Queued Requirement</h2>
+					<p class="font-mono text-[10px] text-ctp-overlay1">{editQueuedReq.id}</p>
+				</div>
+				<button
+					type="button"
+					onclick={() => (editQueuedReq = null)}
+					aria-label="Close edit queued requirement modal"
+					class="text-ctp-subtext0 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+
+			<form onsubmit={handleSaveEditQueued} class="p-5 space-y-3 text-xs">
+				{#if editReqError}
+					<div class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red">
+						{editReqError}
+					</div>
+				{/if}
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Title</span>
+					<input
+						type="text"
+						bind:value={editReqTitle}
+						required
+						maxlength="300"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					/>
+				</label>
+
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext0">Description (Markdown)</span>
+					<textarea
+						bind:value={editReqDesc}
+						rows="4"
+						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
+					></textarea>
+				</label>
+
+				<div class="grid sm:grid-cols-3 gap-3">
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Work Kind</span>
+						<select
+							bind:value={editReqKind}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-ctp-text"
+						>
+							{#each REQUIREMENT_WORK_KINDS as wk (wk.kind)}
+								<option value={wk.kind}>{wk.label}</option>
+							{/each}
+						</select>
+					</label>
+
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Priority</span>
+						<select
+							bind:value={editReqPriority}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-ctp-text"
+						>
+							<option value="urgent">Urgent</option>
+							<option value="high">High</option>
+							<option value="normal">Normal</option>
+							<option value="low">Low</option>
+						</select>
+					</label>
+
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Labels (comma-separated)</span>
+						<input
+							type="text"
+							bind:value={editReqLabels}
+							placeholder="ux, billing, q3"
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-ctp-text placeholder:text-ctp-overlay0"
+						/>
+					</label>
+				</div>
+
+				<div class="grid sm:grid-cols-2 gap-3">
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Preferred Workflow (optional)</span>
+						<select
+							bind:value={editReqWorkflowId}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 font-mono text-xs text-ctp-text"
+						>
+							<option value="">(Project / work-kind default)</option>
+							{#each missionStore.workflows as wf (wf.id)}
+								<option value={wf.id}>{wf.id}</option>
+							{/each}
+						</select>
+					</label>
+
+					<label class="space-y-1 block">
+						<span class="text-ctp-subtext0">Preferred Harness (optional)</span>
+						<select
+							bind:value={editReqHarnessId}
+							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 font-mono text-xs text-ctp-text"
+						>
+							<option value="">(Project / Factory default)</option>
+							{#each missionStore.snapshot.harness_profiles ?? [] as hp (hp.id)}
+								<option value={hp.id} disabled={!isWorkflowExecutableHarness(hp)}>
+									{hp.name} ({hp.id})
+								</option>
+							{/each}
+						</select>
+					</label>
+				</div>
+
+				{#if editReqProjectRepos.length > 0}
+					<div class="space-y-1.5">
+						<span class="text-ctp-subtext0 block">Target Repositories</span>
+						<div class="grid sm:grid-cols-2 gap-1.5">
+							{#each editReqProjectRepos as repo (repo.id)}
+								{@const checked = editReqRepoIds.includes(repo.id)}
+								<button
+									type="button"
+									onclick={() => toggleEditQueuedRepo(repo.id)}
+									class="text-left rounded-md border px-2.5 py-1.5 transition cursor-pointer {checked
+										? 'border-ctp-lavender bg-ctp-lavender/18 text-ctp-text'
+										: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext0'}"
+								>
+									<div class="font-mono font-medium">{checked ? '☑' : '☐'} {repo.slug}</div>
+									<div class="text-[10px] text-ctp-overlay1 truncate">{repo.local_path}</div>
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				<div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-ctp-surface0">
+					<div>
+						{#if editReqConfirmArchive}
+							<div class="flex items-center gap-1.5">
+								<button
+									type="button"
+									disabled={editReqSaving}
+									onclick={() => void handleArchiveEditQueued()}
+									class="rounded bg-ctp-red/85 hover:bg-ctp-red px-2.5 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-50"
+								>
+									Confirm Archive
+								</button>
+								<button
+									type="button"
+									onclick={() => (editReqConfirmArchive = false)}
+									class="rounded border border-ctp-surface1 px-2 py-1 text-[11px] text-ctp-subtext1 cursor-pointer"
+								>
+									Cancel
+								</button>
+							</div>
+						{:else}
+							<button
+								type="button"
+								onclick={() => (editReqConfirmArchive = true)}
+								class="rounded border border-ctp-red/45 bg-ctp-red/10 hover:bg-ctp-red/20 px-2.5 py-1 text-[11px] text-ctp-status-red cursor-pointer"
+							>
+								Archive Queued
+							</button>
+						{/if}
+					</div>
+					<div class="flex items-center gap-2">
+						<button
+							type="button"
+							onclick={() => (editQueuedReq = null)}
+							class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+						>
+							Cancel
+						</button>
+						<button
+							type="submit"
+							disabled={editReqSaving}
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover disabled:opacity-50 px-4 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer"
+						>
+							{editReqSaving ? 'Saving…' : 'Save Changes'}
+						</button>
+					</div>
 				</div>
 			</form>
 		</div>

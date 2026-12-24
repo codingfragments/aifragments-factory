@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { activePlanPrsForRun } from '$lib/attention';
 	import { factoryApi } from '$lib/api';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
 	import {
@@ -9,10 +10,12 @@
 		buildGrillGateResponse,
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
+	import CopyPill from '$lib/components/CopyPill.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
+	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { formatFriendlyStageName } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
@@ -167,6 +170,8 @@
 	const project = $derived(
 		run ? missionStore.snapshot.projects.find((p) => p.id === requirement?.project_id) : undefined
 	);
+	const activePlanPrs = $derived(run ? activePlanPrsForRun(missionStore.snapshot, run.id) : []);
+	const copyTargets = $derived(run ? extractRunQuickCopyTargets(run, activePlanPrs) : null);
 	const targetRepos = $derived(
 		requirement
 			? missionStore.snapshot.repositories.filter((r) =>
@@ -602,328 +607,147 @@
 		<a href="/" class="text-xs text-ctp-blue hover:underline">← Back to Swimlane Board</a>
 	</div>
 {:else}
-	<div class="space-y-5 w-full">
-		<div class="flex flex-wrap items-start justify-between gap-4">
-			<div class="space-y-1">
-				<a href="/" class="text-xs text-ctp-subtext0 hover:text-ctp-text">← Swimlane Board</a>
-				<h1 class="text-lg font-semibold text-ctp-text">{requirement?.title ?? run.id}</h1>
-				<div class="flex flex-wrap items-center gap-2 text-xs">
-					<span class="rounded border px-2 py-0.5 font-medium {statusBadgeClasses(run.status)}">
-						{formatRunStatus(run.status)}
-					</span>
-					{#if isArchivedRun}
-						<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-2 py-0.5 text-[11px] font-medium text-ctp-subtext0">
-							Archived
-						</span>
-					{/if}
-					{#if run.parent_run_id}
-						<a
-							href="/runs/{run.parent_run_id}"
-							class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] font-medium text-ctp-lavender"
-						>
-							← Resubmitted from {parentRequirement?.title ?? run.parent_run_id}
-						</a>
-					{/if}
-					{#each childRuns as child (child.id)}
-						{@const childReq = missionStore.snapshot.requirements.find(
-							(r) => r.id === child.requirement_id
-						)}
-						<a
-							href="/runs/{child.id}"
-							class="inline-flex items-center gap-1 rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 hover:bg-ctp-sapphire/20 px-2 py-0.5 text-[11px] font-medium text-ctp-sapphire"
-						>
-							→ Follow-up: {childReq?.title ?? child.id} ({formatRunStatus(child.status)})
-						</a>
-					{/each}
-					<span class="font-mono text-ctp-subtext1">stage: {run.current_stage}</span>
-					<span class="font-mono text-ctp-overlay1">cwd: {run.workspace.active_cwd}</span>
-				</div>
-			</div>
-
-			<div class="flex flex-wrap items-center gap-2">
-				{#if latestAttempt?.mux_handle}
-					<button
-						type="button"
-						onclick={() => void missionStore.focusRex(latestAttempt!.id)}
-						class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/20 hover:bg-ctp-lavender/30 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
-					>
-						Switch Rex to Agent ↗
-					</button>
-				{/if}
-				{#if latestAttempt?.status === 'paused_for_takeover'}
-					<button
-						type="button"
-						onclick={() =>
-							void missionStore.handbackStage(latestAttempt!.id, handbackNote || undefined)}
-						class="rounded-md bg-ctp-action-mauve hover:bg-ctp-action-mauve-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-mauve-text cursor-pointer"
-					>
-						Hand Back to Factory
-					</button>
-				{/if}
-				{#if latestAttempt?.mux_handle && !isTerminal}
-					<button
-						type="button"
-						onclick={() =>
-							void missionStore.steerStage(latestAttempt!.id, 'abort', 'operator_abort')}
-						class="rounded-md border border-ctp-red/50 bg-ctp-red/15 hover:bg-ctp-red/25 px-3 py-1.5 text-xs font-medium text-ctp-red cursor-pointer"
-					>
-						Abort Turn
-					</button>
-				{/if}
-				{#if runIsFinal && missionStore.canMutate}
-					<button
-						type="button"
-						disabled={archivingRun}
-						onclick={() => void handleArchiveRunToggle()}
-						class="rounded-md border border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer disabled:opacity-50"
-					>
-						{isArchivedRun ? 'Restore to DONE' : 'Archive Run'}
-					</button>
-					<button
-						type="button"
-						onclick={openResubmitDialog}
-						class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
-					>
-						Resubmit ↻
-					</button>
-				{/if}
-				{#if canArchiveTask && !runIsFinal}
-					<button
-						type="button"
-						disabled={closingRun}
-						title="Archive this task and leave the board (works on any human step and on a finished task)"
-						onclick={() => void handleArchiveTask()}
-						class="rounded-md border border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer disabled:opacity-50"
-					>
-						Archive Task
-					</button>
-				{/if}
-				{#if !runIsFinal}
-					<button
-						type="button"
-						disabled={closingRun}
-						title="Stop this run from any step (including a human gate) and archive the task"
-						onclick={() => void handleAbortRun()}
-						class="rounded-md border border-ctp-red/50 bg-ctp-red/15 hover:bg-ctp-red/25 px-3 py-1.5 text-xs font-medium text-ctp-red cursor-pointer disabled:opacity-50"
-					>
-						Abort Run
-					</button>
-				{/if}
-			</div>
-		</div>
-
-		{#if requirement}
-			{@const kind = getWorkKindMeta(requirement.work_kind)}
-			<section
-				class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3"
-				aria-label="Requirement details"
-			>
-				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
-						Requirement
-					</h2>
-					<div class="flex flex-wrap items-center gap-1.5">
-						<span
-							class="rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase {kind.badgeClass}"
-						>
-							{kind.label}
-						</span>
-						<span
-							class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 text-[10px] uppercase text-ctp-subtext0"
-						>
-							priority: {requirement.priority}
-						</span>
-						<span
-							class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 text-[10px] uppercase text-ctp-subtext0"
-						>
-							{requirement.status}
-						</span>
-					</div>
-				</div>
-
-				<div class="text-sm font-medium text-ctp-text">{requirement.title}</div>
-				{#if requirement.description.trim()}
-					<MarkdownView
-						content={requirement.description}
-						title={requirement.title}
-						subtitle={`Requirement · ${requirement.slug}`}
-						allowPopup
-					/>
-				{:else}
-					<p class="text-xs italic text-ctp-overlay1">No description was provided.</p>
-				{/if}
-
-				<dl class="grid gap-x-4 gap-y-1.5 text-[11px] sm:grid-cols-2">
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Slug</dt>
-						<dd class="font-mono text-ctp-subtext1">{requirement.slug}</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Project</dt>
-						<dd class="text-ctp-subtext1">{project?.name ?? requirement.project_id}</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Workflow</dt>
-						<dd class="font-mono text-ctp-subtext1">{run.workflow_id}</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Harness / Node</dt>
-						<dd class="font-mono text-ctp-lavender">
-							{run.harness_id || 'pi-plain'} <span class="text-ctp-overlay1">on {run.node_id || 'local'}</span>
-						</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Family</dt>
-						<dd class="font-mono text-ctp-subtext1">{requirement.workflow_family}</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Created</dt>
-						<dd class="font-mono text-ctp-subtext1">
-							{new Date(requirement.created_at_ms).toLocaleString()}
-						</dd>
-					</div>
-					<div class="flex gap-1.5">
-						<dt class="text-ctp-overlay1">Requirement ID</dt>
-						<dd class="font-mono text-ctp-subtext1">{requirement.id}</dd>
-					</div>
-					<div class="flex gap-1.5 sm:col-span-2">
-						<dt class="text-ctp-overlay1">Repositories</dt>
-						<dd class="flex flex-wrap gap-1">
-							{#each targetRepos as repo (repo.id)}
-								<span
-									class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1"
-									>{repo.slug} <span class="text-ctp-overlay1">({repo.default_branch})</span></span
-								>
-							{:else}
-								<span class="text-ctp-overlay1">—</span>
-							{/each}
-						</dd>
-					</div>
-					{#if requirement.labels.length > 0}
-						<div class="flex gap-1.5 sm:col-span-2">
-							<dt class="text-ctp-overlay1">Labels</dt>
-							<dd class="flex flex-wrap gap-1">
-								{#each requirement.labels as label (label)}
-									<span
-										class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext1"
-										>{label}</span
-									>
-								{/each}
-							</dd>
-						</div>
-					{/if}
-					{#if requirement.preferred_workflow_id}
-						<div class="flex gap-1.5">
-							<dt class="text-ctp-overlay1">Preferred workflow</dt>
-							<dd class="font-mono text-ctp-subtext1">{requirement.preferred_workflow_id}</dd>
-						</div>
-					{/if}
-					{#if requirement.external_ref}
-						<div class="flex gap-1.5 sm:col-span-2">
-							<dt class="text-ctp-overlay1">External</dt>
-							<dd class="font-mono text-ctp-subtext1">
-								{requirement.external_ref.source_plugin} · {requirement.external_ref
-									.external_key ?? requirement.external_ref.external_id}
-							</dd>
-						</div>
-					{/if}
-				</dl>
-			</section>
-		{/if}
-
-		<section
-			class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3"
-			aria-label="Operator comments"
-		>
-			<div class="flex flex-wrap items-center justify-between gap-2">
-				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
-					Operator Comments ({runComments.length})
-				</h2>
-				<span class="text-[10px] text-ctp-overlay1">
-					Later stages of this Run read every comment below.
-				</span>
-			</div>
-			{#if runComments.length > 0}
-				<ul class="space-y-1.5">
-					{#each runComments as comment (comment.id)}
-						<li class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2">
-							<div class="flex flex-wrap items-center gap-2 text-[10px] text-ctp-overlay1">
-								<span class="font-mono">{new Date(comment.created_at_ms).toLocaleString()}</span>
-								{#if comment.stage_id}
-									<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono">
-										{comment.stage_id}
-									</span>
-								{/if}
-							</div>
-							<p class="whitespace-pre-wrap text-xs text-ctp-subtext1">{comment.body}</p>
-						</li>
-					{/each}
-				</ul>
-			{:else}
-				<p class="text-xs italic text-ctp-overlay1">No operator comments yet.</p>
-			{/if}
-			<div class="space-y-2">
-				<textarea
-					bind:value={commentDraft}
-					rows="3"
-					maxlength="8192"
-					placeholder="Add context, constraints or decisions the agents must respect in later stages…"
-					class="w-full rounded-lg border border-ctp-surface1 bg-ctp-base p-2 text-xs text-ctp-text placeholder:text-ctp-overlay1"
-				></textarea>
-				<div class="flex items-center justify-between gap-2">
-					<span class="text-[10px] text-ctp-overlay1">
-						{#if latestAttempt}
-							Attached to stage
-							<span class="font-mono">{latestAttempt.stage_id}</span>
-						{:else}
-							Attached to the run
+	<div class="space-y-4 w-full">
+		<!-- Scannable Run Summary Header + 1-click Copy pills (Track 1B PR 2) -->
+		<header class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-3">
+			<div class="flex flex-wrap items-start justify-between gap-4">
+				<div class="space-y-1.5 min-w-0">
+					<div class="flex flex-wrap items-center gap-2 text-xs text-ctp-subtext0">
+						<a href="/" class="hover:text-ctp-text">← Swimlane Board</a>
+						<span aria-hidden="true">·</span>
+						<a href="/runs" class="hover:text-ctp-text">All Runs</a>
+						{#if project}
+							<span aria-hidden="true">·</span>
+							<span class="font-mono text-[11px] text-ctp-overlay1">{project.name}</span>
 						{/if}
-					</span>
-					<button
-						type="button"
-						disabled={savingComment || !commentDraft.trim()}
-						onclick={() => void handleAddComment()}
-						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
-					>
-						{savingComment ? 'Saving…' : 'Add Comment'}
-					</button>
+					</div>
+					<h1 class="text-lg font-semibold text-ctp-text">{requirement?.title ?? run.id}</h1>
+					<div class="flex flex-wrap items-center gap-2 text-xs">
+						<span class="rounded border px-2 py-0.5 font-medium {statusBadgeClasses(run.status)}">
+							{formatRunStatus(run.status)}
+						</span>
+						{#if isArchivedRun}
+							<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-2 py-0.5 text-[11px] font-medium text-ctp-subtext0">
+								Archived
+							</span>
+						{/if}
+						<span class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 font-mono text-[11px] text-ctp-subtext1">
+							stage: {formatFriendlyStageName(run.current_stage)}
+						</span>
+						<span class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-0.5 font-mono text-[11px] text-ctp-subtext1">
+							{run.workflow_id}
+						</span>
+						<span class="rounded border border-ctp-lavender/35 bg-ctp-lavender/10 px-2 py-0.5 font-mono text-[11px] text-ctp-lavender">
+							{run.harness_id || 'pi-plain'} @ {run.node_id || 'local'}
+						</span>
+						{#if run.parent_run_id}
+							<a
+								href="/runs/{run.parent_run_id}"
+								class="inline-flex items-center gap-1 rounded border border-ctp-lavender/40 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] font-medium text-ctp-lavender"
+							>
+								← Resubmitted from {parentRequirement?.title ?? run.parent_run_id}
+							</a>
+						{/if}
+						{#each childRuns as child (child.id)}
+							{@const childReq = missionStore.snapshot.requirements.find(
+								(r) => r.id === child.requirement_id
+							)}
+							<a
+								href="/runs/{child.id}"
+								class="inline-flex items-center gap-1 rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 hover:bg-ctp-sapphire/20 px-2 py-0.5 text-[11px] font-medium text-ctp-sapphire"
+							>
+								→ Follow-up: {childReq?.title ?? child.id} ({formatRunStatus(child.status)})
+							</a>
+						{/each}
+					</div>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2">
+					{#if latestAttempt?.mux_handle}
+						<button
+							type="button"
+							onclick={() => void missionStore.focusRex(latestAttempt!.id)}
+							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/20 hover:bg-ctp-lavender/30 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
+						>
+							Switch Rex to Agent ↗
+						</button>
+					{/if}
+					{#if latestAttempt?.status === 'paused_for_takeover'}
+						<button
+							type="button"
+							onclick={() =>
+								void missionStore.handbackStage(latestAttempt!.id, handbackNote || undefined)}
+							class="rounded-md bg-ctp-action-mauve hover:bg-ctp-action-mauve-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-mauve-text cursor-pointer"
+						>
+							Hand Back to Factory
+						</button>
+					{/if}
+					{#if latestAttempt?.mux_handle && !isTerminal}
+						<button
+							type="button"
+							onclick={() =>
+								void missionStore.steerStage(latestAttempt!.id, 'abort', 'operator_abort')}
+							class="rounded-md border border-ctp-red/50 bg-ctp-red/15 hover:bg-ctp-red/25 px-3 py-1.5 text-xs font-medium text-ctp-red cursor-pointer"
+						>
+							Abort Turn
+						</button>
+					{/if}
+					{#if runIsFinal && missionStore.canMutate}
+						<button
+							type="button"
+							disabled={archivingRun}
+							onclick={() => void handleArchiveRunToggle()}
+							class="rounded-md border border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer disabled:opacity-50"
+						>
+							{isArchivedRun ? 'Restore to DONE' : 'Archive Run'}
+						</button>
+						<button
+							type="button"
+							onclick={openResubmitDialog}
+							class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
+						>
+							Resubmit ↻
+						</button>
+					{/if}
+					{#if canArchiveTask && !runIsFinal}
+						<button
+							type="button"
+							disabled={closingRun}
+							title="Archive this task and leave the board (works on any human step and on a finished task)"
+							onclick={() => void handleArchiveTask()}
+							class="rounded-md border border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer disabled:opacity-50"
+						>
+							Archive Task
+						</button>
+					{/if}
+					{#if !runIsFinal}
+						<button
+							type="button"
+							disabled={closingRun}
+							title="Stop this run from any step (including a human gate) and archive the task"
+							onclick={() => void handleAbortRun()}
+							class="rounded-md border border-ctp-red/50 bg-ctp-red/15 hover:bg-ctp-red/25 px-3 py-1.5 text-xs font-medium text-ctp-red cursor-pointer disabled:opacity-50"
+						>
+							Abort Run
+						</button>
+					{/if}
 				</div>
 			</div>
-		</section>
 
-		{#if summary}
-			<div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
-				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
-					<div class="text-[11px] text-ctp-subtext0">Tokens (In / Out)</div>
-					<div class="text-sm font-mono font-semibold text-ctp-text">
-						{summary.total_input_tokens.toLocaleString()} / {summary.total_output_tokens.toLocaleString()}
-					</div>
+			{#if copyTargets}
+				<div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-ctp-surface0/70">
+					<CopyPill label="run" value={copyTargets.runId} />
+					{#if copyTargets.branch}
+						<CopyPill label="branch" value={copyTargets.branch} />
+					{/if}
+					{#if copyTargets.worktree}
+						<CopyPill label="worktree" value={copyTargets.worktree} />
+					{/if}
 				</div>
-				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
-					<div class="text-[11px] text-ctp-subtext0">Est. Cost</div>
-					<div class="text-sm font-mono font-semibold text-ctp-green">
-						{summary.total_cost_usd.toFixed(4)} USD
-					</div>
-				</div>
-				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
-					<div class="text-[11px] text-ctp-subtext0">Auto Failovers</div>
-					<div class="text-sm font-mono font-semibold text-ctp-yellow">
-						{summary.model_failover_count}
-					</div>
-				</div>
-				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
-					<div class="text-[11px] text-ctp-subtext0">Stage Retries</div>
-					<div class="text-sm font-mono font-semibold text-ctp-text">{summary.retry_count}</div>
-				</div>
-				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
-					<div class="text-[11px] text-ctp-subtext0">Worktrees</div>
-					<div class="text-sm font-mono font-semibold text-ctp-text">
-						{run.workspace.repos.map((r) => r.slug).join(', ')}
-					</div>
-				</div>
-			</div>
-		{/if}
+			{/if}
+		</header>
 
+		<!-- Priority 1: Immediate Recovery Banner (promoted above secondary metadata!) -->
 		{#if run.status === 'needs_intervention'}
 			{@const reasonText =
 				run.intervention_reason ??
@@ -1007,6 +831,207 @@
 					</div>
 				</div>
 			</section>
+		{/if}
+
+		<!-- Progressive Disclosure: Requirement Goal & Operator Comments -->
+		<div class="grid gap-3 lg:grid-cols-2">
+			{#if requirement}
+				{@const kind = getWorkKindMeta(requirement.work_kind)}
+				<details
+					class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5"
+					aria-label="Requirement details"
+				>
+					<summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 list-none">
+						<div class="flex items-center gap-2 min-w-0">
+							<span class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+								Requirement Goal &amp; Metadata
+							</span>
+							<span class="rounded border px-1.5 py-0.2 font-mono text-[10px] uppercase {kind.badgeClass}">
+								{kind.label}
+							</span>
+							<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 text-[10px] uppercase text-ctp-subtext0">
+								{requirement.priority}
+							</span>
+						</div>
+						<span class="text-[10px] font-mono text-ctp-overlay1">
+							{targetRepos.map((r) => r.slug).join(', ') || 'expand ▾'}
+						</span>
+					</summary>
+					<div class="mt-3 pt-3 border-t border-ctp-surface0 space-y-3">
+						{#if requirement.description.trim()}
+							<MarkdownView
+								content={requirement.description}
+								title={requirement.title}
+								subtitle={`Requirement · ${requirement.slug}`}
+								allowPopup
+							/>
+						{:else}
+							<p class="text-xs italic text-ctp-overlay1">No description was provided.</p>
+						{/if}
+
+						<dl class="grid gap-x-4 gap-y-1.5 text-[11px] sm:grid-cols-2">
+							<div class="flex gap-1.5">
+								<dt class="text-ctp-overlay1">Slug</dt>
+								<dd class="font-mono text-ctp-subtext1">{requirement.slug}</dd>
+							</div>
+							<div class="flex gap-1.5">
+								<dt class="text-ctp-overlay1">Project</dt>
+								<dd class="text-ctp-subtext1">{project?.name ?? requirement.project_id}</dd>
+							</div>
+							<div class="flex gap-1.5">
+								<dt class="text-ctp-overlay1">Family</dt>
+								<dd class="font-mono text-ctp-subtext1">{requirement.workflow_family}</dd>
+							</div>
+							<div class="flex gap-1.5">
+								<dt class="text-ctp-overlay1">Created</dt>
+								<dd class="font-mono text-ctp-subtext1">
+									{new Date(requirement.created_at_ms).toLocaleString()}
+								</dd>
+							</div>
+							<div class="flex gap-1.5">
+								<dt class="text-ctp-overlay1">Requirement ID</dt>
+								<dd class="font-mono text-ctp-subtext1">{requirement.id}</dd>
+							</div>
+							<div class="flex gap-1.5 sm:col-span-2">
+								<dt class="text-ctp-overlay1">Repositories</dt>
+								<dd class="flex flex-wrap gap-1">
+									{#each targetRepos as repo (repo.id)}
+										<span
+											class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1"
+											>{repo.slug} <span class="text-ctp-overlay1">({repo.default_branch})</span></span
+										>
+									{:else}
+										<span class="text-ctp-overlay1">—</span>
+									{/each}
+								</dd>
+							</div>
+							{#if requirement.labels.length > 0}
+								<div class="flex gap-1.5 sm:col-span-2">
+									<dt class="text-ctp-overlay1">Labels</dt>
+									<dd class="flex flex-wrap gap-1">
+										{#each requirement.labels as label (label)}
+											<span
+												class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext1"
+												>{label}</span
+											>
+										{/each}
+									</dd>
+								</div>
+							{/if}
+							{#if requirement.preferred_workflow_id}
+								<div class="flex gap-1.5">
+									<dt class="text-ctp-overlay1">Preferred workflow</dt>
+									<dd class="font-mono text-ctp-subtext1">{requirement.preferred_workflow_id}</dd>
+								</div>
+							{/if}
+							{#if requirement.external_ref}
+								<div class="flex gap-1.5 sm:col-span-2">
+									<dt class="text-ctp-overlay1">External</dt>
+									<dd class="font-mono text-ctp-subtext1">
+										{requirement.external_ref.source_plugin} · {requirement.external_ref
+											.external_key ?? requirement.external_ref.external_id}
+									</dd>
+								</div>
+							{/if}
+						</dl>
+					</div>
+				</details>
+			{/if}
+
+			<details
+				class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5"
+				aria-label="Operator comments"
+			>
+				<summary class="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 list-none">
+					<span class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+						Operator Comments ({runComments.length})
+					</span>
+					<span class="text-[10px] text-ctp-overlay1">
+						Read by later stages · click to view / add
+					</span>
+				</summary>
+				<div class="mt-3 pt-3 border-t border-ctp-surface0 space-y-3">
+					{#if runComments.length > 0}
+						<ul class="space-y-1.5">
+							{#each runComments as comment (comment.id)}
+								<li class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2">
+									<div class="flex flex-wrap items-center gap-2 text-[10px] text-ctp-overlay1">
+										<span class="font-mono">{new Date(comment.created_at_ms).toLocaleString()}</span>
+										{#if comment.stage_id}
+											<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono">
+												{comment.stage_id}
+											</span>
+										{/if}
+									</div>
+									<p class="whitespace-pre-wrap text-xs text-ctp-subtext1">{comment.body}</p>
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<p class="text-xs italic text-ctp-overlay1">No operator comments yet.</p>
+					{/if}
+					<div class="space-y-2">
+						<textarea
+							bind:value={commentDraft}
+							rows="3"
+							maxlength="8192"
+							placeholder="Add context, constraints or decisions the agents must respect in later stages…"
+							class="w-full rounded-lg border border-ctp-surface1 bg-ctp-base p-2 text-xs text-ctp-text placeholder:text-ctp-overlay1"
+						></textarea>
+						<div class="flex items-center justify-between gap-2">
+							<span class="text-[10px] text-ctp-overlay1">
+								{#if latestAttempt}
+									Attached to stage
+									<span class="font-mono">{latestAttempt.stage_id}</span>
+								{:else}
+									Attached to the run
+								{/if}
+							</span>
+							<button
+								type="button"
+								disabled={savingComment || !commentDraft.trim()}
+								onclick={() => void handleAddComment()}
+								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+							>
+								{savingComment ? 'Saving…' : 'Add Comment'}
+							</button>
+						</div>
+					</div>
+				</div>
+			</details>
+		</div>
+
+		{#if summary}
+			<div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
+					<div class="text-[11px] text-ctp-subtext0">Tokens (In / Out)</div>
+					<div class="text-sm font-mono font-semibold text-ctp-text">
+						{summary.total_input_tokens.toLocaleString()} / {summary.total_output_tokens.toLocaleString()}
+					</div>
+				</div>
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
+					<div class="text-[11px] text-ctp-subtext0">Est. Cost</div>
+					<div class="text-sm font-mono font-semibold text-ctp-green">
+						{summary.total_cost_usd.toFixed(4)} USD
+					</div>
+				</div>
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
+					<div class="text-[11px] text-ctp-subtext0">Auto Failovers</div>
+					<div class="text-sm font-mono font-semibold text-ctp-yellow">
+						{summary.model_failover_count}
+					</div>
+				</div>
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
+					<div class="text-[11px] text-ctp-subtext0">Stage Retries</div>
+					<div class="text-sm font-mono font-semibold text-ctp-text">{summary.retry_count}</div>
+				</div>
+				<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3">
+					<div class="text-[11px] text-ctp-subtext0">Worktrees</div>
+					<div class="text-sm font-mono font-semibold text-ctp-text">
+						{run.workspace.repos.map((r) => r.slug).join(', ')}
+					</div>
+				</div>
+			</div>
 		{/if}
 
 		{#if pendingGates.length > 0}

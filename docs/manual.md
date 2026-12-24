@@ -387,6 +387,16 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Available under **Factory Hub → Projects → Effective Config Explorer** for any selected Project.
   - Displays the resolved effective workflow (including stage-level harness overrides), effective harness & online/offline worker node eligibility, applicable fallback rules, per-persona resolved model chains, merged 3-layer MCP allowlist (`harness_type − declined + profile + persona`), project-applicable memory counts & `in_repo_memory_paths`, and Coordinator plugin statuses, with a 1-click **Copy JSON** export.
 
+### 3.9 `/runs` Filterable Task List, Progressive `/runs/[id]` Hierarchy & Quick Actions
+- **Dedicated `/runs` Index View:**
+  - Reachable from the left sidebar (**All Runs**) or `/runs/[id]` breadcrumbs.
+  - Filters runs by Status (`All`, `Active`, `Needs Attention`, `Finished`, `Archived` with live counts), Project, Workflow, and full-text search (title, run ID, branch, PR `#`, harness, node), with sorting (`Attention first`, `Recently updated`, `Newest created`, `Highest est. cost`) and inline quick actions (Board Drawer, Full View, Archive/Restore, and inline-confirmed Abort).
+- **Scannable `/runs/[id]` Progressive Disclosure & 1-Click Copy Pills:**
+  - Promotes **Needs Your Intervention** directly below a compact Run Summary Header containing workflow/harness/node pills and 1-click **Copy Run ID**, **Copy Branch**, and **Copy Worktree** pills (`CopyPill.svelte`), while folding **Requirement Goal & Metadata** and **Operator Comments** into `<details>` progressive-disclosure cards so SSE updates preserve open state and drafts.
+- **Quick Board & Drawer Actions:**
+  - **Task Side Drawer:** Inline **Operator Comments** composer, inline-confirmed **Abort Run** for active runs, and 1-click Copy pills (Run ID, Branch, Worktree).
+  - **Intake Column:** **Edit** modal on queued Requirement cards backed by `PATCH /api/requirements/{id}` (edit title, Markdown description, work kind, priority, labels, target repositories, preferred workflow/harness, or archive the queued requirement).
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)
