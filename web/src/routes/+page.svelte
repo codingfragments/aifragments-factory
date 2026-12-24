@@ -20,6 +20,7 @@
 	import {
 		buildDirtyRequirementPatch,
 		createRequirementEditBaseline,
+		rustTrim,
 		type RequirementEditDraft
 	} from '$lib/requirement-edit';
 	import { missionStore } from '$lib/store.svelte';
@@ -181,7 +182,7 @@
 
 	function addEditQueuedLabel() {
 		if (editReqSaving) return;
-		const trimmed = editReqNewLabel.trim();
+		const trimmed = rustTrim(editReqNewLabel);
 		if (!trimmed) return;
 		if (!editReqLabels.includes(trimmed)) {
 			editReqLabels = [...editReqLabels, trimmed];
@@ -1831,7 +1832,7 @@
 						/>
 						<button
 							type="button"
-							disabled={!editReqNewLabel.trim() || editReqLabels.length >= 32}
+							disabled={!rustTrim(editReqNewLabel) || editReqLabels.length >= 32}
 							onclick={addEditQueuedLabel}
 							class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1.5 text-ctp-text cursor-pointer disabled:opacity-45"
 						>

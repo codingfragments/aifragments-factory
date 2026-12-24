@@ -107,6 +107,11 @@ describe('queued requirement edit & async comment draft helpers (Track 1B PR 2)'
 		});
 		expect(badRepo.ok).toBe(false);
 
+		const badDottedWf = await missionStore.updateRequirement(queued.id, {
+			preferred_workflow_id: 'workflow.v1'
+		});
+		expect(badDottedWf.ok).toBe(false);
+
 		const badHarness = await missionStore.updateRequirement(queued.id, {
 			preferred_harness_id: 'unknown-harness'
 		});

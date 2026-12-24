@@ -29,16 +29,9 @@ export function rustTrim(value: string): string {
 	return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
 }
 
-/** Mirror `crates/factory-daemon/src/state.rs::validate_safe_id`. */
+/** Mirror `crates/factory-daemon/src/state.rs::validate_safe_id` (`[A-Za-z0-9_-]{1,128}`). */
 export function isValidSafeId(value: string): boolean {
-	return (
-		value.length >= 1 &&
-		value.length <= 128 &&
-		/^[A-Za-z0-9._-]+$/.test(value) &&
-		value !== '.' &&
-		value !== '..' &&
-		!value.includes('..')
-	);
+	return value.length >= 1 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value);
 }
 
 /**
