@@ -426,7 +426,7 @@
      slide-over drawer on compact screens (#29) -->
 <aside
 	aria-label="Task summary drawer"
-	class="fixed inset-y-0 right-0 z-40 w-full max-w-[460px] lg:static lg:z-auto lg:w-[430px] xl:w-[470px] lg:shrink-0 lg:sticky lg:top-[4.5rem] h-dvh lg:h-[calc(100dvh-5.5rem)] lg:max-h-[calc(100dvh-5.5rem)] lg:rounded-xl border-l lg:border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-xl flex flex-col overflow-hidden"
+	class="fixed inset-y-0 right-0 z-40 w-full max-w-[460px] lg:static lg:z-auto lg:w-[430px] xl:w-[470px] lg:shrink-0 lg:sticky lg:top-[calc(var(--factory-header-height,64px)+0.75rem)] h-dvh lg:h-[calc(100dvh-var(--factory-header-height,64px)-1.5rem)] lg:max-h-[calc(100dvh-var(--factory-header-height,64px)-1.5rem)] lg:rounded-xl border-l lg:border border-ctp-surface1 bg-ctp-mantle p-0 text-ctp-text shadow-xl flex flex-col overflow-hidden"
 >
 	{#if run && display}
 		<!-- Sticky Drawer Header -->

@@ -10,6 +10,7 @@
 
 	let { children } = $props();
 
+	let headerEl: HTMLElement | undefined = $state();
 	let feedbackOpen = $state(false);
 	let fbKind = $state<FeedbackKind>('idea');
 	let fbTitle = $state('');
@@ -24,7 +25,29 @@
 		const params = new URLSearchParams(window.location.search);
 		const wantStatic = params.get('demo') === '1';
 		void missionStore.init(wantStatic);
-		return () => missionStore.disconnectSse();
+
+		// Publish live measured sticky header height as `--factory-header-height` so docked sticky
+		// side panels never get obscured even when the header wraps onto multiple rows!
+		const syncHeaderHeight = () => {
+			if (!headerEl) return;
+			const h = Math.ceil(headerEl.getBoundingClientRect().height);
+			if (h > 0) {
+				document.documentElement.style.setProperty('--factory-header-height', `${h}px`);
+			}
+		};
+		syncHeaderHeight();
+		let ro: ResizeObserver | null = null;
+		if (headerEl && typeof ResizeObserver !== 'undefined') {
+			ro = new ResizeObserver(syncHeaderHeight);
+			ro.observe(headerEl);
+		}
+		window.addEventListener('resize', syncHeaderHeight);
+
+		return () => {
+			ro?.disconnect();
+			window.removeEventListener('resize', syncHeaderHeight);
+			missionStore.disconnectSse();
+		};
 	});
 
 	async function handleSubmitFeedback(e: SubmitEvent) {
@@ -65,6 +88,7 @@
 
 <div class="min-h-screen flex flex-col bg-ctp-crust text-ctp-text transition-colors duration-150">
 	<header
+		bind:this={headerEl}
 		class="sticky top-0 z-30 border-b border-ctp-surface0 bg-ctp-mantle/95 backdrop-blur px-5 py-3 flex flex-wrap items-center justify-between gap-4"
 	>
 		<div class="flex items-center gap-6">
