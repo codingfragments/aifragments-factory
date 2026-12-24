@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -16,6 +17,132 @@ use factory_mux::{BlockStatus, MultiplexerAdapter, MuxHealth, MuxResult};
 use factory_store::FactoryStore;
 use factory_transport::LocalTransport;
 use tower::ServiceExt;
+
+struct TakeoverOnFinalReadTransport {
+    inner: Arc<LocalTransport>,
+    source_path_marker: String,
+    trigger_on_worktree_list: bool,
+    takeover_tripped: Arc<AtomicBool>,
+    saw_final_mutating_cmd: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl factory_transport::NodeTransport for TakeoverOnFinalReadTransport {
+    fn node_id(&self) -> &NodeId {
+        self.inner.node_id()
+    }
+    fn kind(&self) -> TransportKind {
+        self.inner.kind()
+    }
+    async fn health_check(&self) -> factory_transport::TransportResult<NodeHealth> {
+        self.inner.health_check().await
+    }
+    async fn exec(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        timeout: std::time::Duration,
+    ) -> factory_transport::TransportResult<factory_transport::ExecOutput> {
+        if argv.iter().any(|a| a == "--ff-only" || a == "update-ref") {
+            self.saw_final_mutating_cmd.store(true, Ordering::SeqCst);
+        }
+        let res = self.inner.exec(argv, cwd, timeout).await;
+        if self.trigger_on_worktree_list {
+            if argv.iter().any(|a| a == "worktree") && argv.iter().any(|a| a == "list") {
+                self.takeover_tripped.store(true, Ordering::SeqCst);
+            }
+        } else if argv.iter().any(|a| a == &self.source_path_marker)
+            && argv.iter().any(|a| a == "rev-parse")
+            && argv.iter().any(|a| a == "HEAD")
+        {
+            // Trip takeover EXCLUSIVELY on the final `git -C <source_path> rev-parse HEAD`
+            // right before `merge --ff-only` (after `symbolic-ref` & `status --untracked-files=all`)!
+            self.takeover_tripped.store(true, Ordering::SeqCst);
+        }
+        res
+    }
+    async fn exec_with_stdin(
+        &self,
+        argv: &[String],
+        cwd: Option<&Path>,
+        stdin_bytes: &[u8],
+        timeout: std::time::Duration,
+    ) -> factory_transport::TransportResult<factory_transport::ExecOutput> {
+        self.inner
+            .exec_with_stdin(argv, cwd, stdin_bytes, timeout)
+            .await
+    }
+    async fn ensure_dir(&self, path: &Path) -> factory_transport::TransportResult<()> {
+        self.inner.ensure_dir(path).await
+    }
+    async fn ensure_symlink(
+        &self,
+        target: &Path,
+        link: &Path,
+    ) -> factory_transport::TransportResult<()> {
+        self.inner.ensure_symlink(target, link).await
+    }
+    async fn push_dir_create_only(
+        &self,
+        local_src: &Path,
+        remote_dst: &Path,
+    ) -> factory_transport::TransportResult<bool> {
+        self.inner.push_dir_create_only(local_src, remote_dst).await
+    }
+    async fn push_path(
+        &self,
+        local_src: &Path,
+        remote_dst: &Path,
+    ) -> factory_transport::TransportResult<()> {
+        self.inner.push_path(local_src, remote_dst).await
+    }
+    async fn pull_path(
+        &self,
+        remote_src: &Path,
+        local_dst: &Path,
+    ) -> factory_transport::TransportResult<()> {
+        self.inner.pull_path(remote_src, local_dst).await
+    }
+    async fn write_file_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> factory_transport::TransportResult<()> {
+        self.inner.write_file_atomic(path, bytes).await
+    }
+    async fn append_line(&self, path: &Path, line: &str) -> factory_transport::TransportResult<()> {
+        self.inner.append_line(path, line).await
+    }
+    async fn read_from_offset(
+        &self,
+        remote: &Path,
+        offset: u64,
+    ) -> factory_transport::TransportResult<(u64, Vec<u8>)> {
+        self.inner.read_from_offset(remote, offset).await
+    }
+    async fn read_bounded_contained_file(
+        &self,
+        root: &Path,
+        rel: &str,
+        max_bytes: usize,
+    ) -> factory_transport::TransportResult<Option<(Vec<u8>, bool)>> {
+        self.inner
+            .read_bounded_contained_file(root, rel, max_bytes)
+            .await
+    }
+    async fn list_dir(&self, path: &Path) -> factory_transport::TransportResult<Vec<String>> {
+        self.inner.list_dir(path).await
+    }
+    async fn path_exists(&self, path: &Path) -> factory_transport::TransportResult<bool> {
+        self.inner.path_exists(path).await
+    }
+    async fn watch_stages(
+        &self,
+        stages_root: &Path,
+    ) -> factory_transport::TransportResult<factory_transport::StageWatchHandle> {
+        self.inner.watch_stages(stages_root).await
+    }
+}
 
 struct DummyMux;
 
@@ -577,35 +704,66 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     ));
     assert!(local_repo_dir.join("my-personal-notes.txt").exists());
 
-    // 3c2. P0 #4: Mid-preparation takeover guard aborts BEFORE mutating `main`!
+    // 3c2. P0 #4: Takeover triggered DURING the final read-only git check aborts BEFORE the single
+    //      mutating git command on BOTH the checked-out (`--ff-only`) AND CAS (`update-ref`) paths!
     std::fs::remove_file(local_repo_dir.join("my-personal-notes.txt")).unwrap();
     let main_before_takeover = run_git_cmd(&local_repo_dir, &["rev-parse", "HEAD"]);
-    let takeover_err = deliver_single_local_repo(
-        transport.as_ref(),
-        &work_root,
-        &run.id,
-        "build-local-todo",
-        &ch,
-        &repo_local,
-        &source_path_s,
-        &wt,
-        DeliveryMode::LocalMerge,
-        MergeMode::Squash,
-        None,
-        0,
-        now_ms + 1,
-        || {
-            Err(factory_engine::EngineError::InvalidState(
-                "takeover started mid-prep".into(),
-            ))
-        },
-    )
-    .await;
-    assert!(takeover_err.is_err());
+    for (label, target_override, trigger_wl) in [
+        ("checked-out", None, false),
+        ("cas-branch", Some("factory/cas-takeover-branch"), true),
+    ] {
+        let tripped = Arc::new(AtomicBool::new(false));
+        let mutated = Arc::new(AtomicBool::new(false));
+        let spy = TakeoverOnFinalReadTransport {
+            inner: transport.clone(),
+            source_path_marker: source_path_s.clone(),
+            trigger_on_worktree_list: trigger_wl,
+            takeover_tripped: tripped.clone(),
+            saw_final_mutating_cmd: mutated.clone(),
+        };
+        let t_check = tripped.clone();
+        let err = deliver_single_local_repo(
+            &spy,
+            &work_root,
+            &run.id,
+            "build-local-todo",
+            &ch,
+            &repo_local,
+            &source_path_s,
+            &wt,
+            DeliveryMode::LocalMerge,
+            MergeMode::Squash,
+            target_override,
+            0,
+            now_ms + 1,
+            move || {
+                if t_check.load(Ordering::SeqCst) {
+                    Err(factory_engine::EngineError::InvalidState(
+                        "takeover tripped during final read-only check".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(
+            tripped.load(Ordering::SeqCst),
+            "{label}: expected final read-only check to trip takeover"
+        );
+        assert!(
+            err.is_err(),
+            "{label}: expected before_integrate to abort final mutation"
+        );
+        assert!(
+            !mutated.load(Ordering::SeqCst),
+            "{label}: final mutating git command must NEVER execute after takeover!"
+        );
+    }
     assert_eq!(
         run_git_cmd(&local_repo_dir, &["rev-parse", "HEAD"]),
         main_before_takeover,
-        "mid-prep takeover MUST NOT advance main!"
+        "mid-check takeover MUST NOT advance main!"
     );
 
     // 3d. Clean Squash + Crash-Idempotent Squash Replay EVEN AFTER an intervening commit on `main` (P1 #7)!
@@ -1025,5 +1183,217 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     assert_eq!(
         std::fs::read_to_string(e2e_repo_dir.join("README.md")).unwrap(),
         "# DIRTY USER EDIT\n"
+    );
+
+    // 5. P1 #10: Divergent mixed parents (Parent A delivered to `factory/int` + Parent B merged
+    //    into `main`) -> materializing Child C depending on BOTH MUST fail closed instead of
+    //    silently picking Parent A and dropping Parent B's work!
+    let mix_repo_dir = tmp.join("mix-parent-repo");
+    init_local_git_repo(&mix_repo_dir);
+    let mix_repo = Repository {
+        id: "repo-mix-parents".into(),
+        project_id: project.id.clone(),
+        slug: "mix-parents".into(),
+        git_url: None,
+        rel_path: None,
+        local_path: mix_repo_dir.to_string_lossy().into_owned(),
+        default_branch: "main".into(),
+        arch_role: "app".into(),
+        in_repo_memory_paths: vec![],
+        approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+        delivery_mode: RepositoryDeliveryMode::LocalMerge,
+    };
+    // Create divergent branch A (`factory/int-a`) and advance `main` with Parent B commit
+    run_git_cmd(&mix_repo_dir, &["checkout", "-b", "factory/int-a"]);
+    std::fs::write(mix_repo_dir.join("a.txt"), "parent A\n").unwrap();
+    run_git_cmd(&mix_repo_dir, &["add", "a.txt"]);
+    run_git_cmd(&mix_repo_dir, &["commit", "-m", "feat: parent A"]);
+    let sha_a = run_git_cmd(&mix_repo_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    run_git_cmd(&mix_repo_dir, &["checkout", "main"]);
+    std::fs::write(mix_repo_dir.join("b.txt"), "parent B\n").unwrap();
+    run_git_cmd(&mix_repo_dir, &["add", "b.txt"]);
+    run_git_cmd(&mix_repo_dir, &["commit", "-m", "feat: parent B"]);
+    let sha_b = run_git_cmd(&mix_repo_dir, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    let mix_wt = RepoWorktree {
+        repo_id: mix_repo.id.clone(),
+        slug: mix_repo.slug.clone(),
+        path: mix_repo_dir.to_string_lossy().into_owned(),
+        branch: "main".into(),
+        base_ref: "main".into(),
+    };
+    let mix_ws = RequirementWorkspace::new(mix_wt.path.clone(), vec![mix_wt]).unwrap();
+    let mix_req = Requirement {
+        id: "req-mix".into(),
+        project_id: project.id.clone(),
+        slug: "mix-parents".into(),
+        title: "Mixed Divergent Parents".into(),
+        description: "Verify P1 #10 fail-closed".into(),
+        target_repo_ids: vec![mix_repo.id.clone()],
+        workflow_family: "feature-sdlc".into(),
+        status: RequirementStatus::Active,
+        external_ref: None,
+        work_kind: RequirementWorkKind::Feature,
+        priority: RequirementPriority::Normal,
+        labels: vec![],
+        preferred_workflow_id: None,
+        preferred_workflow_params: Default::default(),
+        preferred_harness_id: None,
+        external_metadata_json: None,
+        created_at_ms: now_ms,
+    };
+    let mix_run = Run {
+        id: "run-mix".into(),
+        requirement_id: mix_req.id.clone(),
+        workflow_id: "feature-sdlc-v2".into(),
+        workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.to_string(),
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
+        harness_id: "pi-plain".into(),
+        node_id: NodeId::local(),
+        node_group_id: None,
+        status: RunStatus::Running,
+        current_stage: "execute_changes".into(),
+        intervention_reason: None,
+        workspace: mix_ws.clone(),
+        workspace_materialized: true,
+        pr_set: vec![],
+        archived_at_ms: None,
+        parent_run_id: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let mix_plan_yaml = "plan_version: 2\nsummary: mix\nchanges:\n  - id: ch-mix-a\n    slug: ch-mix-a\n    title: Parent A\n    target_repos: [mix-parents]\n  - id: ch-mix-b\n    slug: ch-mix-b\n    title: Parent B\n    target_repos: [mix-parents]\n  - id: ch-mix-c\n    slug: ch-mix-c\n    title: Child C\n    target_repos: [mix-parents]\n    depends_on: [ch-mix-a, ch-mix-b]\n";
+    let mix_plan = Plan {
+        id: "plan-mix".into(),
+        run_id: mix_run.id.clone(),
+        version: 1,
+        implicit: false,
+        status: PlanStatus::Active,
+        summary: "mix".into(),
+        plan_yaml: mix_plan_yaml.into(),
+        delivery_override_json: None,
+        created_at_ms: now_ms,
+        approved_at_ms: Some(now_ms),
+    };
+    let mk_ch = |id: &str, slug: &str, deps: Vec<String>, status: ChangeStatus| Change {
+        id: id.into(),
+        run_id: mix_run.id.clone(),
+        plan_id: mix_plan.id.clone(),
+        slug: slug.into(),
+        title: slug.into(),
+        target_repos: vec![mix_repo.id.clone()],
+        depends_on: deps,
+        acceptance_criteria: vec![],
+        workspace: mix_ws.clone(),
+        branch_strategy: BranchStrategy::RebaseOnMain,
+        status,
+        current_stage: None,
+        review_cycle_count: 0,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        merged_at_ms: if status == ChangeStatus::Merged {
+            Some(now_ms)
+        } else {
+            None
+        },
+    };
+    {
+        let s = app_state.store.lock().unwrap();
+        s.upsert_repository(&mix_repo).unwrap();
+        s.upsert_requirement(&mix_req).unwrap();
+        s.upsert_run(&mix_run).unwrap();
+        s.upsert_plan(&mix_plan).unwrap();
+        s.upsert_change(&mk_ch("ch-mix-a", "ch-mix-a", vec![], ChangeStatus::Merged))
+            .unwrap();
+        s.upsert_change(&mk_ch("ch-mix-b", "ch-mix-b", vec![], ChangeStatus::Merged))
+            .unwrap();
+        // Parent A: LocalMerge to non-default `factory/int-a`
+        s.upsert_change_repo_pr(&ChangeRepoPr {
+            id: "pr-mix-a".into(),
+            run_id: mix_run.id.clone(),
+            plan_id: mix_plan.id.clone(),
+            change_id: "ch-mix-a".into(),
+            repo_id: mix_repo.id.clone(),
+            repo_slug: mix_repo.slug.clone(),
+            delivery_mode: DeliveryMode::LocalMerge,
+            branch: "feat/a".into(),
+            base_branch: "factory/int-a".into(),
+            merge_order: 0,
+            pr_number: None,
+            pr_url: None,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: Some(now_ms),
+            last_poll_error: None,
+            expected_head_sha: Some(sha_a.clone()),
+            remote_head_sha: Some(sha_a.clone()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: None,
+            branch_point_sha: None,
+            restack_state: RestackState::Idle,
+            merge_commit_sha: Some(sha_a),
+            state: ChangePrState::Merged,
+            cursor_json: "{}".into(),
+            updated_at_ms: now_ms,
+        })
+        .unwrap();
+        // Parent B: LocalMerge to default `main`
+        s.upsert_change_repo_pr(&ChangeRepoPr {
+            id: "pr-mix-b".into(),
+            run_id: mix_run.id.clone(),
+            plan_id: mix_plan.id.clone(),
+            change_id: "ch-mix-b".into(),
+            repo_id: mix_repo.id.clone(),
+            repo_slug: mix_repo.slug.clone(),
+            delivery_mode: DeliveryMode::LocalMerge,
+            branch: "feat/b".into(),
+            base_branch: "main".into(),
+            merge_order: 0,
+            pr_number: None,
+            pr_url: None,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: Some(now_ms),
+            last_poll_error: None,
+            expected_head_sha: Some(sha_b.clone()),
+            remote_head_sha: Some(sha_b.clone()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: None,
+            branch_point_sha: None,
+            restack_state: RestackState::Idle,
+            merge_commit_sha: Some(sha_b),
+            state: ChangePrState::Merged,
+            cursor_json: "{}".into(),
+            updated_at_ms: now_ms,
+        })
+        .unwrap();
+        s.upsert_task_memory_entry(&TaskMemoryEntry {
+            id: "tm-mix-sched".into(),
+            run_id: mix_run.id.clone(),
+            change_id: None,
+            scope_kind: TaskMemoryScopeKind::Initiative,
+            mem_key: "control/pending_action/schedule_loop".into(),
+            content: r#"{"kind":"schedule_loop"}"#.into(),
+            content_sha256: "mixsched".into(),
+            revision: 1,
+            updated_at_ms: now_ms,
+        })
+        .unwrap();
+    }
+    let sched_err = app_state
+        .engine
+        .reconcile_pending_v2_control_actions_for_run(&app_state.store, &mix_run.id, now_ms + 10)
+        .await;
+    assert!(
+        sched_err.is_err(),
+        "materializing Child C with divergent mixed parents (factory/int-a vs main) MUST fail closed!"
     );
 }

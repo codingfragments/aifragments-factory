@@ -732,13 +732,9 @@ where
         }
     };
 
-    // P0 #4: Re-verify takeover, active Plan, and attempt ownership IMMEDIATELY BEFORE final
-    // source-repository mutation (after detached git prep completes)!
-    before_integrate()?;
-
-    // Guarded final ref/checkout integration (P0 #2):
-    // Re-check whether `target_branch` is currently checked out in `source_path` OR in ANY other
-    // linked worktree of this repository before mutating!
+    // Guarded final ref/checkout integration (P0 #2 & P0 #4):
+    // Perform all read-only inspections FIRST, then invoke `before_integrate()` IMMEDIATELY
+    // before the single mutating git command (`merge --ff-only` or `update-ref`)!
     let (rc_cur_now, cur_branch_now, _) = run_git(
         transport,
         source_path,
@@ -767,6 +763,8 @@ where
                 integration_branch,
             });
         }
+        // P0 #4: Final takeover/eligibility check IMMEDIATELY before mutating `source_path`!
+        before_integrate()?;
         // P0 #2: `--no-overwrite-ignore` prevents fast-forward from overwriting personal ignored
         // files if an incoming commit adds a path matching `.gitignore`!
         let (rc_ff, _, ff_err) = run_git(
@@ -811,6 +809,8 @@ where
             });
         }
 
+        // P0 #4: Final takeover/eligibility check IMMEDIATELY before mutating `target_ref`!
+        before_integrate()?;
         // Atomic CAS `git update-ref` on unattached target branch (refuses concurrent ref drift!)
         let zero_oid = "0000000000000000000000000000000000000000";
         let old_oid = if target_existed {

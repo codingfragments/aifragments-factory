@@ -8494,39 +8494,23 @@ impl FactoryEngine {
             std::collections::BTreeMap::new();
 
         // P1 #10: Seed base overrides for BOTH unmerged stacked parents AND locally delivered
-        // parents (`LocalBranch` or `LocalMerge` into non-default integration branch) so dependent
-        // Changes ALWAYS see parent commits even when `default_branch` was untouched!
+        // non-default parents (`LocalBranch` or `LocalMerge` into non-default integration branch).
+        // Whenever ANY same-repo parent requires a non-default override, include ALL same-repo
+        // delivered parents (including default-branch deliveries!) in the ancestry check so
+        // divergent mixed parents (e.g. Parent A on `factory/int` + Parent B merged into `main`)
+        // fail closed instead of silently losing Parent B's work!
         for repo in &target_repo_objs {
-            let parent_candidates: Vec<&Change> = change
+            let all_same_repo_parents: Vec<&Change> = change
                 .depends_on
                 .iter()
                 .filter_map(|dep| plan_changes.iter().find(|c| c.slug == *dep || c.id == *dep))
-                .filter(|p| {
-                    if !p.target_repos.iter().any(|rid| rid == &repo.id) {
-                        return false;
-                    }
-                    if change.branch_strategy == BranchStrategy::Stacked
-                        && p.status != ChangeStatus::Merged
-                    {
-                        return true;
-                    }
-                    plan_prs.iter().any(|pr| {
-                        pr.plan_id == change.plan_id
-                            && pr.change_id == p.id
-                            && pr.repo_id == repo.id
-                            && (pr.delivery_mode == DeliveryMode::LocalBranch
-                                || (pr.delivery_mode == DeliveryMode::LocalMerge
-                                    && pr.base_branch != repo.default_branch))
-                    })
-                })
+                .filter(|p| p.target_repos.iter().any(|rid| rid == &repo.id))
                 .collect();
 
-            if parent_candidates.len() > 1 {
-                // P1 #10: If multiple same-repo parents were locally delivered off `default_branch`,
-                // resolve a single common descendant containing all parent commits, or FAIL CLOSED
-                // instead of silently falling back to `default_branch` and losing parent work!
-                let any_local_non_default = parent_candidates.iter().any(|p| {
-                    plan_prs.iter().any(|pr| {
+            let needs_non_default_override = all_same_repo_parents.iter().any(|p| {
+                (change.branch_strategy == BranchStrategy::Stacked
+                    && p.status != ChangeStatus::Merged)
+                    || plan_prs.iter().any(|pr| {
                         pr.plan_id == change.plan_id
                             && pr.change_id == p.id
                             && pr.repo_id == repo.id
@@ -8534,118 +8518,124 @@ impl FactoryEngine {
                                 || (pr.delivery_mode == DeliveryMode::LocalMerge
                                     && pr.base_branch != repo.default_branch))
                     })
-                });
-                if any_local_non_default {
-                    let (node_rec, proj_roots, repo_overrides) = self
-                        .resolve_executing_node_and_mappings(
-                            store,
-                            chrono::Utc::now().timestamp_millis(),
-                        )?;
-                    let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
-                        &node_rec,
-                        project,
-                        repo,
-                        &proj_roots,
-                        &repo_overrides,
+            });
+
+            if !needs_non_default_override {
+                continue;
+            }
+
+            let parent_candidates = all_same_repo_parents;
+
+            if parent_candidates.len() > 1 {
+                let (node_rec, proj_roots, repo_overrides) = self
+                    .resolve_executing_node_and_mappings(
+                        store,
+                        chrono::Utc::now().timestamp_millis(),
                     )?;
-                    crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
-                        self.transport.as_ref(),
-                        &resolved,
-                        None,
-                    )
-                    .await?;
-                    let mut shas: Vec<String> = Vec::with_capacity(parent_candidates.len());
-                    for p in &parent_candidates {
-                        let pr = plan_prs.iter().find(|pr| {
-                            pr.plan_id == change.plan_id
-                                && pr.change_id == p.id
-                                && pr.repo_id == repo.id
+                let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                    &node_rec,
+                    project,
+                    repo,
+                    &proj_roots,
+                    &repo_overrides,
+                )?;
+                crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                    self.transport.as_ref(),
+                    &resolved,
+                    None,
+                )
+                .await?;
+                let mut shas: Vec<String> = Vec::with_capacity(parent_candidates.len());
+                for p in &parent_candidates {
+                    let pr = plan_prs.iter().find(|pr| {
+                        pr.plan_id == change.plan_id
+                            && pr.change_id == p.id
+                            && pr.repo_id == repo.id
+                    });
+                    let pref = pr
+                        .and_then(|x| {
+                            x.merge_commit_sha
+                                .clone()
+                                .or_else(|| x.expected_head_sha.clone())
+                        })
+                        .or_else(|| {
+                            p.workspace
+                                .repos
+                                .iter()
+                                .find(|w| w.repo_id == repo.id)
+                                .map(|w| w.branch.clone())
+                        })
+                        .ok_or_else(|| {
+                            EngineError::InvalidState(format!(
+                                "cannot resolve commit ref for parent `{}` in repo `{}`",
+                                p.slug, repo.slug
+                            ))
+                        })?;
+                    let rev = self
+                        .transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                resolved.git_dir.clone(),
+                                "rev-parse".into(),
+                                pref.clone(),
+                            ],
+                            None,
+                            std::time::Duration::from_secs(15),
+                        )
+                        .await?;
+                    if rev.exit_code != 0 {
+                        return Err(EngineError::GitFailed {
+                            repo: repo.slug.clone(),
+                            message: format!(
+                                "failed to resolve parent ref `{pref}`: {}",
+                                rev.stderr.trim()
+                            ),
                         });
-                        let pref = pr
-                            .and_then(|x| {
-                                x.merge_commit_sha
-                                    .clone()
-                                    .or_else(|| x.expected_head_sha.clone())
-                            })
-                            .or_else(|| {
-                                p.workspace
-                                    .repos
-                                    .iter()
-                                    .find(|w| w.repo_id == repo.id)
-                                    .map(|w| w.branch.clone())
-                            })
-                            .ok_or_else(|| {
-                                EngineError::InvalidState(format!(
-                                    "cannot resolve commit ref for locally-delivered parent `{}` in repo `{}`",
-                                    p.slug, repo.slug
-                                ))
-                            })?;
-                        let rev = self
+                    }
+                    shas.push(rev.stdout.trim().to_string());
+                }
+                let mut winner: Option<String> = None;
+                for cand in &shas {
+                    let mut covers_all = true;
+                    for other in &shas {
+                        if other == cand {
+                            continue;
+                        }
+                        let anc = self
                             .transport
                             .exec(
                                 &[
                                     "git".into(),
                                     "-C".into(),
                                     resolved.git_dir.clone(),
-                                    "rev-parse".into(),
-                                    pref.clone(),
+                                    "merge-base".into(),
+                                    "--is-ancestor".into(),
+                                    other.clone(),
+                                    cand.clone(),
                                 ],
                                 None,
                                 std::time::Duration::from_secs(15),
                             )
                             .await?;
-                        if rev.exit_code != 0 {
-                            return Err(EngineError::GitFailed {
-                                repo: repo.slug.clone(),
-                                message: format!(
-                                    "failed to resolve parent ref `{pref}`: {}",
-                                    rev.stderr.trim()
-                                ),
-                            });
-                        }
-                        shas.push(rev.stdout.trim().to_string());
-                    }
-                    let mut winner: Option<String> = None;
-                    for cand in &shas {
-                        let mut covers_all = true;
-                        for other in &shas {
-                            if other == cand {
-                                continue;
-                            }
-                            let anc = self
-                                .transport
-                                .exec(
-                                    &[
-                                        "git".into(),
-                                        "-C".into(),
-                                        resolved.git_dir.clone(),
-                                        "merge-base".into(),
-                                        "--is-ancestor".into(),
-                                        other.clone(),
-                                        cand.clone(),
-                                    ],
-                                    None,
-                                    std::time::Duration::from_secs(15),
-                                )
-                                .await?;
-                            if anc.exit_code != 0 {
-                                covers_all = false;
-                                break;
-                            }
-                        }
-                        if covers_all {
-                            winner = Some(cand.clone());
+                        if anc.exit_code != 0 {
+                            covers_all = false;
                             break;
                         }
                     }
-                    let Some(common_tip) = winner else {
-                        return Err(EngineError::InvalidState(format!(
-                            "change `{}` depends on multiple divergent locally-delivered parent changes in repo `{}` — cannot choose a single unambiguous base without losing parent work",
-                            change.slug, repo.slug
-                        )));
-                    };
-                    base_overrides.insert(repo.id.clone(), common_tip);
+                    if covers_all {
+                        winner = Some(cand.clone());
+                        break;
+                    }
                 }
+                let Some(common_tip) = winner else {
+                    return Err(EngineError::InvalidState(format!(
+                        "change `{}` depends on multiple divergent parent changes in repo `{}` (including non-default local delivery) — cannot choose a single unambiguous base without losing parent work",
+                        change.slug, repo.slug
+                    )));
+                };
+                base_overrides.insert(repo.id.clone(), common_tip);
             } else if parent_candidates.len() == 1 {
                 let parent = parent_candidates[0];
                 let parent_pr = plan_prs.iter().find(|pr| {
