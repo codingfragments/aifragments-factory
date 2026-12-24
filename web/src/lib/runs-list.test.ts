@@ -45,6 +45,76 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 		expect(allNonArchived.some((r) => r.run.id === doneRun.id)).toBe(false);
 		// Attention-needing runs must sort ahead of quiet active/terminal runs
 		expect(allNonArchived[0].needsAttention).toBe(true);
+
+		// Directly exercise active, attention, terminal, project, workflow, requirement-archived, created_desc, cost_desc!
+		const reqArchivedRun = snap.runs.find(
+			(r) =>
+				r.id !== doneRun.id &&
+				r.status !== 'completed' &&
+				snap.requirements.find((req) => req.id === r.requirement_id)?.project_id !== 'proj-atlas'
+		)!;
+		const reqObj = snap.requirements.find((r) => r.id === reqArchivedRun.requirement_id)!;
+		reqObj.status = 'archived';
+		const rows2 = buildRunListRows(snap);
+
+		const archivedBucket = filterAndSortRunRows(rows2, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'archived',
+			sort: 'updated_desc'
+		});
+		expect(archivedBucket.some((r) => r.run.id === reqArchivedRun.id)).toBe(true);
+
+		const activeBucket = filterAndSortRunRows(rows2, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'active',
+			sort: 'created_desc'
+		});
+		expect(activeBucket.every((r) => !r.isTerminal && !r.isArchived)).toBe(true);
+		for (let i = 1; i < activeBucket.length; i += 1) {
+			expect(activeBucket[i - 1].run.created_at_ms).toBeGreaterThanOrEqual(
+				activeBucket[i].run.created_at_ms
+			);
+		}
+
+		const attentionBucket = filterAndSortRunRows(rows2, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'attention',
+			sort: 'cost_desc'
+		});
+		expect(attentionBucket.length).toBeGreaterThan(0);
+		expect(attentionBucket.every((r) => r.needsAttention && !r.isArchived)).toBe(true);
+		for (let i = 1; i < attentionBucket.length; i += 1) {
+			expect(attentionBucket[i - 1].costUsd).toBeGreaterThanOrEqual(attentionBucket[i].costUsd);
+		}
+
+		const terminalBucket = filterAndSortRunRows(rows2, {
+			projectId: 'all',
+			workflowId: 'all',
+			query: '',
+			status: 'terminal',
+			sort: 'updated_desc'
+		});
+		expect(terminalBucket.every((r) => r.isTerminal && !r.isArchived)).toBe(true);
+
+		const projFiltered = filterAndSortRunRows(rows2, {
+			projectId: 'proj-atlas',
+			workflowId: 'default-sdlc-v1',
+			query: '',
+			status: 'all',
+			sort: 'updated_desc'
+		});
+		expect(projFiltered.length).toBeGreaterThan(0);
+		expect(
+			projFiltered.every(
+				(r) => r.projectId === 'proj-atlas' && r.run.workflow_id === 'default-sdlc-v1'
+			)
+		).toBe(true);
 	});
 
 	it('searches across branch names, run IDs, and PR numbers and ignores superseded-plan conflicts', () => {

@@ -32,6 +32,17 @@
 		filterAndSortRunRows(allRows, { query, projectId, workflowId, status, sort })
 	);
 
+	// P1 #6: Immediately invalidate stale abort confirmation if SSE transitions that run to terminal/archived!
+	$effect(() => {
+		const cid = confirmingAbortRunId;
+		if (!cid) return;
+		const row = allRows.find((r) => r.run.id === cid);
+		if (!row || row.isTerminal || row.isArchived || !missionStore.canMutate) {
+			confirmingAbortRunId = null;
+			abortReason = '';
+		}
+	});
+
 	const STATUS_TABS: ReadonlyArray<{ id: RunListStatusFilter; label: string }> = [
 		{ id: 'all', label: 'All' },
 		{ id: 'active', label: 'Active' },
@@ -55,11 +66,20 @@
 	}
 
 	async function handleConfirmAbort(runId: string) {
-		if (busyRunIds.has(runId)) return;
+		if (busyRunIds.has(runId) || !missionStore.canMutate) return;
+		const currentRow = allRows.find((r) => r.run.id === runId);
+		if (!currentRow || currentRow.isTerminal || currentRow.isArchived) {
+			if (confirmingAbortRunId === runId) {
+				confirmingAbortRunId = null;
+				abortReason = '';
+			}
+			return;
+		}
+		const reason = abortReason.trim() || undefined;
 		setBusy(runId, true);
 		try {
-			const ok = await missionStore.abortRun(runId, abortReason.trim() || undefined);
-			if (ok) {
+			const ok = await missionStore.abortRun(runId, reason);
+			if (ok && confirmingAbortRunId === runId) {
 				confirmingAbortRunId = null;
 				abortReason = '';
 			}
@@ -107,14 +127,13 @@
 
 	<!-- Filter & Search Bar -->
 	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-3">
-		<div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filter runs by status">
+		<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter runs by status">
 			{#each STATUS_TABS as tab (tab.id)}
 				{@const active = status === tab.id}
 				{@const count = statusCounts[tab.id]}
 				<button
 					type="button"
-					role="tab"
-					aria-selected={active}
+					aria-pressed={active}
 					onclick={() => (status = tab.id)}
 					class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition cursor-pointer {active
 						? 'border-ctp-lavender/50 bg-ctp-lavender/18 text-ctp-lavender font-semibold'
@@ -334,7 +353,7 @@
 						{/each}
 					</div>
 
-					{#if confirmingAbortRunId === row.run.id}
+					{#if confirmingAbortRunId === row.run.id && !row.isTerminal && !row.isArchived && missionStore.canMutate}
 						<div class="rounded-lg border border-ctp-red/45 bg-ctp-red/10 p-2.5 flex flex-wrap items-center gap-2 text-xs">
 							<span class="font-medium text-ctp-status-red">Confirm abort &amp; archive:</span>
 							<input

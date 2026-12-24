@@ -4,6 +4,11 @@ import { deepClonePlain } from './harnesses';
 import { isBuiltinPersonaId } from './hub';
 import { SharedLiveTransport } from './live-sync';
 import {
+	normalizeOptionalPreferenceId,
+	normalizeRequirementLabels,
+	utf8ByteLength
+} from './requirement-edit';
+import {
 	createStaticDemoSnapshot,
 	STATIC_DEMO_ARTIFACTS,
 	STATIC_DEMO_EVENTS,
@@ -803,29 +808,43 @@ export class FactoryMissionStore {
 	async updateRequirement(
 		requirementId: string,
 		patch: PatchRequirementRequest
-	): Promise<Requirement | null> {
+	): Promise<{ ok: true; requirement: Requirement } | { ok: false; error: string }> {
 		if (this.staticMode) {
 			const req = this.snapshot.requirements.find((r) => r.id === requirementId);
-			if (!req) return null;
+			if (!req) {
+				return { ok: false, error: `Requirement ${requirementId} not found.` };
+			}
 			if (req.status !== 'queued') {
-				this.showNotice(
-					'error',
-					'Only queued requirements can be edited (Demo)',
-					`Requirement status is ${req.status}`
-				);
-				return null;
+				const error = `Only queued requirements can be edited (status is ${req.status}).`;
+				this.showNotice('error', 'Cannot edit requirement (Demo)', error);
+				return { ok: false, error };
+			}
+			if (patch.title !== undefined) {
+				const trimmed = patch.title.trim();
+				if (!trimmed || trimmed.length > 300) {
+					return { ok: false, error: 'requirement title must be 1..=300 non-empty characters' };
+				}
+			}
+			if (patch.description !== undefined && utf8ByteLength(patch.description.trim()) > 65_536) {
+				return { ok: false, error: 'requirement description exceeds 65536 bytes' };
+			}
+			let normalizedLabels: string[] | undefined;
+			if (patch.labels !== undefined) {
+				const norm = normalizeRequirementLabels(patch.labels);
+				if (!norm.ok) return norm;
+				normalizedLabels = norm.labels;
 			}
 			if (patch.title !== undefined) req.title = patch.title.trim();
 			if (patch.description !== undefined) req.description = patch.description.trim();
 			if (patch.work_kind !== undefined) req.work_kind = patch.work_kind;
 			if (patch.priority !== undefined) req.priority = patch.priority;
-			if (patch.labels !== undefined) req.labels = [...patch.labels];
+			if (normalizedLabels !== undefined) req.labels = normalizedLabels;
 			if (patch.target_repo_ids !== undefined) req.target_repo_ids = [...patch.target_repo_ids];
 			if (patch.preferred_workflow_id !== undefined) {
-				req.preferred_workflow_id = patch.preferred_workflow_id ?? null;
+				req.preferred_workflow_id = normalizeOptionalPreferenceId(patch.preferred_workflow_id);
 			}
 			if (patch.preferred_harness_id !== undefined) {
-				req.preferred_harness_id = patch.preferred_harness_id ?? null;
+				req.preferred_harness_id = normalizeOptionalPreferenceId(patch.preferred_harness_id);
 			}
 			if (patch.archive) {
 				req.status = 'archived';
@@ -835,7 +854,7 @@ export class FactoryMissionStore {
 				patch.archive ? 'Queued requirement archived (Demo)' : 'Requirement updated (Demo)',
 				req.title
 			);
-			return req;
+			return { ok: true, requirement: req };
 		}
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
@@ -846,19 +865,24 @@ export class FactoryMissionStore {
 				DEFAULT_API_BASE,
 				signal
 			);
-			if (gen !== this.modeGeneration) return null;
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before save completed.' };
+			}
 			await this.refreshState();
-			if (gen !== this.modeGeneration) return null;
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before refresh completed.' };
+			}
 			this.showNotice(
 				'success',
 				patch.archive ? 'Queued requirement archived' : 'Requirement updated',
 				updated.title
 			);
-			return updated;
+			return { ok: true, requirement: updated };
 		} catch (err) {
-			if (gen !== this.modeGeneration) return null;
-			this.showNotice('error', 'Failed to update requirement', String(err));
-			return null;
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen !== this.modeGeneration) return { ok: false, error };
+			this.showNotice('error', 'Failed to update requirement', error);
+			return { ok: false, error };
 		}
 	}
 

@@ -14,6 +14,7 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
+	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
@@ -207,12 +208,21 @@
 		}
 	});
 
+	// Auto-clear Drawer abort confirmation if SSE transitions the run to terminal/archived!
+	$effect(() => {
+		if ((isTerminalRun || isArchivedRun || !missionStore.canMutate) && confirmingAbort) {
+			confirmingAbort = false;
+			abortReason = '';
+		}
+	});
+
 	async function handleDrawerAbortRun() {
-		if (!run || abortingRun) return;
+		if (!run || isTerminalRun || isArchivedRun || !missionStore.canMutate || abortingRun) return;
+		const targetRunId = run.id;
 		abortingRun = true;
 		try {
-			const ok = await missionStore.abortRun(run.id, abortReason.trim() || undefined);
-			if (ok) {
+			const ok = await missionStore.abortRun(targetRunId, abortReason.trim() || undefined);
+			if (ok && run?.id === targetRunId) {
 				confirmingAbort = false;
 				abortReason = '';
 			}
@@ -224,16 +234,26 @@
 	async function handleDrawerAddComment(ev: SubmitEvent) {
 		ev.preventDefault();
 		if (!run || savingComment) return;
-		const body = (commentDraftByRun[run.id] ?? '').trim();
+		const targetRunId = run.id;
+		const submittedRaw = commentDraftByRun[targetRunId] ?? '';
+		const body = submittedRaw.trim();
 		if (!body) return;
+		const stageId = latestAttempt?.stage_id ?? null;
+		const attemptId = latestAttempt?.id ?? null;
 		savingComment = true;
 		try {
-			const saved = await missionStore.addRunComment(run.id, body, {
-				stageId: latestAttempt?.stage_id ?? null,
-				attemptId: latestAttempt?.id ?? null
+			const saved = await missionStore.addRunComment(targetRunId, body, {
+				stageId,
+				attemptId
 			});
 			if (saved) {
-				commentDraftByRun[run.id] = '';
+				// P1 #3: Clear ONLY `targetRunId`'s draft and ONLY if still unchanged — never erasing
+				// another run's draft or text edited while the request was in flight!
+				commentDraftByRun = reconcileCommentDraftAfterSave(
+					commentDraftByRun,
+					targetRunId,
+					submittedRaw
+				);
 			}
 		} finally {
 			savingComment = false;
@@ -596,7 +616,7 @@
 				</div>
 			{/if}
 
-			{#if confirmingAbort && !isTerminalRun}
+			{#if confirmingAbort && !isTerminalRun && !isArchivedRun && missionStore.canMutate}
 				<div class="rounded-lg border border-ctp-red/50 bg-ctp-red/10 p-2.5 space-y-2 text-xs">
 					<div class="font-medium text-ctp-status-red">
 						Abort this Run and archive its task?
