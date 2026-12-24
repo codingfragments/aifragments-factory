@@ -1803,7 +1803,23 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		const store = new FactoryMissionStore();
 		store.enableStaticDemoMode();
 
-		const proj = store.snapshot.projects[0];
+		const proj = store.snapshot.projects.find((p) => p.id === 'proj-atlas')!;
+		expect(proj).toBeDefined();
+		// Confirm Atlas fixtures actually have run_comments, task memory_docs, and runEvents BEFORE delete!
+		expect(
+			store.snapshot.run_comments.some((c) =>
+				store.snapshot.requirements
+					.filter((r) => r.project_id === proj.id)
+					.some((r) => r.id === c.requirement_id)
+			)
+		).toBe(true);
+		expect(store.runEvents['run-atlas-checkout']?.length).toBeGreaterThan(0);
+		expect(
+			store.snapshot.memory_docs.some(
+				(d) => d.layer === 'task' && d.scope_id === 'req-atlas-stacked-v2'
+			)
+		).toBe(true);
+
 		// Active runs block deletion
 		const blocked = await store.deleteProject(proj.id);
 		expect(blocked.ok).toBe(false);
@@ -1821,12 +1837,15 @@ describe('Harness profiles & model catalog mode isolation (P0 #4 / P0 #5)', () =
 		const deleted = await store.deleteProject(proj.id);
 		expect(deleted.ok).toBe(true);
 		expect(store.snapshot.projects.some((p) => p.id === proj.id)).toBe(false);
-		// P2 #9: Static demo deleteProject MUST clean ALL dependent records and detach feedback!
+		// P2 #9: Static demo deleteProject MUST clean ALL dependent records (incl. task memory & runEvents)!
 		expect(store.snapshot.run_comments.some((c) => reqIds.has(c.requirement_id))).toBe(false);
 		expect(store.snapshot.feedback_items.some((f) => f.project_id === proj.id)).toBe(false);
+		expect(store.runEvents['run-atlas-checkout']).toBeUndefined();
 		expect(
 			store.snapshot.memory_docs.some(
-				(d) => d.layer === 'project' && (d.scope_id === proj.id || d.scope_id === proj.slug)
+				(d) =>
+					(d.layer === 'project' && (d.scope_id === proj.id || d.scope_id === proj.slug)) ||
+					(d.layer === 'task' && reqIds.has(d.scope_id))
 			)
 		).toBe(false);
 

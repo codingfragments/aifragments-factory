@@ -537,5 +537,232 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
         "deleting a Project MUST NEVER touch the user's source git repository on disk"
     );
 
+    // 5. P1 #3 r2 regressions:
+    //    (a) Distinct-root shared repo slug: Project A on root A (repo `shared`) with `repos/shared/notes.md`,
+    //        Project B on root B (repo `shared`). Deleting A MUST write `.factory-retired` in root A so
+    //        creating Project C on root A succeeds!
+    let root_a = tmp.join("mem-root-a");
+    let root_b = tmp.join("mem-root-b");
+    std::fs::create_dir_all(root_a.join("repos/shared")).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let repo_a = tmp.join("src-a");
+    let repo_b = tmp.join("src-b");
+    let repo_c = tmp.join("src-c");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    init_git_repo(&repo_c);
+
+    let p_a: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "roota".into(),
+                            name: "RootA".into(),
+                            memory_root: Some(root_a.to_string_lossy().into_owned()),
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "shared".into(),
+                                local_path: repo_a.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    std::fs::write(root_a.join("repos/shared/notes.md"), "# Shared Root A\n").unwrap();
+    let _p_b: CreateProjectResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::post("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&CreateProjectRequest {
+                            slug: "rootb".into(),
+                            name: "RootB".into(),
+                            memory_root: Some(root_b.to_string_lossy().into_owned()),
+                            trust_project_pi: false,
+                            strict_arch_blocking: false,
+                            default_harness_id: None,
+                            repositories: vec![CreateRepositoryInput {
+                                slug: "shared".into(),
+                                local_path: repo_b.to_string_lossy().into_owned(),
+                                git_url: None,
+                                rel_path: None,
+                                default_branch: "main".into(),
+                                arch_role: "web".into(),
+                                in_repo_memory_paths: vec![],
+                            }],
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let r_del_a = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/projects/{}", p_a.project.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_del_a.status(), StatusCode::OK);
+    assert!(
+        root_a
+            .join("repos/shared")
+            .join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER)
+            .is_file(),
+        "root-scoped retirement MUST tombstone root_a/repos/shared even when distinct root_b has slug `shared`"
+    );
+    let r_p_c = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "rootc".into(),
+                        name: "RootC".into(),
+                        memory_root: Some(root_a.to_string_lossy().into_owned()),
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "other".into(),
+                            local_path: repo_c.to_string_lossy().into_owned(),
+                            git_url: None,
+                            rel_path: None,
+                            default_branch: "main".into(),
+                            arch_role: "api".into(),
+                            in_repo_memory_paths: vec![],
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_p_c.status(), StatusCode::OK);
+
+    //    (b) Retired project-qualified `repos/alpha/oldrepo/notes.md` MUST NOT be recursively
+    //        adopted by an unrelated surviving repository whose slug is `alpha` on strict rescan!
+    let root_q = tmp.join("mem-root-q");
+    std::fs::create_dir_all(root_q.join("repos/alpha/oldrepo")).unwrap();
+    std::fs::write(
+        root_q.join("repos/alpha/oldrepo/notes.md"),
+        "# Alpha Old Secret\nalpha_retired_qualified_token\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root_q
+            .join("repos/alpha")
+            .join(factory_memory::RETIRED_MEMORY_SCOPE_MARKER),
+        r#"{"scope_kind":"project_qualified","retired_project_slug":"alpha"}"#,
+    )
+    .unwrap();
+    let mem_q = factory_memory::MemoryRepository::open(&root_q).unwrap();
+    let scanned_q = mem_q
+        .scan_all_with_owners(&[factory_memory::RepoOwnerHint {
+            project_id: "proj-other".into(),
+            project_slug: "otherproj".into(),
+            repo_id: "repo-alpha-survivor".into(),
+            repo_slug: "alpha".into(),
+        }])
+        .expect("strict scan must cleanly skip retired project_qualified directory");
+    assert!(
+        scanned_q.is_empty(),
+        "retired project_qualified repos/alpha/ MUST NOT be indexed for unrelated repo slug `alpha`: {scanned_q:?}"
+    );
+    assert!(root_q.join("repos/alpha/oldrepo/notes.md").exists());
+
+    //    (c) Unwritable memory scope directory MUST fail DELETE before committing SQLite deletion!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_ro = tmp.join("mem-root-ro");
+        let ro_proj_dir = root_ro.join("projects/readonlyproj");
+        std::fs::create_dir_all(&ro_proj_dir).unwrap();
+        let repo_ro = tmp.join("src-ro");
+        init_git_repo(&repo_ro);
+        let p_ro: CreateProjectResponse = json_body(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&CreateProjectRequest {
+                                slug: "readonlyproj".into(),
+                                name: "ReadOnlyProj".into(),
+                                memory_root: Some(root_ro.to_string_lossy().into_owned()),
+                                trust_project_pi: false,
+                                strict_arch_blocking: false,
+                                default_harness_id: None,
+                                repositories: vec![CreateRepositoryInput {
+                                    slug: "roapp".into(),
+                                    local_path: repo_ro.to_string_lossy().into_owned(),
+                                    git_url: None,
+                                    rel_path: None,
+                                    default_branch: "main".into(),
+                                    arch_role: "web".into(),
+                                    in_repo_memory_paths: vec![],
+                                }],
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        std::fs::set_permissions(&ro_proj_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r_ro_del = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/projects/{}", p_ro.project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        std::fs::set_permissions(&ro_proj_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            r_ro_del.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unwritable memory directory must fail DELETE cleanly before committing SQLite deletion"
+        );
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_projects()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == p_ro.project.id),
+            "project MUST remain intact in SQLite when tombstone write fails"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

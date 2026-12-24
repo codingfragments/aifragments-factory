@@ -23,6 +23,28 @@ fn is_retired_memory_scope_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_retired_project_qualified_repo_dir(dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RetiredMarker {
+        #[serde(default)]
+        scope_kind: Option<String>,
+    }
+    let marker = dir.join(RETIRED_MEMORY_SCOPE_MARKER);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 8192 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    serde_yaml::from_str::<RetiredMarker>(&raw)
+        .ok()
+        .and_then(|m| m.scope_kind)
+        .is_some_and(|k| k == "project_qualified")
+}
+
 const ALLOWED_EXTENSIONS: &[&str] = &["md", "markdown", "yaml", "yml"];
 
 /// Stable entity-ownership hint used during Factory Memory scans so `scope_owner_id`
@@ -602,6 +624,12 @@ impl MemoryRepository {
                             &mut docs,
                         )?;
                     }
+                    continue;
+                }
+
+                // P1 #3: Never let an unrelated surviving repository whose slug happens to match a
+                // deleted project's slug adopt a retired project-qualified `repos/<deleted_proj>/` tree!
+                if is_retired_project_qualified_repo_dir(&sub) {
                     continue;
                 }
 

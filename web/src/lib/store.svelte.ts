@@ -2093,6 +2093,9 @@ export class FactoryMissionStore {
 				(c) => !deletedRunIds.has(c.run_id) && !projReqIds.has(c.requirement_id)
 			);
 			this.snapshot.memory_docs = this.snapshot.memory_docs.filter((doc) => {
+				if (doc.layer === 'task') {
+					if (projReqIds.has(doc.scope_id) || deletedRunIds.has(doc.scope_id)) return false;
+				}
 				if (doc.layer === 'project') {
 					if (doc.scope_id === projectId) return false;
 					if (doc.scope_id === proj.slug && !survivingProjectKeys.has(proj.slug)) return false;
@@ -2106,6 +2109,13 @@ export class FactoryMissionStore {
 				}
 				return true;
 			});
+			const nextRunEvents: Record<string, HarnessEvent[]> = {};
+			for (const [rid, evs] of Object.entries(this.runEvents)) {
+				if (!deletedRunIds.has(rid)) {
+					nextRunEvents[rid] = evs;
+				}
+			}
+			this.runEvents = nextRunEvents;
 			this.snapshot.feedback_items = this.snapshot.feedback_items.map((f) => ({
 				...f,
 				project_id: f.project_id === projectId ? null : f.project_id,
