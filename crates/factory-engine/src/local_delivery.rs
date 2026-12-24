@@ -308,7 +308,7 @@ async fn verify_shared_git_common_dir(
 ///   runs `git reset --hard` or `git clean -fd` inside `source_path` (P0 #2).
 /// - Crash-idempotent across all 3 merge modes via `Factory-Change-Head: <sha>` trailer (P1 #7).
 #[allow(clippy::too_many_arguments)]
-pub async fn deliver_single_local_repo(
+pub async fn deliver_single_local_repo<F>(
     transport: &dyn NodeTransport,
     work_root: &Path,
     run_id: &str,
@@ -322,7 +322,11 @@ pub async fn deliver_single_local_repo(
     target_branch_override: Option<&str>,
     merge_order: u32,
     now_ms: i64,
-) -> EngineResult<LocalRepoDeliveryOutcome> {
+    before_integrate: F,
+) -> EngineResult<LocalRepoDeliveryOutcome>
+where
+    F: Fn() -> EngineResult<()>,
+{
     let integration_branch = integration_branch_for_run(requirement_slug, run_id);
     let target_branch = target_branch_override
         .map(str::trim)
@@ -513,7 +517,9 @@ pub async fn deliver_single_local_repo(
         (false, def_sha_out.trim().to_string())
     };
 
-    // P1 #7: Crash-idempotent replay detection across ALL 3 merge modes (including Squash via trailer!).
+    // P1 #7: Crash-idempotent replay across ALL 3 merge modes — searches reachable history on
+    // `base_sha` for the deterministic `Factory-Change-Head: <sha>` trailer so intervening commits
+    // on `target_branch` after a crash NEVER defeat squash replay!
     let trailer_marker = format!("Factory-Change-Head: {change_head_sha}");
     if target_existed {
         let (rc_anc, _, _) = run_git(
@@ -522,13 +528,7 @@ pub async fn deliver_single_local_repo(
             &["merge-base", "--is-ancestor", &change_head_sha, &base_sha],
         )
         .await?;
-        let (_, tip_msg, _) = run_git(
-            transport,
-            source_path,
-            &["log", "-n", "1", "--format=%B", &base_sha],
-        )
-        .await?;
-        if rc_anc == 0 || tip_msg.contains(&trailer_marker) {
+        if rc_anc == 0 {
             return Ok(LocalRepoDeliveryOutcome::Delivered {
                 pr_record: Box::new(build_local_merged_record(
                     pr_id,
@@ -539,6 +539,38 @@ pub async fn deliver_single_local_repo(
                     target_branch,
                     &change_head_sha,
                     &base_sha,
+                    merge_order,
+                    now_ms,
+                )),
+            });
+        }
+        let (rc_tr, tr_sha_out, _) = run_git(
+            transport,
+            source_path,
+            &[
+                "log",
+                "--fixed-strings",
+                "--grep",
+                &trailer_marker,
+                "-n",
+                "1",
+                "--format=%H",
+                &base_sha,
+            ],
+        )
+        .await?;
+        let matched_squash_sha = tr_sha_out.trim();
+        if rc_tr == 0 && !matched_squash_sha.is_empty() {
+            return Ok(LocalRepoDeliveryOutcome::Delivered {
+                pr_record: Box::new(build_local_merged_record(
+                    pr_id,
+                    run_id,
+                    change,
+                    repo,
+                    worktree,
+                    target_branch,
+                    &change_head_sha,
+                    matched_squash_sha,
                     merge_order,
                     now_ms,
                 )),
@@ -700,9 +732,13 @@ pub async fn deliver_single_local_repo(
         }
     };
 
+    // P0 #4: Re-verify takeover, active Plan, and attempt ownership IMMEDIATELY BEFORE final
+    // source-repository mutation (after detached git prep completes)!
+    before_integrate()?;
+
     // Guarded final ref/checkout integration (P0 #2):
-    // Re-check whether `target_branch` is currently checked out in `source_path` immediately before
-    // updating so concurrent branch switches or concurrent IDE edits NEVER get clobbered!
+    // Re-check whether `target_branch` is currently checked out in `source_path` OR in ANY other
+    // linked worktree of this repository before mutating!
     let (rc_cur_now, cur_branch_now, _) = run_git(
         transport,
         source_path,
@@ -731,16 +767,21 @@ pub async fn deliver_single_local_repo(
                 integration_branch,
             });
         }
-        // Pure fast-forward (`--ff-only`) onto our pre-built commit: NEVER conflicts, NEVER deletes untracked files!
-        let (rc_ff, _, ff_err) =
-            run_git(transport, source_path, &["merge", "--ff-only", &result_sha]).await?;
+        // P0 #2: `--no-overwrite-ignore` prevents fast-forward from overwriting personal ignored
+        // files if an incoming commit adds a path matching `.gitignore`!
+        let (rc_ff, _, ff_err) = run_git(
+            transport,
+            source_path,
+            &["merge", "--ff-only", "--no-overwrite-ignore", &result_sha],
+        )
+        .await?;
         if rc_ff != 0 {
             return Ok(LocalRepoDeliveryOutcome::NeedsHumanGate {
                 repo_id: repo.id.clone(),
                 repo_slug: repo.slug.clone(),
                 kind: LocalMergeBlockKind::DirtyWorkingTree,
                 detail: format!(
-                    "Guarded fast-forward into `{target_branch}` in `{}` refused: {}",
+                    "Guarded fast-forward into `{target_branch}` in `{}` refused (e.g. ignored file collision or dirty state): {}",
                     repo.slug,
                     ff_err.trim()
                 ),
@@ -748,7 +789,29 @@ pub async fn deliver_single_local_repo(
             });
         }
     } else {
-        // Atomic CAS `git update-ref` on non-checked-out target branch (refuses concurrent ref drift!)
+        // P0 #2: Inspect repository-wide worktrees — NEVER `update-ref` a branch that is checked
+        // out in another linked worktree!
+        let (rc_wl, wl_out, wl_err) =
+            run_git(transport, source_path, &["worktree", "list", "--porcelain"]).await?;
+        if rc_wl != 0 {
+            return Err(EngineError::InvalidState(format!(
+                "failed to inspect linked worktrees in `{source_path}`: {}",
+                wl_err.trim()
+            )));
+        }
+        if let Some(other_wt_path) = find_worktree_checking_out_ref(&wl_out, &target_ref) {
+            return Ok(LocalRepoDeliveryOutcome::NeedsHumanGate {
+                repo_id: repo.id.clone(),
+                repo_slug: repo.slug.clone(),
+                kind: LocalMergeBlockKind::DirtyWorkingTree,
+                detail: format!(
+                    "Target branch `{target_branch}` is checked out in another linked worktree (`{other_wt_path}`) — refusing to move its branch ref underneath it"
+                ),
+                integration_branch,
+            });
+        }
+
+        // Atomic CAS `git update-ref` on unattached target branch (refuses concurrent ref drift!)
         let zero_oid = "0000000000000000000000000000000000000000";
         let old_oid = if target_existed {
             base_sha.as_str()
@@ -784,6 +847,23 @@ pub async fn deliver_single_local_repo(
             now_ms,
         )),
     })
+}
+
+fn find_worktree_checking_out_ref(porcelain: &str, target_ref: &str) -> Option<String> {
+    let mut cur_path: Option<String> = None;
+    for line in porcelain.lines() {
+        let trimmed = line.trim();
+        if let Some(p) = trimmed.strip_prefix("worktree ") {
+            cur_path = Some(p.trim().to_string());
+        } else if let Some(br) = trimmed.strip_prefix("branch ") {
+            if br.trim() == target_ref {
+                return cur_path;
+            }
+        } else if trimmed.is_empty() {
+            cur_path = None;
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

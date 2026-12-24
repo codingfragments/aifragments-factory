@@ -2176,8 +2176,13 @@ impl FactoryEngine {
                         }
                     }
                     Some("delivery_mode") => {
-                        if let Some(dm) = workflow.delivery.delivery_mode
-                            && let Ok(val) = serde_json::to_value(dm)
+                        // P1 #14: Sync `None` -> `"auto"` too so `run.workflow_params` NEVER keeps
+                        // a stale non-auto mode contradicting the explicit `delivery_override`!
+                        let eff_dm = workflow
+                            .delivery
+                            .delivery_mode
+                            .unwrap_or(RepositoryDeliveryMode::Auto);
+                        if let Ok(val) = serde_json::to_value(eff_dm)
                             && let Some(s) = val.as_str()
                         {
                             resolved_workflow_params
@@ -4182,13 +4187,112 @@ impl FactoryEngine {
                         (materialized, true)
                     };
 
+                    // P0 #9/#14: Re-resolve & pin per-repository `DeliveryMode` + sync bound
+                    // `workflow_params` whenever enqueue approval edits delivery or target repos!
+                    let mut synced_wf_params = run.workflow_params.clone();
+                    if edited_delivery_override.is_some() {
+                        for (k, pspec) in &workflow.parameters {
+                            match pspec.binds.as_deref() {
+                                Some("branch_strategy") => {
+                                    if let Ok(v) =
+                                        serde_json::to_value(workflow.delivery.branch_strategy)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("merge_mode") => {
+                                    if let Ok(v) =
+                                        serde_json::to_value(workflow.delivery.merge_mode)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("delivery_mode") => {
+                                    let eff_dm = workflow
+                                        .delivery
+                                        .delivery_mode
+                                        .unwrap_or(RepositoryDeliveryMode::Auto);
+                                    if let Ok(v) = serde_json::to_value(eff_dm)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("auto_merge_when_green") => {
+                                    synced_wf_params.insert(
+                                        k.clone(),
+                                        WorkflowParamValue::Bool(
+                                            workflow.delivery.auto_merge_when_green,
+                                        ),
+                                    );
+                                }
+                                Some("start_next_after") => {
+                                    synced_wf_params.insert(
+                                        k.clone(),
+                                        WorkflowParamValue::String(
+                                            workflow.delivery.stacked.start_next_after.clone(),
+                                        ),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let mut updated_pinned_modes: std::collections::BTreeMap<String, DeliveryMode> =
+                        std::collections::BTreeMap::new();
+                    let node_ctx_enq = self.resolve_executing_node_and_mappings(store, now_ms).ok();
+                    let pr_plugin_active_enq = self.pr_plugin.is_some();
+                    let delivery_changed = edited_delivery_override.is_some();
+                    for repo in &resolved_repos {
+                        if !delivery_changed
+                            && let Some(&existing_pin) = run.pinned_delivery_modes.get(&repo.id)
+                        {
+                            updated_pinned_modes.insert(repo.id.clone(), existing_pin);
+                        } else {
+                            let resolved_dir = node_ctx_enq
+                                .as_ref()
+                                .and_then(|(nr, pr, ro)| {
+                                    crate::repo_resolver::NodeRepoResolver::resolve(
+                                        nr, &project, repo, pr, ro,
+                                    )
+                                    .ok()
+                                })
+                                .map(|r| r.git_dir);
+                            let probe = probe_repo_git_remote(
+                                self.transport.as_ref(),
+                                resolved_dir.as_deref(),
+                                repo.git_url.as_deref(),
+                            )
+                            .await;
+                            let (mode, _) = resolve_effective_repo_delivery_mode(
+                                repo,
+                                workflow.delivery.delivery_mode,
+                                &probe,
+                                pr_plugin_active_enq,
+                            );
+                            updated_pinned_modes.insert(repo.id.clone(), mode);
+                        }
+                    }
+
                     // Fail-closed: disable reopening BEFORE persisting the workspace transition
                     // so subsequent failures (e.g. persona lookup) never reopen an already-applied
                     // workspace/target_repo_ids/delivery_override decision.
                     *safe_to_reopen_gate = false;
 
-                    // P1 #3: Persist Requirement, Run, and implicit singleton Plan/Change updates
-                    // inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction!
+                    // P1 #3 & P0 #9: Persist Requirement, Run (including updated workflow_params &
+                    // pinned_delivery_modes), and implicit singleton Plan/Change inside ONE atomic tx!
                     with_store(store, |s| {
                         s.apply_enqueue_workspace_transition_atomic(
                             run_id,
@@ -4198,6 +4302,12 @@ impl FactoryEngine {
                             &new_ws,
                             now_materialized,
                             updated_wf_yaml.as_deref(),
+                            if delivery_changed {
+                                Some(&synced_wf_params)
+                            } else {
+                                None
+                            },
+                            Some(&updated_pinned_modes),
                             workflow.delivery.branch_strategy,
                             now_ms,
                         )?;
@@ -4206,6 +4316,10 @@ impl FactoryEngine {
                     requirement.target_repo_ids = new_repo_ids;
                     run.workspace = new_ws;
                     run.workspace_materialized = now_materialized;
+                    if delivery_changed {
+                        run.workflow_params = synced_wf_params;
+                    }
+                    run.pinned_delivery_modes = updated_pinned_modes;
                 }
 
                 let in_change = gated_attempt.change_id.is_some();
@@ -7152,43 +7266,59 @@ impl FactoryEngine {
         let mut delivered_summaries: Vec<String> = Vec::new();
 
         for (repo, source_git_dir, mode, branch_override, merge_order) in local_targets {
-            let paused_now = with_store(store, |s| {
-                let r_paused = s
-                    .list_runs()?
-                    .into_iter()
-                    .find(|r| r.id == run.id)
-                    .is_none_or(|r| {
-                        matches!(
-                            r.status,
-                            RunStatus::PausedForTakeover
-                                | RunStatus::Completed
-                                | RunStatus::Failed
-                                | RunStatus::Cancelled
-                        )
-                    });
-                let c_paused = s
-                    .list_changes(Some(&run.id), None)?
-                    .into_iter()
-                    .find(|c| c.id == change_id)
-                    .is_none_or(|c| {
-                        matches!(
-                            c.status,
-                            ChangeStatus::PausedForTakeover
-                                | ChangeStatus::Superseded
-                                | ChangeStatus::Cancelled
-                        )
-                    });
-                let a_paused = s.list_stage_attempts(Some(&run.id))?.into_iter().any(|a| {
-                    a.status == StageAttemptStatus::PausedForTakeover
-                        && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
-                });
-                Ok(r_paused || c_paused || a_paused)
-            })?;
-            if paused_now {
-                return Err(EngineError::InvalidState(
-                    "local delivery halted: Run/Change entered takeover or terminal state".into(),
-                ));
-            }
+            let verify_still_eligible = || -> EngineResult<()> {
+                with_store(store, |s| {
+                    let run_ok = s
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run.id)
+                        .is_some_and(|r| {
+                            !matches!(
+                                r.status,
+                                RunStatus::PausedForTakeover
+                                    | RunStatus::Completed
+                                    | RunStatus::Failed
+                                    | RunStatus::Cancelled
+                            )
+                        });
+                    let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+                    let ch_ok = s
+                        .list_changes(Some(&run.id), None)?
+                        .into_iter()
+                        .find(|c| c.id == change_id)
+                        .is_some_and(|c| {
+                            active_plan_id.as_deref() == Some(c.plan_id.as_str())
+                                && !matches!(
+                                    c.status,
+                                    ChangeStatus::PausedForTakeover
+                                        | ChangeStatus::Superseded
+                                        | ChangeStatus::Cancelled
+                                )
+                        });
+                    let any_paused_att =
+                        s.list_stage_attempts(Some(&run.id))?.into_iter().any(|a| {
+                            a.status == StageAttemptStatus::PausedForTakeover
+                                && (a.change_id.is_none()
+                                    || a.change_id.as_deref() == Some(change_id))
+                        });
+                    let source_still_unconsumed = if let Some(gid) = consuming_gate_id {
+                        s.list_unconsumed_resolved_human_stage_decisions()?
+                            .iter()
+                            .any(|(rid, g)| rid == &run.id && g == gid)
+                            && s.is_attempt_current_and_unconsumed(&run.id, &parent_attempt.id)?
+                    } else {
+                        s.is_attempt_current_and_unconsumed(&run.id, &parent_attempt.id)?
+                    };
+                    if !run_ok || !ch_ok || any_paused_att || !source_still_unconsumed {
+                        return Err(EngineError::InvalidState(
+                            "local delivery halted: Run, Plan, Change, Gate, or Takeover state changed before final integration".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            };
+
+            verify_still_eligible()?;
 
             let wt = change
                 .workspace
@@ -7216,6 +7346,7 @@ impl FactoryEngine {
                 branch_override.as_deref(),
                 merge_order,
                 now_ms,
+                verify_still_eligible,
             )
             .await?
             {
@@ -7233,6 +7364,8 @@ impl FactoryEngine {
                             .take(10)
                             .collect::<String>()
                     ));
+                    // P0 #4: Guard per-repo persistence with the exact same eligibility check!
+                    verify_still_eligible()?;
                     with_store(store, |s| {
                         s.upsert_change_repo_pr(&pr_record)?;
                         Ok(())
@@ -8388,7 +8521,132 @@ impl FactoryEngine {
                 })
                 .collect();
 
-            if parent_candidates.len() == 1 {
+            if parent_candidates.len() > 1 {
+                // P1 #10: If multiple same-repo parents were locally delivered off `default_branch`,
+                // resolve a single common descendant containing all parent commits, or FAIL CLOSED
+                // instead of silently falling back to `default_branch` and losing parent work!
+                let any_local_non_default = parent_candidates.iter().any(|p| {
+                    plan_prs.iter().any(|pr| {
+                        pr.plan_id == change.plan_id
+                            && pr.change_id == p.id
+                            && pr.repo_id == repo.id
+                            && (pr.delivery_mode == DeliveryMode::LocalBranch
+                                || (pr.delivery_mode == DeliveryMode::LocalMerge
+                                    && pr.base_branch != repo.default_branch))
+                    })
+                });
+                if any_local_non_default {
+                    let (node_rec, proj_roots, repo_overrides) = self
+                        .resolve_executing_node_and_mappings(
+                            store,
+                            chrono::Utc::now().timestamp_millis(),
+                        )?;
+                    let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                        &node_rec,
+                        project,
+                        repo,
+                        &proj_roots,
+                        &repo_overrides,
+                    )?;
+                    crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                        self.transport.as_ref(),
+                        &resolved,
+                        None,
+                    )
+                    .await?;
+                    let mut shas: Vec<String> = Vec::with_capacity(parent_candidates.len());
+                    for p in &parent_candidates {
+                        let pr = plan_prs.iter().find(|pr| {
+                            pr.plan_id == change.plan_id
+                                && pr.change_id == p.id
+                                && pr.repo_id == repo.id
+                        });
+                        let pref = pr
+                            .and_then(|x| {
+                                x.merge_commit_sha
+                                    .clone()
+                                    .or_else(|| x.expected_head_sha.clone())
+                            })
+                            .or_else(|| {
+                                p.workspace
+                                    .repos
+                                    .iter()
+                                    .find(|w| w.repo_id == repo.id)
+                                    .map(|w| w.branch.clone())
+                            })
+                            .ok_or_else(|| {
+                                EngineError::InvalidState(format!(
+                                    "cannot resolve commit ref for locally-delivered parent `{}` in repo `{}`",
+                                    p.slug, repo.slug
+                                ))
+                            })?;
+                        let rev = self
+                            .transport
+                            .exec(
+                                &[
+                                    "git".into(),
+                                    "-C".into(),
+                                    resolved.git_dir.clone(),
+                                    "rev-parse".into(),
+                                    pref.clone(),
+                                ],
+                                None,
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await?;
+                        if rev.exit_code != 0 {
+                            return Err(EngineError::GitFailed {
+                                repo: repo.slug.clone(),
+                                message: format!(
+                                    "failed to resolve parent ref `{pref}`: {}",
+                                    rev.stderr.trim()
+                                ),
+                            });
+                        }
+                        shas.push(rev.stdout.trim().to_string());
+                    }
+                    let mut winner: Option<String> = None;
+                    for cand in &shas {
+                        let mut covers_all = true;
+                        for other in &shas {
+                            if other == cand {
+                                continue;
+                            }
+                            let anc = self
+                                .transport
+                                .exec(
+                                    &[
+                                        "git".into(),
+                                        "-C".into(),
+                                        resolved.git_dir.clone(),
+                                        "merge-base".into(),
+                                        "--is-ancestor".into(),
+                                        other.clone(),
+                                        cand.clone(),
+                                    ],
+                                    None,
+                                    std::time::Duration::from_secs(15),
+                                )
+                                .await?;
+                            if anc.exit_code != 0 {
+                                covers_all = false;
+                                break;
+                            }
+                        }
+                        if covers_all {
+                            winner = Some(cand.clone());
+                            break;
+                        }
+                    }
+                    let Some(common_tip) = winner else {
+                        return Err(EngineError::InvalidState(format!(
+                            "change `{}` depends on multiple divergent locally-delivered parent changes in repo `{}` — cannot choose a single unambiguous base without losing parent work",
+                            change.slug, repo.slug
+                        )));
+                    };
+                    base_overrides.insert(repo.id.clone(), common_tip);
+                }
+            } else if parent_candidates.len() == 1 {
                 let parent = parent_candidates[0];
                 let parent_pr = plan_prs.iter().find(|pr| {
                     pr.plan_id == change.plan_id
@@ -9872,15 +10130,43 @@ impl FactoryEngine {
             })?;
         }
 
+        // Track 2B P0 #5: Load and strictly validate durable remote-only publication allowlist
+        // BEFORE checking `pr-result.json` existence so missing files or malformed allowlists
+        // NEVER silently bypass mixed-repo remote PR coverage enforcement!
+        let preloaded_remote_pub_allowlist: Option<std::collections::BTreeSet<String>> =
+            if is_passing_pr_publication && let Some(ref cid) = completed_attempt.change_id {
+                with_store(store, |s| {
+                    let entry_opt = s
+                        .list_task_memory_entries(&run.id, Some(cid))?
+                        .into_iter()
+                        .find(|e| e.mem_key == format!("control/remote_pub_repos/{cid}"));
+                    match entry_opt {
+                        None => Ok(None),
+                        Some(entry) => {
+                            let parsed: Vec<String> = serde_json::from_str(&entry.content)
+                                .map_err(|err| {
+                                    EngineError::InvalidState(format!(
+                                        "corrupt `control/remote_pub_repos/{cid}` entry: {err}"
+                                    ))
+                                })?;
+                            Ok(Some(parsed.into_iter().collect()))
+                        }
+                    }
+                })?
+            } else {
+                None
+            };
+
         let mut cleared_required_conflict = false;
+        let mut pr_result_file_present = false;
         if is_passing_pr_publication
             && let Some(ref cid) = completed_attempt.change_id
             && self
                 .transport
                 .path_exists(&artifacts_root.join("pr-result.json"))
-                .await
-                .unwrap_or(false)
+                .await?
         {
+            pr_result_file_present = true;
             let (bytes, truncated) = self
                 .transport
                 .read_bounded_contained_file(&artifacts_root, "pr-result.json", 256 * 1024)
@@ -9957,13 +10243,8 @@ impl FactoryEngine {
                 let mut cleared_conflict_repos: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
 
-                // Track 2B P0 #5: Load durable remote-only publication allowlist for mixed-repo Changes!
-                let remote_pub_allowlist: Option<std::collections::BTreeSet<String>> = s
-                    .list_task_memory_entries(&run.id, Some(cid))?
-                    .into_iter()
-                    .find(|e| e.mem_key == format!("control/remote_pub_repos/{cid}"))
-                    .and_then(|e| serde_json::from_str::<Vec<String>>(&e.content).ok())
-                    .map(|v| v.into_iter().collect());
+                // Track 2B P0 #5: Reuse strictly validated durable remote-only publication allowlist!
+                let remote_pub_allowlist = preloaded_remote_pub_allowlist.as_ref();
                 let mut seen_remote_repo_ids: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
 
@@ -9989,7 +10270,7 @@ impl FactoryEngine {
                             repo.id, cid
                         )));
                     }
-                    if let Some(ref allowed) = remote_pub_allowlist
+                    if let Some(allowed) = remote_pub_allowlist
                         && !allowed.contains(&repo.id)
                     {
                         return Err(EngineError::InvalidState(format!(
@@ -10274,7 +10555,7 @@ impl FactoryEngine {
                     }
                 }
 
-                if let Some(ref allowed) = remote_pub_allowlist
+                if let Some(allowed) = remote_pub_allowlist
                     && required_conflict_clear_repo.is_none()
                 {
                     let missing: Vec<&String> = allowed
@@ -10311,6 +10592,31 @@ impl FactoryEngine {
                 }
                 Ok(())
             })?;
+        }
+        // P0 #5: Fail closed if mixed-repo `push_pr` passed WITHOUT emitting `pr-result.json`
+        // while one or more required remote repositories remain unmerged!
+        if is_passing_pr_publication
+            && !pr_result_file_present
+            && let Some(ref cid) = completed_attempt.change_id
+            && let Some(ref allowed) = preloaded_remote_pub_allowlist
+        {
+            let unresolved_remote: Vec<String> = with_store(store, |s| {
+                let prs = s.list_change_repo_prs(Some(cid))?;
+                Ok(allowed
+                    .iter()
+                    .filter(|rid| {
+                        !prs.iter()
+                            .any(|p| p.repo_id == **rid && p.state == ChangePrState::Merged)
+                    })
+                    .cloned()
+                    .collect())
+            })?;
+            if !unresolved_remote.is_empty() {
+                return Err(EngineError::InvalidState(format!(
+                    "mixed-repo push_pr missing pr-result.json for required remote repo(s): {:?}",
+                    unresolved_remote
+                )));
+            }
         }
         // P1 #4: Fail closed if conflict-bound `push_pr` had NO `pr-result.json` file at all!
         if let Some(ref req_repo) = required_conflict_clear_repo

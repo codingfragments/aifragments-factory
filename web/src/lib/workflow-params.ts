@@ -11,6 +11,8 @@ export interface CompiledWorkflowPreview {
 	spec: WorkflowSpecV2;
 	resolvedParams: Record<string, WorkflowParamValue>;
 	skippedStageIds: string[];
+	/** Non-null when `when:` stage bypasses form a cycle or invalid entry target (matches Rust). */
+	previewError: string | null;
 }
 
 function displayLiteral(val: WorkflowParamValue | undefined): string {
@@ -77,33 +79,49 @@ function pruneStageList(
 	stages: WorkflowStageSpecV2[],
 	resolved: Record<string, WorkflowParamValue>,
 	skippedOut: string[]
-): WorkflowStageSpecV2[] {
+): { stages: WorkflowStageSpecV2[]; error: string | null } {
 	const originalEntryId = stages[0]?.id ?? null;
 	const bypass = new Map<string, string>();
 	for (const st of stages) {
 		if (st.when && !evalWhenExpr(st.when, resolved)) {
 			const target = canonicalBypassTarget(st);
-			if (target) {
-				bypass.set(st.id, target);
-				skippedOut.push(st.id);
+			if (!target) {
+				return {
+					stages,
+					error: `Skipped stage \`${st.id}\` has no forward transition target to bypass to`
+				};
 			}
+			bypass.set(st.id, target);
+			skippedOut.push(st.id);
 		}
 	}
 	if (bypass.size === 0) {
-		return stages.map((s) => ({ ...s, transitions: { ...s.transitions } }));
+		return {
+			stages: stages.map((s) => ({ ...s, transitions: { ...s.transitions } })),
+			error: null
+		};
 	}
-	// P1 #12: Explicit cycle detection + entry-stage reordering matching Rust `prune_stages_by_when` 1:1!
+	// P1 #12: Explicit cycle detection across ALL bypass chains + entry validation matching Rust 1:1!
+	let cycleError: string | null = null;
 	const resolveTarget = (initial: string): string => {
 		let cur = initial;
 		const seen = new Set<string>();
 		while (bypass.has(cur)) {
-			if (seen.has(cur)) return cur;
+			if (seen.has(cur)) {
+				cycleError = `Circular stage \`when:\` bypass cycle detected at \`${cur}\``;
+				return cur;
+			}
 			seen.add(cur);
 			cur = bypass.get(cur)!;
 		}
 		return cur;
 	};
+	for (const startId of bypass.keys()) {
+		resolveTarget(startId);
+		if (cycleError) return { stages, error: cycleError };
+	}
 	const resolvedEntryId = originalEntryId ? resolveTarget(originalEntryId) : null;
+	if (cycleError) return { stages, error: cycleError };
 	const remaining = stages
 		.filter((st) => !bypass.has(st.id))
 		.map((st) => {
@@ -119,14 +137,21 @@ function pruneStageList(
 				transitions: nextTransitions
 			};
 		});
+	if (cycleError) return { stages, error: cycleError };
 	if (resolvedEntryId) {
 		const idx = remaining.findIndex((s) => s.id === resolvedEntryId);
+		if (idx === -1) {
+			return {
+				stages,
+				error: `Skipping entry stage resolved to non-stage target \`${resolvedEntryId}\``
+			};
+		}
 		if (idx > 0) {
 			const [entryStage] = remaining.splice(idx, 1);
 			remaining.unshift(entryStage);
 		}
 	}
-	return remaining;
+	return { stages: remaining, error: null };
 }
 
 /**
@@ -198,11 +223,16 @@ export function previewCompiledWorkflow(
 		}
 	}
 
-	const outerStages = pruneStageList(base.stages, resolvedParams, skippedStageIds).map((st) => {
+	let previewError: string | null = null;
+	const outerRes = pruneStageList(base.stages, resolvedParams, skippedStageIds);
+	if (outerRes.error) previewError = outerRes.error;
+	const outerStages = outerRes.stages.map((st) => {
 		if (st.kind === 'change_loop') {
+			const innerRes = pruneStageList(st.stages ?? [], resolvedParams, skippedStageIds);
+			if (innerRes.error && !previewError) previewError = innerRes.error;
 			return {
 				...st,
-				stages: pruneStageList(st.stages ?? [], resolvedParams, skippedStageIds)
+				stages: innerRes.stages
 			};
 		}
 		return st;
@@ -215,7 +245,8 @@ export function previewCompiledWorkflow(
 			stages: outerStages
 		},
 		resolvedParams,
-		skippedStageIds
+		skippedStageIds,
+		previewError
 	};
 }
 

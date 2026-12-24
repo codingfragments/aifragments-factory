@@ -642,7 +642,9 @@
 	);
 	const selectedWorkflowReady = $derived(
 		newWorkflowOverrideId === 'default-sdlc-v1' ||
-			(catalogReady && Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0))
+			(catalogReady &&
+				Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0) &&
+				!newCompiledPreview?.previewError)
 	);
 	const canQueueRequirement = $derived(
 		!queueingReq &&
@@ -650,7 +652,8 @@
 			Boolean(newReqTitle.trim()) &&
 			selectedWorkflowId !== 'default-sdlc-v1' &&
 			catalogReady &&
-			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0)
+			Boolean(selectedWorkflowSpec && selectedWorkflowSpec.stages.length > 0) &&
+			!newCompiledPreview?.previewError
 	);
 
 	function closeNewRequirementModal() {
@@ -1399,7 +1402,16 @@
 										newWorkflowParamOverrides = { ...newWorkflowParamOverrides, [k]: v };
 									}}
 								/>
-								<WorkflowStepsDag workflow={newCompiledPreview.spec} compact={true} />
+								{#if newCompiledPreview.previewError}
+									<div
+										role="alert"
+										class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red"
+									>
+										Invalid workflow parameter configuration: {newCompiledPreview.previewError}
+									</div>
+								{:else}
+									<WorkflowStepsDag workflow={newCompiledPreview.spec} compact={true} />
+								{/if}
 							{/if}
 						</div>
 					{/if}
@@ -1682,6 +1694,7 @@
 		catalogReady &&
 		queuedRepoIds.length > 0 &&
 		Boolean(queuedWorkflowSpec) &&
+		!queuedCompiledPreview?.previewError &&
 		!(queuedSelection.unresolvedPreferredId && !queuedWorkflowOverrideId) &&
 		!(queuedSelection.unresolvedProjectDefaultId && !queuedWorkflowOverrideId)}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/80 backdrop-blur-xs p-4">
@@ -1808,9 +1821,18 @@
 								queuedWorkflowParamOverrides = { ...queuedWorkflowParamOverrides, [k]: v };
 							}}
 						/>
-						<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3">
-							<WorkflowStepsDag workflow={queuedCompiledPreview.spec} compact={true} />
-						</div>
+						{#if queuedCompiledPreview.previewError}
+							<div
+								role="alert"
+								class="rounded-md border border-ctp-red/50 bg-ctp-red/15 px-3 py-2 text-xs text-ctp-status-red"
+							>
+								Invalid workflow parameter configuration: {queuedCompiledPreview.previewError}
+							</div>
+						{:else}
+							<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/90 p-3">
+								<WorkflowStepsDag workflow={queuedCompiledPreview.spec} compact={true} />
+							</div>
+						{/if}
 					{/if}
 				</div>
 

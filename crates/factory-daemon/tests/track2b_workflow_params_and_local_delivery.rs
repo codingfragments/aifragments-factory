@@ -329,7 +329,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             "description": "Persists preferred params",
             "target_repo_ids": ["repo-local"],
             "preferred_workflow_id": "feature-sdlc-v2",
-            "preferred_workflow_params": { "merge_mode": "merge" }
+            "preferred_workflow_params": { "merge_mode": "merge", "delivery_mode": "local_branch" }
         })),
     )
     .await;
@@ -378,6 +378,10 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     assert_eq!(
         run_q.workflow_params.get("merge_mode"),
         Some(&WorkflowParamValue::String("rebase".into()))
+    );
+    assert_eq!(
+        run_q.workflow_params.get("delivery_mode"),
+        Some(&WorkflowParamValue::String("auto".into()))
     );
 
     // 3. Hardened Local Git Delivery tests:
@@ -446,6 +450,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         None,
         0,
         now_ms,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -478,6 +483,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         None,
         0,
         now_ms,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -497,6 +503,54 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         "keep me!\n"
     );
 
+    // 3b2. P0 #2: Refusing to `update-ref` a branch checked out in ANOTHER linked worktree!
+    let other_wt_dir = tmp.join("other-linked-wt");
+    run_git_cmd(
+        &local_repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other-checked-out",
+            other_wt_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let linked_wt_out = deliver_single_local_repo(
+        transport.as_ref(),
+        &work_root,
+        &run.id,
+        "build-local-todo",
+        &ch,
+        &repo_local,
+        &source_path_s,
+        &wt,
+        DeliveryMode::LocalMerge,
+        MergeMode::Squash,
+        Some("other-checked-out"),
+        0,
+        now_ms,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        linked_wt_out,
+        LocalRepoDeliveryOutcome::NeedsHumanGate {
+            kind: LocalMergeBlockKind::DirtyWorkingTree,
+            ..
+        }
+    ));
+    run_git_cmd(
+        &local_repo_dir,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            other_wt_dir.to_str().unwrap(),
+        ],
+    );
+
     // 3c. Integration-branch delivery succeeds cleanly while personal untracked file stays intact!
     let int_out = deliver_single_local_repo(
         transport.as_ref(),
@@ -512,6 +566,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         Some(&integration_branch),
         0,
         now_ms + 1,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -522,8 +577,38 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     ));
     assert!(local_repo_dir.join("my-personal-notes.txt").exists());
 
-    // 3d. Clean Squash + Crash-Idempotent Squash Replay (P1 #7)!
+    // 3c2. P0 #4: Mid-preparation takeover guard aborts BEFORE mutating `main`!
     std::fs::remove_file(local_repo_dir.join("my-personal-notes.txt")).unwrap();
+    let main_before_takeover = run_git_cmd(&local_repo_dir, &["rev-parse", "HEAD"]);
+    let takeover_err = deliver_single_local_repo(
+        transport.as_ref(),
+        &work_root,
+        &run.id,
+        "build-local-todo",
+        &ch,
+        &repo_local,
+        &source_path_s,
+        &wt,
+        DeliveryMode::LocalMerge,
+        MergeMode::Squash,
+        None,
+        0,
+        now_ms + 1,
+        || {
+            Err(factory_engine::EngineError::InvalidState(
+                "takeover started mid-prep".into(),
+            ))
+        },
+    )
+    .await;
+    assert!(takeover_err.is_err());
+    assert_eq!(
+        run_git_cmd(&local_repo_dir, &["rev-parse", "HEAD"]),
+        main_before_takeover,
+        "mid-prep takeover MUST NOT advance main!"
+    );
+
+    // 3d. Clean Squash + Crash-Idempotent Squash Replay EVEN AFTER an intervening commit on `main` (P1 #7)!
     let sq1 = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
@@ -538,6 +623,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         None,
         0,
         now_ms + 2,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -545,6 +631,13 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         LocalRepoDeliveryOutcome::Delivered { pr_record } => pr_record.merge_commit_sha.unwrap(),
         other => panic!("expected squash Delivered, got {other:?}"),
     };
+    std::fs::write(local_repo_dir.join("intervening.txt"), "human commit\n").unwrap();
+    run_git_cmd(&local_repo_dir, &["add", "intervening.txt"]);
+    run_git_cmd(
+        &local_repo_dir,
+        &["commit", "-m", "chore: intervening commit"],
+    );
+
     let sq2 = deliver_single_local_repo(
         transport.as_ref(),
         &work_root,
@@ -559,6 +652,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         None,
         0,
         now_ms + 3,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -566,7 +660,82 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         LocalRepoDeliveryOutcome::Delivered { pr_record } => pr_record.merge_commit_sha.unwrap(),
         other => panic!("expected idempotent squash replay Delivered, got {other:?}"),
     };
-    assert_eq!(sq1_sha, sq2_sha, "squash replay MUST be 100% idempotent!");
+    assert_eq!(
+        sq1_sha, sq2_sha,
+        "squash replay MUST find original squashed commit across intervening commits!"
+    );
+
+    // 3d2. P0 #2: `--no-overwrite-ignore` protects personal ignored file when incoming commit adds it!
+    std::fs::write(local_repo_dir.join(".gitignore"), "local.env\n").unwrap();
+    run_git_cmd(&local_repo_dir, &["add", ".gitignore"]);
+    run_git_cmd(
+        &local_repo_dir,
+        &["commit", "-m", "chore: ignore local.env"],
+    );
+    let wt_ign_dir = tmp.join("wt-ch-ign");
+    run_git_cmd(
+        &local_repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/local-ign",
+            wt_ign_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(wt_ign_dir.join("local.env"), "TRACKED_TEMPLATE=1\n").unwrap();
+    run_git_cmd(&wt_ign_dir, &["add", "-f", "local.env"]);
+    run_git_cmd(
+        &wt_ign_dir,
+        &["commit", "-m", "feat: force-track local.env"],
+    );
+    std::fs::write(local_repo_dir.join("local.env"), "MY_SECRET=keep\n").unwrap();
+    let wt_ign = RepoWorktree {
+        repo_id: repo_local.id.clone(),
+        slug: repo_local.slug.clone(),
+        path: wt_ign_dir.to_string_lossy().into_owned(),
+        branch: "feat/local-ign".into(),
+        base_ref: "main".into(),
+    };
+    let ch_ign = Change {
+        id: "ch-local-ign".into(),
+        slug: "ign-test".into(),
+        title: "Ign Test".into(),
+        workspace: RequirementWorkspace::new(wt_ign.path.clone(), vec![wt_ign.clone()]).unwrap(),
+        ..ch.clone()
+    };
+    let ign_out = deliver_single_local_repo(
+        transport.as_ref(),
+        &work_root,
+        &run.id,
+        "build-local-todo",
+        &ch_ign,
+        &repo_local,
+        &source_path_s,
+        &wt_ign,
+        DeliveryMode::LocalMerge,
+        MergeMode::Rebase,
+        None,
+        0,
+        now_ms + 3,
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        ign_out,
+        LocalRepoDeliveryOutcome::NeedsHumanGate {
+            kind: LocalMergeBlockKind::DirtyWorkingTree,
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(local_repo_dir.join("local.env")).unwrap(),
+        "MY_SECRET=keep\n",
+        "--no-overwrite-ignore MUST protect user's ignored file!"
+    );
+    std::fs::remove_file(local_repo_dir.join("local.env")).unwrap();
 
     // 3e. True linear `MergeMode::Rebase` on diverged `main` (P1 #11 — single parent, NEVER merge commit)!
     let wt_rb_dir = tmp.join("wt-ch-rebase");
@@ -581,7 +750,6 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             "main",
         ],
     );
-    // Advance `main` with a disjoint commit so `feat/local-rebase` diverges!
     std::fs::write(local_repo_dir.join("main-side.txt"), "main moved\n").unwrap();
     run_git_cmd(&local_repo_dir, &["add", "main-side.txt"]);
     run_git_cmd(&local_repo_dir, &["commit", "-m", "chore: advance main"]);
@@ -618,6 +786,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         None,
         0,
         now_ms + 4,
+        || Ok(()),
     )
     .await
     .unwrap();

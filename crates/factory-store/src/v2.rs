@@ -1192,6 +1192,8 @@ impl FactoryStore {
         new_workspace: &RequirementWorkspace,
         now_materialized: bool,
         updated_workflow_yaml: Option<&str>,
+        updated_workflow_params: Option<&std::collections::BTreeMap<String, WorkflowParamValue>>,
+        updated_pinned_delivery_modes: Option<&std::collections::BTreeMap<String, DeliveryMode>>,
         branch_strategy: BranchStrategy,
         now_ms: i64,
     ) -> StoreResult<()> {
@@ -1209,6 +1211,20 @@ impl FactoryStore {
                 updated_workflow_yaml,
                 now_ms,
             )?;
+            if let Some(params_map) = updated_workflow_params {
+                let params_json = serde_json::to_string(params_map)?;
+                tx.execute(
+                    "UPDATE runs SET workflow_params_json = ?1 WHERE id = ?2",
+                    params![params_json, run_id],
+                )?;
+            }
+            if let Some(pinned_map) = updated_pinned_delivery_modes {
+                let pinned_json = serde_json::to_string(pinned_map)?;
+                tx.execute(
+                    "UPDATE runs SET pinned_delivery_modes_json = ?1 WHERE id = ?2",
+                    params![pinned_json, run_id],
+                )?;
+            }
             if let Some(mut active_plan) = self.get_active_plan(run_id)?
                 && active_plan.implicit
             {

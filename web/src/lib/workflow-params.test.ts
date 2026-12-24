@@ -50,7 +50,27 @@ describe('workflow-params & local delivery helpers (Track 2B)', () => {
 			{ ...customEntry.stages[0], id: 'stage_c', when: undefined, transitions: { pass: '$completed' } }
 		];
 		const entryPreview = previewCompiledWorkflow(customEntry, { skip_plan_signoff: true });
+		expect(entryPreview.previewError).toBeNull();
 		expect(entryPreview.spec.stages[0].id).toBe('stage_c');
+
+		// P1 #12: Bypass cycle (`stage_a -> stage_b -> stage_a`) MUST surface `previewError`!
+		const cyclicWf = structuredClone(featureWf);
+		cyclicWf.stages = [
+			{
+				...featureWf.stages[0],
+				id: 'stage_a',
+				when: 'param.skip_plan_signoff == false',
+				transitions: { pass: 'stage_b' }
+			},
+			{
+				...featureWf.stages[0],
+				id: 'stage_b',
+				when: 'param.skip_plan_signoff == false',
+				transitions: { pass: 'stage_a' }
+			}
+		];
+		const cyclicPreview = previewCompiledWorkflow(cyclicWf, { skip_plan_signoff: true });
+		expect(cyclicPreview.previewError).toContain('bypass cycle');
 	});
 
 	it('resolves effective per-repository DeliveryMode across auto, workflow override, and repo override', () => {
