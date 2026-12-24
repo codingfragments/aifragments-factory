@@ -133,7 +133,7 @@
 		'telemetry'
 	];
 
-	function initialTabFromUrl(): HubTab {
+	function resolveTabFromUrl(): HubTab {
 		const raw = page.url.searchParams.get('tab');
 		if (raw === 'models') return 'harnesses';
 		if (raw && (VALID_TABS as readonly string[]).includes(raw)) {
@@ -142,7 +142,26 @@
 		return 'personas';
 	}
 
-	let activeTab = $state<HubTab>(initialTabFromUrl());
+	let activeTab = $state<HubTab>(resolveTabFromUrl());
+
+	// Keep `activeTab` synced with sidebar Level 2 `/hub?tab=...` navigation (#30)!
+	$effect(() => {
+		const nextTab = resolveTabFromUrl();
+		if (nextTab !== activeTab) {
+			activeTab = nextTab;
+		}
+	});
+
+	function selectHubTab(tab: HubTab) {
+		activeTab = tab;
+		const url = new URL(page.url);
+		url.searchParams.set('tab', tab);
+		void goto(url.pathname + url.search, {
+			replaceState: true,
+			noScroll: true,
+			keepFocus: true
+		});
+	}
 
 	// ---- Persona CRUD state (native <dialog> + instance token) ----
 	let personaDialogEl = $state<HTMLDialogElement | null>(null);
@@ -639,7 +658,7 @@
 				type="button"
 				role="tab"
 				aria-selected={activeTab === tab.id}
-				onclick={() => (activeTab = tab.id as HubTab)}
+				onclick={() => selectHubTab(tab.id as HubTab)}
 				class="flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition cursor-pointer {activeTab === tab.id
 					? 'bg-ctp-lavender/20 text-ctp-lavender border border-ctp-lavender/50'
 					: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-mantle border border-transparent'}"
@@ -727,7 +746,7 @@
 								</span>
 								<button
 									type="button"
-									onclick={() => (activeTab = 'harnesses')}
+									onclick={() => selectHubTab('harnesses')}
 									class="text-[10px] text-ctp-lavender hover:underline cursor-pointer"
 								>
 									Configure in Harnesses -&gt;

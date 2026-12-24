@@ -3,20 +3,18 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { DEFAULT_API_BASE } from '$lib/api';
-	import { countTotalAttention } from '$lib/board';
+	import AppSidebar from '$lib/components/AppSidebar.svelte';
 	import type { FeedbackKind, FeedbackStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 	import { themeStore } from '$lib/theme.svelte';
 
 	let { children } = $props();
 
-	let headerEl: HTMLElement | undefined = $state();
 	let feedbackOpen = $state(false);
 	let fbKind = $state<FeedbackKind>('idea');
 	let fbTitle = $state('');
 	let fbNotes = $state('');
 
-	const attentionCount = $derived(countTotalAttention(missionStore.snapshot));
 	const currentRoute = $derived(page.url.pathname);
 	const currentRunId = $derived(page.params.id ?? null);
 
@@ -25,29 +23,7 @@
 		const params = new URLSearchParams(window.location.search);
 		const wantStatic = params.get('demo') === '1';
 		void missionStore.init(wantStatic);
-
-		// Publish live measured sticky header height as `--factory-header-height` so docked sticky
-		// side panels never get obscured even when the header wraps onto multiple rows!
-		const syncHeaderHeight = () => {
-			if (!headerEl) return;
-			const h = Math.ceil(headerEl.getBoundingClientRect().height);
-			if (h > 0) {
-				document.documentElement.style.setProperty('--factory-header-height', `${h}px`);
-			}
-		};
-		syncHeaderHeight();
-		let ro: ResizeObserver | null = null;
-		if (headerEl && typeof ResizeObserver !== 'undefined') {
-			ro = new ResizeObserver(syncHeaderHeight);
-			ro.observe(headerEl);
-		}
-		window.addEventListener('resize', syncHeaderHeight);
-
-		return () => {
-			ro?.disconnect();
-			window.removeEventListener('resize', syncHeaderHeight);
-			missionStore.disconnectSse();
-		};
+		return () => missionStore.disconnectSse();
 	});
 
 	async function handleSubmitFeedback(e: SubmitEvent) {
@@ -86,187 +62,88 @@
 	}
 </script>
 
-<div class="min-h-screen flex flex-col bg-ctp-crust text-ctp-text transition-colors duration-150">
-	<header
-		bind:this={headerEl}
-		class="sticky top-0 z-30 border-b border-ctp-surface0 bg-ctp-mantle/95 backdrop-blur px-5 py-3 flex flex-wrap items-center justify-between gap-4"
-	>
-		<div class="flex items-center gap-6">
-			<a href="/" class="flex items-center gap-2.5 group">
-				<span
-					class="h-7 w-7 rounded-md bg-ctp-lavender/20 border border-ctp-lavender/50 text-ctp-lavender font-mono text-xs font-bold flex items-center justify-center"
+<!-- Full collapsible 2-level Left Sidebar + zero top header bar (#30) -->
+<div class="min-h-dvh flex bg-ctp-crust text-ctp-text transition-colors duration-150">
+	<AppSidebar onOpenFeedback={() => (feedbackOpen = true)} />
+
+	<div class="min-w-0 flex-1 flex flex-col">
+		{#if !missionStore.staticMode && missionStore.reconnecting}
+			<div class="px-5 pt-3">
+				<div
+					class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/15 px-4 py-2.5 text-xs text-ctp-status-yellow flex flex-wrap items-center justify-between gap-3"
+					role="status"
 				>
-					AF
-				</span>
-				<div>
-					<div class="text-sm font-semibold tracking-tight text-ctp-text group-hover:text-ctp-lavender transition-colors">
-						aifragments-factory
+					<div class="flex flex-wrap items-center gap-2">
+						<span class="h-2 w-2 rounded-full bg-ctp-yellow animate-pulse"></span>
+						<span class="font-semibold">Reconnecting to factoryd</span>
+						<span class="text-ctp-text/85">
+							Waiting for <code class="font-mono">{DEFAULT_API_BASE}</code> — retrying automatically
+							without switching to Static Demo.
+						</span>
 					</div>
-					<div class="text-[11px] text-ctp-subtext0 leading-none">
-						Sovereign Agentic Coding Factory · M1b
-					</div>
-				</div>
-			</a>
-
-			<nav class="flex items-center gap-1 text-sm">
-				<a
-					href="/"
-					class="px-3 py-1.5 rounded-md transition {currentRoute === '/'
-						? 'bg-ctp-surface0 text-ctp-text font-medium'
-						: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-base'}"
-				>
-					Swimlane Board
-				</a>
-				<a
-					href="/hub"
-					class="px-3 py-1.5 rounded-md transition {currentRoute.startsWith('/hub')
-						? 'bg-ctp-surface0 text-ctp-text font-medium'
-						: 'text-ctp-subtext0 hover:text-ctp-text hover:bg-ctp-base'}"
-				>
-					Factory Hub
-				</a>
-			</nav>
-		</div>
-
-		<div class="flex flex-wrap items-center gap-2.5">
-			{#if attentionCount > 0}
-				<span
-					class="inline-flex items-center gap-1.5 rounded-full border border-ctp-yellow/50 bg-ctp-yellow/18 px-2.5 py-1 text-xs font-medium text-ctp-status-yellow"
-				>
-					<span class="h-1.5 w-1.5 rounded-full bg-ctp-yellow animate-pulse"></span>
-					{attentionCount} need attention
-				</span>
-			{/if}
-
-			<div class="inline-flex rounded-md border border-ctp-surface1 bg-ctp-base p-0.5 text-xs">
-				<button
-					type="button"
-					onclick={() => void missionStore.connectLive()}
-					class="px-2.5 py-1 rounded transition cursor-pointer {!missionStore.staticMode
-						? missionStore.reconnecting
-							? 'bg-ctp-yellow/18 text-ctp-status-yellow font-medium'
-							: 'bg-ctp-green/18 text-ctp-status-green font-medium'
-						: 'text-ctp-subtext0 hover:text-ctp-text'}"
-				>
-					{#if !missionStore.staticMode && missionStore.connected}
-						● Live
-					{:else if !missionStore.staticMode && missionStore.reconnecting}
-						◌ Reconnecting…
-					{:else}
-						Live
-					{/if}
-				</button>
-				<button
-					type="button"
-					onclick={() => missionStore.enableStaticDemoMode()}
-					class="px-2.5 py-1 rounded transition cursor-pointer {missionStore.staticMode
-						? 'bg-ctp-lavender/18 text-ctp-status-lavender font-medium'
-						: 'text-ctp-subtext0 hover:text-ctp-text'}"
-				>
-					Static Demo
-				</button>
-			</div>
-
-			<button
-				type="button"
-				onclick={() => themeStore.toggle()}
-				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1.5 text-xs font-medium text-ctp-subtext1 hover:text-ctp-text transition cursor-pointer"
-				title="Cycle color theme ({themeStore.definition.label})"
-				aria-label="Toggle color theme"
-			>
-				<span>{themeStore.definition.shortLabel}</span>
-			</button>
-
-			<button
-				type="button"
-				onclick={() => (feedbackOpen = true)}
-				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1.5 text-xs font-medium text-ctp-text transition cursor-pointer"
-				title="Capture local dogfooding feedback for this screen"
-			>
-				<span>✎ Feedback</span>
-				<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext0">
-					{missionStore.snapshot.feedback_items.length}
-				</span>
-			</button>
-		</div>
-	</header>
-
-	{#if !missionStore.staticMode && missionStore.reconnecting}
-		<div class="px-5 pt-3">
-			<div
-				class="rounded-lg border border-ctp-yellow/50 bg-ctp-yellow/15 px-4 py-2.5 text-xs text-ctp-status-yellow flex flex-wrap items-center justify-between gap-3"
-				role="status"
-			>
-				<div class="flex flex-wrap items-center gap-2">
-					<span class="h-2 w-2 rounded-full bg-ctp-yellow animate-pulse"></span>
-					<span class="font-semibold">Reconnecting to factoryd</span>
-					<span class="text-ctp-text/85">
-						Waiting for <code class="font-mono">{DEFAULT_API_BASE}</code> — retrying automatically
-						without switching to Static Demo.
-					</span>
-				</div>
-				<div class="flex items-center gap-2">
-					<button
-						type="button"
-						onclick={() => void missionStore.connectLive()}
-						class="rounded border border-ctp-yellow/50 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer"
-					>
-						Retry now
-					</button>
-					<button
-						type="button"
-						onclick={() => missionStore.enableStaticDemoMode()}
-						class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
-					>
-						Open Static Demo
-					</button>
-				</div>
-			</div>
-		</div>
-	{/if}
-
-	{#if missionStore.notice}
-		{@const n = missionStore.notice}
-		<div class="px-5 pt-3">
-			<div
-				class="rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-4 {n.tone ===
-				'error'
-					? 'border-ctp-red/50 bg-ctp-red/15 text-ctp-red'
-					: n.tone === 'warn'
-						? 'border-ctp-yellow/50 bg-ctp-yellow/15 text-ctp-yellow'
-						: n.tone === 'success'
-							? 'border-ctp-green/50 bg-ctp-green/15 text-ctp-green'
-							: 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'}"
-			>
-				<div class="flex flex-wrap items-center gap-2">
-					<span class="font-semibold">{n.title}</span>
-					{#if n.detail}
-						<span class="text-ctp-text/90">{n.detail}</span>
-					{/if}
-					{#if n.copyText}
+					<div class="flex items-center gap-2">
 						<button
 							type="button"
-							onclick={() => copyText(n.copyText!)}
-							class="font-mono bg-ctp-base border border-ctp-surface1 text-ctp-text rounded px-2 py-0.5 hover:bg-ctp-surface0 cursor-pointer"
+							onclick={() => void missionStore.connectLive()}
+							class="rounded border border-ctp-yellow/50 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] font-medium text-ctp-text cursor-pointer"
 						>
-							{n.copyText} · Copy
+							Retry now
 						</button>
-					{/if}
+						<button
+							type="button"
+							onclick={() => missionStore.enableStaticDemoMode()}
+							class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+						>
+							Open Static Demo
+						</button>
+					</div>
 				</div>
-				<button
-					type="button"
-					onclick={() => missionStore.clearNotice()}
-					class="opacity-70 hover:opacity-100 cursor-pointer"
-				>
-					✕
-				</button>
 			</div>
-		</div>
-	{/if}
+		{/if}
 
-	<main class="flex-1 p-5">
-		{@render children()}
-	</main>
+		{#if missionStore.notice}
+			{@const n = missionStore.notice}
+			<div class="px-5 pt-3">
+				<div
+					class="rounded-lg border px-4 py-2.5 text-xs flex items-center justify-between gap-4 {n.tone ===
+					'error'
+						? 'border-ctp-red/50 bg-ctp-red/15 text-ctp-red'
+						: n.tone === 'warn'
+							? 'border-ctp-yellow/50 bg-ctp-yellow/15 text-ctp-yellow'
+							: n.tone === 'success'
+								? 'border-ctp-green/50 bg-ctp-green/15 text-ctp-green'
+								: 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'}"
+				>
+					<div class="flex flex-wrap items-center gap-2">
+						<span class="font-semibold">{n.title}</span>
+						{#if n.detail}
+							<span class="text-ctp-text/90">{n.detail}</span>
+						{/if}
+						{#if n.copyText}
+							<button
+								type="button"
+								onclick={() => copyText(n.copyText!)}
+								class="font-mono bg-ctp-base border border-ctp-surface1 text-ctp-text rounded px-2 py-0.5 hover:bg-ctp-surface0 cursor-pointer"
+							>
+								{n.copyText} · Copy
+							</button>
+						{/if}
+					</div>
+					<button
+						type="button"
+						onclick={() => missionStore.clearNotice()}
+						class="opacity-70 hover:opacity-100 cursor-pointer"
+					>
+						✕
+					</button>
+				</div>
+			</div>
+		{/if}
+
+		<main class="flex-1 p-5 min-w-0">
+			{@render children()}
+		</main>
+	</div>
 
 	{#if feedbackOpen}
 		<div class="fixed inset-0 z-50 flex justify-end bg-ctp-crust/75 backdrop-blur-xs">
