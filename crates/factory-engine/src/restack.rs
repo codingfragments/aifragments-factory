@@ -502,7 +502,30 @@ pub async fn restack_change_repo_pr(
     )
     .await?;
 
-    // P1 #7: Re-check takeover IMMEDIATELY before mutating `git rebase`!
+    // Pass 4 P0: Capture the CHILD BRANCH's actual pre-rebase OID (independently of whatever
+    // branch happens to be checked out!) AND any currently checked-out symbolic ref BEFORE
+    // mutating `git rebase`, then recheck ownership immediately before rebase!
+    let branch_ref = format!("refs/heads/{}", pr_row.branch);
+    let original_branch_oid = git_rev_parse(transport, wt, &branch_ref).await?;
+    let original_checked_out_branch: Option<String> = transport
+        .exec(
+            &[
+                "git".into(),
+                "symbolic-ref".into(),
+                "--short".into(),
+                "-q".into(),
+                "HEAD".into(),
+            ],
+            Some(wt),
+            GIT_CMD_TIMEOUT,
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Re-check ownership right AFTER async lookups, immediately before mutating `git rebase`!
     if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
         == ChildWorktreeOwnership::Busy
     {
@@ -511,10 +534,6 @@ pub async fn restack_change_repo_pr(
         persist_pr(store, &pr_row)?;
         return Ok(RestackOutcome::DeferredForTakeover);
     }
-
-    // Capture exact original local HEAD BEFORE mutating `git rebase` so SiblingConflictDetectOnly
-    // rollback can restore the exact pre-rebase local HEAD cleanly (Pass 3 P0 #2)!
-    let original_local_head = git_rev_parse(transport, wt, "HEAD").await?;
 
     let rebase_out = transport
         .exec(
@@ -645,13 +664,14 @@ pub async fn restack_change_repo_pr(
             return Ok(RestackOutcome::DeferredForTakeover);
         }
         ChildWorktreeOwnership::SiblingConflictDetectOnly => {
+            // Restore the CHILD BRANCH to its exact pre-rebase OID (NEVER resetting it to `main`!)
             let reset_out = transport
                 .exec(
                     &[
                         "git".into(),
                         "reset".into(),
                         "--hard".into(),
-                        original_local_head.clone(),
+                        original_branch_oid.clone(),
                     ],
                     Some(wt),
                     GIT_CMD_TIMEOUT,
@@ -661,10 +681,32 @@ pub async fn restack_change_repo_pr(
                 return Err(EngineError::GitFailed {
                     repo: pr_row.repo_slug.clone(),
                     message: format!(
-                        "failed to restore pre-rebase HEAD `{original_local_head}` during sibling-conflict deferral: {}",
+                        "failed to restore child branch `{}` to pre-rebase OID `{original_branch_oid}` during sibling-conflict deferral: {}",
+                        pr_row.branch,
                         reset_out.stderr.trim()
                     ),
                 });
+            }
+            // Also restore the originally checked-out branch if a different branch (e.g. `main`) was checked out!
+            if let Some(ref orig_br) = original_checked_out_branch
+                && orig_br != &pr_row.branch
+            {
+                let co_out = transport
+                    .exec(
+                        &["git".into(), "checkout".into(), orig_br.clone()],
+                        Some(wt),
+                        GIT_CMD_TIMEOUT,
+                    )
+                    .await?;
+                if co_out.exit_code != 0 {
+                    return Err(EngineError::GitFailed {
+                        repo: pr_row.repo_slug.clone(),
+                        message: format!(
+                            "failed to restore original checkout `{orig_br}` during sibling-conflict deferral: {}",
+                            co_out.stderr.trim()
+                        ),
+                    });
+                }
             }
             pr_row.restack_state = RestackState::Pending;
             pr_row.updated_at_ms = now_ms;
@@ -962,12 +1004,12 @@ fn load_pinned_restack_target_base(
         .get("base_branch")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && factory_domain::is_valid_git_ref_name(s));
     let sha = parsed
         .get("base_sha")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
     Ok(branch.zip(sha).map(|(b, h)| (b.to_string(), h.to_string())))
 }
 

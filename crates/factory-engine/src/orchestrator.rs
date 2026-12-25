@@ -6997,16 +6997,39 @@ impl FactoryEngine {
             if ch_prs.is_empty() || ch_prs.iter().any(|p| p.restack_state != RestackState::Idle) {
                 return Ok(None);
             }
-            let Ok(verify_stage) = find_stage_v2(&wf, "test_review", true) else {
-                return Ok(None);
+            let escalate_unresolvable = |reason: String| -> EngineResult<Option<String>> {
+                if let Some(mut ch) = s
+                    .list_changes(Some(run_id), Some(&active_plan.id))?
+                    .into_iter()
+                    .find(|c| c.id == change_id)
+                {
+                    ch.status = ChangeStatus::NeedsIntervention;
+                    ch.updated_at_ms = now_ms;
+                    s.upsert_change(&ch)?;
+                }
+                s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                s.record_intervention_reason(run_id, None, &reason, now_ms)?;
+                Ok(None)
             };
-            if verify_stage.kind != StageKind::Harness {
-                return Ok(None);
-            }
-            let Ok(persona) =
-                resolve_persona_strict(s, verify_stage.persona.as_deref().unwrap_or_default())
-            else {
-                return Ok(None);
+            let verify_stage = match find_stage_v2(&wf, "test_review", true) {
+                Ok(st) if st.kind == StageKind::Harness => st,
+                _ => {
+                    return escalate_unresolvable(format!(
+                        "post-restack verification cannot run for change `{change_id}`: workflow `{}` lacks a change-scoped `test_review` harness stage",
+                        wf.id
+                    ));
+                }
+            };
+            let persona = match resolve_persona_strict(
+                s,
+                verify_stage.persona.as_deref().unwrap_or_default(),
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return escalate_unresolvable(format!(
+                        "post-restack verification cannot run for change `{change_id}`: unable to resolve `test_review` persona ({err})"
+                    ));
+                }
             };
             let prior = s.list_stage_attempts(Some(run_id))?;
             // Track 2C Pass 2 P1 #6: Enforce `verify_stage.max_retries` cap in `(run_id, change_id)`

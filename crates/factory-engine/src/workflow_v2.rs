@@ -2316,6 +2316,33 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         }
     }
 
+    // Track 2C Pass 4 P1 #2: Reject `verify_after_restack: true` when no change-scoped
+    // `test_review` harness stage exists so custom workflows can never trap a Change in an
+    // unsatisfiable `control/post_restack_verify` obligation!
+    if spec.delivery.stacked.verify_after_restack {
+        let has_change_test_review = spec
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+            .map(|loop_s| {
+                loop_s
+                    .stages
+                    .iter()
+                    .any(|st| st.id == "test_review" && st.kind == StageKind::Harness)
+            })
+            .unwrap_or_else(|| {
+                spec.stages
+                    .iter()
+                    .any(|st| st.id == "test_review" && st.kind == StageKind::Harness)
+            });
+        if !has_change_test_review {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: "`delivery.stacked.verify_after_restack: true` requires a change-scoped `test_review` harness stage".into(),
+            });
+        }
+    }
+
     Ok(())
 }
 

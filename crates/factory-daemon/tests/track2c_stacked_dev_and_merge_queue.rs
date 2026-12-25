@@ -1885,14 +1885,17 @@ async fn track2c_pass3_sensor_child_remediation_pauses_head_and_missing_pin_fail
     );
     assert_eq!(plugin.get_pr(1).merge_calls, 0);
 
-    // 2. Pass 3 P1 #4: `PushedPendingRetarget` checkpoint missing `control/restack_target_base/<repo>`
-    //    MUST fail closed into `NeedsIntervention` (NEVER silently rebasing with stale branch_point_sha)!
+    // 2. Pass 3 P1 #4 & Pass 4 P1 #1: `PushedPendingRetarget` checkpoint with EITHER missing
+    //    OR malformed non-empty (`base_sha: "not-an-oid"`) target pin MUST fail closed into
+    //    `NeedsIntervention` while preserving the recovery checkpoint!
     {
         let store = state.store.lock().unwrap();
         let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
         pr1.restack_state = RestackState::PushedPendingRetarget;
         pr1.branch_point_sha = Some("stale-old-bp".into());
-        store.upsert_change_repo_pr(&pr1).unwrap();
+        store
+            .persist_restack_checkpoint_atomic(&pr1, "main", "not-an-oid", 1_700_000_002_900)
+            .unwrap();
     }
     let rec_err = factory_engine::restack_change_repo_pr(
         &state.store,
@@ -1910,7 +1913,7 @@ async fn track2c_pass3_sensor_child_remediation_pauses_head_and_missing_pin_fail
     .unwrap_err();
     assert!(
         rec_err.to_string().contains("NeedsIntervention"),
-        "Pass 3 P1 #4: missing target pin on PushedPendingRetarget MUST escalate to NeedsIntervention; got {rec_err}"
+        "Pass 4 P1 #1: malformed non-empty target pin on PushedPendingRetarget MUST escalate to NeedsIntervention; got {rec_err}"
     );
     {
         let store = state.store.lock().unwrap();
@@ -1927,6 +1930,197 @@ async fn track2c_pass3_sensor_child_remediation_pauses_head_and_missing_pin_fail
             RestackState::PushedPendingRetarget,
             "recovery checkpoint MUST be preserved on NeedsIntervention escalation"
         );
+    }
+
+    // 2b. Pass 4 P1 #2: Custom workflow with `verify_after_restack: true` and NO `test_review`
+    //     harness stage MUST be rejected cleanly by `parse_and_validate_workflow_v2`!
+    let bad_verify_wf = r#"
+id: custom-no-test-review
+version: 2
+summary: invalid verify_after_restack workflow
+delivery:
+  branch_strategy: stacked
+  stacked:
+    verify_after_restack: true
+stages:
+  - id: implement
+    kind: harness
+    persona: developer
+    max_retries: 2
+    transitions:
+      pass: $completed
+"#;
+    assert!(
+        parse_and_validate_workflow_v2(bad_verify_wf).is_err(),
+        "Pass 4 P1 #2: verify_after_restack: true without change-scoped test_review harness MUST fail validation"
+    );
+
+    // 2c. Pass 4 P0: Sibling-conflict detect-only rollback when `main` is initially checked out
+    //     MUST restore `factory/change-2` to its exact pre-rebase OID (NEVER resetting it to `main`!)
+    //     AND restore the `main` checkout!
+    {
+        let tmp_rb = std::env::temp_dir().join(format!(
+            "factory-track2c-pass4-rb-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let (bare_rb, local_rb, main_sha_rb) = init_repo_with_bare_origin(&tmp_rb);
+        git(&local_rb, &["checkout", "-b", "factory/parent-rb"]);
+        std::fs::write(local_rb.join("p.txt"), "parent-v1\n").unwrap();
+        git(&local_rb, &["add", "."]);
+        git(&local_rb, &["commit", "-m", "parent v1"]);
+        let p_v1 = git(&local_rb, &["rev-parse", "HEAD"]);
+        git(&local_rb, &["push", "-u", "origin", "factory/parent-rb"]);
+
+        git(&local_rb, &["checkout", "-b", "factory/child-rb"]);
+        std::fs::write(local_rb.join("c.txt"), "child-work\n").unwrap();
+        git(&local_rb, &["add", "."]);
+        git(&local_rb, &["commit", "-m", "child commit"]);
+        let child_pre_rebase_sha = git(&local_rb, &["rev-parse", "HEAD"]);
+        git(&local_rb, &["push", "-u", "origin", "factory/child-rb"]);
+
+        // Parent pushes non-conflicting commit; worktree has `main` checked out!
+        git(&local_rb, &["checkout", "factory/parent-rb"]);
+        std::fs::write(local_rb.join("p.txt"), "parent-v2\n").unwrap();
+        git(&local_rb, &["add", "."]);
+        git(&local_rb, &["commit", "-m", "parent v2"]);
+        let p_v2 = git(&local_rb, &["rev-parse", "HEAD"]);
+        git(&local_rb, &["push", "origin", "factory/parent-rb"]);
+        git(&local_rb, &["checkout", "main"]);
+        assert_eq!(git(&local_rb, &["rev-parse", "HEAD"]), main_sha_rb);
+
+        let plugin_rb = Arc::new(MockStackPlugin::new(bare_rb));
+        plugin_rb.set_pr(
+            2,
+            MockPrEntry {
+                head_sha: child_pre_rebase_sha.clone(),
+                base_branch: "factory/parent-rb".into(),
+                branch: "factory/child-rb".into(),
+                state: ChangePrState::Open,
+                checks_green: true,
+                review_status: PrReviewStatus::None,
+                merge_calls: 0,
+                retarget_calls: Vec::new(),
+                extra_events: Vec::new(),
+                emit_approved_and_green_event: false,
+            },
+        );
+        let (state_rb, _) = build_test_app(&tmp_rb, Some(plugin_rb.clone()));
+        let (run_rb, plan_rb, ch1_rb, _ch2_rb, _ws_rb) = seed_stacked_fixture(
+            &state_rb,
+            &tmp_rb,
+            &local_rb,
+            FEATURE_SDLC_V2_YAML.to_string(),
+            BranchStrategy::Stacked,
+            &child_pre_rebase_sha,
+            "factory/child-rb",
+            false,
+        );
+        // Set up sibling repo `repo-sib` in Conflict + sibling conflict_resolve attempt so
+        // `repo-2c` enters strictly under `SiblingConflictDetectOnly`!
+        {
+            let s = state_rb.store.lock().unwrap();
+            let persona_id = s.list_personas().unwrap()[0].id.clone();
+            let mut pr_child = s.get_change_repo_pr("pr-1").unwrap().unwrap();
+            pr_child.pr_number = Some(2);
+            pr_child.base_branch = "factory/parent-rb".into();
+            pr_child.branch_point_sha = Some(p_v1.clone());
+            pr_child.restack_state = RestackState::Pending;
+            s.upsert_change_repo_pr(&pr_child).unwrap();
+            s.upsert_repository(&Repository {
+                id: "repo-sib".into(),
+                project_id: "proj-2c".into(),
+                slug: "sib".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: local_rb.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "lib".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::Auto,
+            })
+            .unwrap();
+            s.upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-sib-conflict".into(),
+                run_id: run_rb.clone(),
+                plan_id: plan_rb.clone(),
+                change_id: ch1_rb.clone(),
+                repo_id: "repo-sib".into(),
+                repo_slug: "sib".into(),
+                branch: "factory/sib".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(9),
+                pr_url: None,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
+                expected_head_sha: Some(child_pre_rebase_sha.clone()),
+                remote_head_sha: Some(child_pre_rebase_sha.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Conflict,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                delivery_mode: DeliveryMode::RemotePr,
+                updated_at_ms: 1_700_000_000_500,
+            })
+            .unwrap();
+            s.upsert_stage_attempt(&StageAttempt {
+                id: "att-sib-cr".into(),
+                run_id: run_rb.clone(),
+                change_id: Some(ch1_rb.clone()),
+                stage_id: "conflict_resolve".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Resolve Conflict".into()),
+                attempt_no: 1,
+                persona_id: Some(persona_id),
+                harness_id: None,
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::Running,
+                mux_handle: None,
+                last_event_offset: 0,
+                verdict: None,
+                outcome_transition: None,
+                transition_reason: Some("restack_conflict:repo-sib".into()),
+                intervention_reason: None,
+                parent_attempt_id: None,
+                started_at_ms: 1_700_000_000_600,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        }
+        let outcome = factory_engine::restack_change_repo_pr(
+            &state_rb.store,
+            state_rb.transport.as_ref(),
+            plugin_rb.as_ref(),
+            &run_rb,
+            &ch1_rb,
+            "repo-2c",
+            "factory/parent-rb",
+            &p_v2,
+            None,
+            1_700_000_000_700,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, factory_engine::RestackOutcome::DeferredForTakeover);
+        assert_eq!(
+            git(&local_rb, &["rev-parse", "refs/heads/factory/child-rb"]),
+            child_pre_rebase_sha,
+            "Pass 4 P0: child branch MUST be restored to its exact pre-rebase OID (NEVER reset to main!)"
+        );
+        assert_eq!(
+            git(&local_rb, &["symbolic-ref", "--short", "HEAD"]),
+            "main",
+            "Pass 4 P0: original checked-out branch (`main`) MUST be preserved!"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_rb);
     }
 
     // 3. Pass 3 P0 #1: On an all-remote two-repo Change (A & B), an A-only `push_pr`
