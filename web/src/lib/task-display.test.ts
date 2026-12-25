@@ -8,6 +8,8 @@ function makeRun(overrides: Partial<Run> = {}): Run {
 		requirement_id: 'req-1',
 		workflow_id: 'feature-sdlc-v2',
 		workflow_yaml: 'version: 2',
+		workflow_params: {},
+		pinned_delivery_modes: {},
 		harness_id: 'pi-plain',
 		node_id: 'local',
 		node_group_id: null,

@@ -212,6 +212,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[
                 Repository {
@@ -225,6 +226,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     arch_role: "api".into(),
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
+                    delivery_mode: Default::default(),
                 },
                 Repository {
                     id: "repo-web".into(),
@@ -237,6 +239,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     arch_role: "web".into(),
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
+                    delivery_mode: Default::default(),
                 },
             ],
         )
@@ -275,6 +278,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 10,
+        preferred_workflow_params: Default::default(),
     };
     {
         let s = store.lock().unwrap();
@@ -374,6 +378,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 30,
+        preferred_workflow_params: Default::default(),
     };
     store.lock().unwrap().upsert_requirement(&req_edit).unwrap();
 
@@ -505,6 +510,7 @@ stages:
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 50,
+        preferred_workflow_params: Default::default(),
     };
     store.lock().unwrap().upsert_requirement(&req_wait).unwrap();
     let started_wait = engine
@@ -613,6 +619,7 @@ stages:
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
             None,
         )
@@ -637,6 +644,7 @@ stages:
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
             None,
         )
@@ -672,6 +680,7 @@ stages:
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 70,
+            preferred_workflow_params: Default::default(),
         };
         s.upsert_requirement(&cas_req).unwrap();
         let cas_run = Run {
@@ -692,6 +701,8 @@ stages:
             parent_run_id: None,
             created_at_ms: 71,
             updated_at_ms: 71,
+            workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let cas_att = StageAttempt {
             id: "att-cas-5".into(),

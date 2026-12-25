@@ -20,6 +20,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 		trust_project_pi: true,
 		trust_project_workflows: false,
 		strict_arch_blocking: false,
+		workflow_param_defaults: {},
 		default_harness_id: 'pi-plain',
 		created_at_ms: 1000,
 		...overrides
@@ -38,6 +39,7 @@ function makeRepo(overrides: Partial<Repository> = {}): Repository {
 		arch_role: 'service',
 		in_repo_memory_paths: ['AGENTS.md'],
 		approval_policy: 'allow_green_without_review_rule',
+		delivery_mode: 'auto',
 		...overrides
 	};
 }
@@ -192,7 +194,8 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 				default_branch: 'main',
 				arch_role: 'service',
 				in_repo_memory_paths: ['AGENTS.md'],
-				approval_policy: 'allow_green_without_review_rule'
+				approval_policy: 'allow_green_without_review_rule',
+				delivery_mode: 'auto'
 			})
 		).toEqual({});
 
@@ -200,7 +203,8 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			default_branch: 'develop',
 			arch_role: 'service',
 			in_repo_memory_paths: ['AGENTS.md'],
-			approval_policy: 'allow_green_without_review_rule'
+			approval_policy: 'allow_green_without_review_rule',
+			delivery_mode: 'auto'
 		});
 		expect(branchOnlyPatch).toEqual({ default_branch: 'develop' });
 		expect('arch_role' in branchOnlyPatch).toBe(false);
@@ -211,7 +215,8 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			default_branch: 'main',
 			arch_role: 'service',
 			in_repo_memory_paths: ['AGENTS.md'],
-			approval_policy: 'require_approved'
+			approval_policy: 'require_approved',
+			delivery_mode: 'auto'
 		});
 		expect(policyOnlyPatch).toEqual({ approval_policy: 'require_approved' });
 	});

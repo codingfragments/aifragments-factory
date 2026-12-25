@@ -140,6 +140,96 @@ pub enum MergeMode {
     Rebase,
 }
 
+/// Configured delivery mode on a Repository or Workflow override (Track 2B / `fb-1bbd62e1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RepositoryDeliveryMode {
+    /// Detect automatically from git remote availability + active PR plugin.
+    #[default]
+    Auto,
+    /// Open and poll remote Pull Requests through an external PR plugin (`push_pr -> pr_review_wait -> merge`).
+    RemotePr,
+    /// Merge verified Change commits directly into the local repository's `default_branch` (fail-closed Human gate if dirty).
+    LocalMerge,
+    /// Keep the verified Change branch ready locally without pushing a PR or modifying `default_branch`.
+    LocalBranch,
+}
+
+/// Concrete resolved per-repository delivery mode for a Change (Track 2B / `fb-1bbd62e1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DeliveryMode {
+    #[default]
+    RemotePr,
+    LocalMerge,
+    LocalBranch,
+}
+
+/// Typed Workflow v2 parameter kind (`fb-0960371b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WorkflowParamType {
+    Enum,
+    Bool,
+    Int,
+    String,
+}
+
+/// Concrete Workflow v2 parameter value (`boolean | number | string` in JSON/YAML/TS — `fb-0960371b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum WorkflowParamValue {
+    Bool(bool),
+    Int(#[ts(type = "number")] i64),
+    String(String),
+}
+
+impl WorkflowParamValue {
+    pub fn display_literal(&self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::String(s) => s.clone(),
+        }
+    }
+}
+
+/// Declarative Workflow v2 parameter definition (`parameters:` block — `fb-0960371b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WorkflowParamSpec {
+    #[serde(rename = "type")]
+    pub param_type: WorkflowParamType,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub default: WorkflowParamValue,
+    /// Optional canonical `DeliveryConfig` binding (`branch_strategy`, `merge_mode`,
+    /// `delivery_mode`, `auto_merge_when_green`, `start_next_after`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub binds: Option<String>,
+}
+
+/// Named parameter preset declared on a Workflow v2 playbook (`presets:` block — `fb-0960371b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WorkflowPresetSpec {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub values: BTreeMap<String, WorkflowParamValue>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct StackedDeliveryConfig {
@@ -223,6 +313,14 @@ pub struct DeliveryConfig {
     pub conflict_policy: ConflictPolicyConfig,
     #[serde(default)]
     pub merge_mode: MergeMode,
+    /// Optional workflow-level delivery mode override (`auto` / `remote_pr` / `local_merge` / `local_branch`).
+    /// When `None` or `Some(Auto)`, each repository's configured `Repository.delivery_mode` governs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delivery_mode: Option<RepositoryDeliveryMode>,
+    /// Opt-in Auto-Merge Stack When Green flag (default `false`; wired in Track 2B/2C).
+    #[serde(default)]
+    pub auto_merge_when_green: bool,
 }
 
 impl Default for DeliveryConfig {
@@ -235,6 +333,8 @@ impl Default for DeliveryConfig {
             rebase_on_main: RebaseOnMainConfig::default(),
             conflict_policy: ConflictPolicyConfig::default(),
             merge_mode: MergeMode::Squash,
+            delivery_mode: None,
+            auto_merge_when_green: false,
         }
     }
 }
@@ -329,6 +429,11 @@ pub struct WorkflowStageSpecV2 {
     /// must be provided by the Run's pinned Node per the Run-to-Node Pinning Invariant).
     #[serde(default)]
     pub harness: Option<String>,
+    /// Optional declarative parameter guard (`param.<key> == <literal>` or `param.<key> != <literal>`).
+    /// Stages whose guard evaluates false at Run-start compilation are pruned and bypassed (Track 2B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub when: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
@@ -388,6 +493,12 @@ pub struct WorkflowSpecV2 {
     /// Concise guidance on when this workflow is the best choice.
     #[serde(default)]
     pub best_use: Option<String>,
+    /// Optional typed parameter schema configurable per Project or at Run start (`fb-0960371b`).
+    #[serde(default)]
+    pub parameters: BTreeMap<String, WorkflowParamSpec>,
+    /// Optional named parameter presets (`autopush-stacked`, `wait-per-pr`, `local-merge`, etc.).
+    #[serde(default)]
+    pub presets: BTreeMap<String, WorkflowPresetSpec>,
     #[serde(default)]
     pub memory_defaults: MemoryDefaultsConfig,
     #[serde(default)]
@@ -500,6 +611,12 @@ pub struct Run {
     pub requirement_id: String,
     pub workflow_id: String,
     pub workflow_yaml: String,
+    /// Resolved workflow parameter values pinned immutably on this Run at start time (Track 2B).
+    #[serde(default)]
+    pub workflow_params: BTreeMap<String, WorkflowParamValue>,
+    /// Per-repository `DeliveryMode` decisions resolved and pinned immutably at Run start (Track 2B).
+    #[serde(default)]
+    pub pinned_delivery_modes: BTreeMap<String, DeliveryMode>,
     /// Harness profile pinned to this workflow instance (Run) at instantiation.
     #[serde(default = "default_run_harness_id")]
     pub harness_id: String,

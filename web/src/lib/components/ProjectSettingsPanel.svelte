@@ -1,7 +1,15 @@
 <script lang="ts">
-	import type { Project, RepoApprovalPolicy, Repository } from '$lib/generated';
+	import type {
+		Project,
+		RepoApprovalPolicy,
+		Repository,
+		RepositoryDeliveryMode,
+		WorkflowParamValue
+	} from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
+	import WorkflowParamsPicker from './WorkflowParamsPicker.svelte';
+	import { resolveWorkflowParams } from '$lib/workflow-params';
 	import {
 		applyLocalFieldEdit,
 		buildDirtyProjectPatch,
@@ -206,10 +214,56 @@
 	let editingRepo = $state<Repository | null>(null);
 	let editingRepoProjectId = $state<string>('');
 	let repoDialogSessionId = $state(0);
+	let projectParamDefaultsDraft = $state<Record<string, WorkflowParamValue>>({});
+	let savingProjectParams = $state(false);
+
+	const selectedProjectWorkflowSpec = $derived(
+		selectedProject
+			? (missionStore.workflows.find((w) => w.id === selectedProject.workflow_id) ?? null)
+			: null
+	);
+	const resolvedProjectParamDefaults = $derived(
+		selectedProjectWorkflowSpec
+			? resolveWorkflowParams(
+					selectedProjectWorkflowSpec,
+					projectParamDefaultsDraft,
+					{},
+					null,
+					{}
+				)
+			: {}
+	);
+
+	let lastParamProjectId = $state<string>('');
+	$effect(() => {
+		const p = selectedProject;
+		if (p && p.id !== lastParamProjectId) {
+			lastParamProjectId = p.id;
+			const clean: Record<string, WorkflowParamValue> = {};
+			for (const [k, v] of Object.entries(p.workflow_param_defaults ?? {})) {
+				if (v !== undefined) clean[k] = v;
+			}
+			projectParamDefaultsDraft = clean;
+		}
+	});
+
+	async function saveProjectParamDefaults() {
+		if (!selectedProject || savingProjectParams || !missionStore.canMutate) return;
+		savingProjectParams = true;
+		try {
+			await missionStore.updateProjectSettings(selectedProject.id, {
+				workflow_param_defaults: { ...projectParamDefaultsDraft }
+			});
+		} finally {
+			savingProjectParams = false;
+		}
+	}
+
 	let repoBranchDraft = $state('');
 	let repoRoleDraft = $state('');
 	let repoMemoryPathsText = $state('');
 	let repoApprovalPolicyDraft = $state<RepoApprovalPolicy>('allow_green_without_review_rule');
+	let repoDeliveryModeDraft = $state<RepositoryDeliveryMode>('auto');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
 	let deleteConfirmSlug = $state('');
@@ -259,7 +313,8 @@
 					default_branch: repoBranchDraft,
 					arch_role: repoRoleDraft,
 					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText),
-					approval_policy: repoApprovalPolicyDraft
+					approval_policy: repoApprovalPolicyDraft,
+					delivery_mode: repoDeliveryModeDraft
 				})
 			: {}
 	);
@@ -273,6 +328,7 @@
 		repoRoleDraft = repo.arch_role;
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
 		repoApprovalPolicyDraft = repo.approval_policy ?? 'allow_green_without_review_rule';
+		repoDeliveryModeDraft = repo.delivery_mode ?? 'auto';
 		repoError = null;
 		savingRepo = false;
 		repoDialogEl?.showModal();
@@ -553,6 +609,46 @@
 						</fieldset>
 					</form>
 
+					<!-- P2 #17: Project-level Default Workflow Parameters (`fb-0960371b`) -->
+					{#if selectedProjectWorkflowSpec && Object.keys(selectedProjectWorkflowSpec.parameters ?? {}).length > 0}
+						<div class="border-t border-ctp-surface0 pt-4 space-y-2.5">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div>
+									<h4 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
+										Default Workflow Parameters ({selectedProjectWorkflowSpec.id})
+									</h4>
+									<p class="text-[11px] text-ctp-subtext0">
+										Project defaults applied automatically to new Runs (overridable at Run start; never mutates already-running Runs).
+									</p>
+								</div>
+								<button
+									type="button"
+									disabled={!missionStore.canMutate || savingProjectParams}
+									onclick={() => void saveProjectParamDefaults()}
+									class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+								>
+									{savingProjectParams ? 'Saving…' : 'Save Parameter Defaults'}
+								</button>
+							</div>
+							<WorkflowParamsPicker
+								workflow={selectedProjectWorkflowSpec}
+								values={resolvedProjectParamDefaults}
+								disabled={!missionStore.canMutate || savingProjectParams}
+								onSelectPreset={(pid) => {
+									const presetVals = selectedProjectWorkflowSpec?.presets?.[pid]?.values ?? {};
+									const next = { ...projectParamDefaultsDraft };
+									for (const [k, v] of Object.entries(presetVals)) {
+										if (v !== undefined) next[k] = v;
+									}
+									projectParamDefaultsDraft = next;
+								}}
+								onChangeParam={(k, v) => {
+									projectParamDefaultsDraft = { ...projectParamDefaultsDraft, [k]: v };
+								}}
+							/>
+						</div>
+					{/if}
+
 					<!-- Repositories Table -->
 					<div class="space-y-2.5 pt-1 border-t border-ctp-surface0">
 						<h4 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
@@ -574,6 +670,9 @@
 												merge: {repo.approval_policy === 'require_approved'
 													? 'require APPROVED'
 													: 'green CI (solo-safe)'}
+											</span>
+											<span class="rounded border border-ctp-sky/40 bg-ctp-sky/10 px-1.5 py-0.2 font-mono text-[10px] text-ctp-sky">
+												delivery: {repo.delivery_mode ?? 'auto'}
 											</span>
 										</div>
 										<div class="font-mono text-[10px] text-ctp-overlay1 truncate">
@@ -693,20 +792,34 @@
 					/>
 				</label>
 			</div>
-			<label class="space-y-1 block">
-				<span class="text-ctp-subtext1">Active Merge Approval Policy</span>
-				<select
-					bind:value={repoApprovalPolicyDraft}
-					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
-				>
-					<option value="allow_green_without_review_rule">
-						Allow green CI without review rule (Solo / Default)
-					</option>
-					<option value="require_approved">
-						Strictly require explicit APPROVED review + green CI
-					</option>
-				</select>
-			</label>
+			<div class="grid sm:grid-cols-2 gap-3">
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Delivery Mode (Local / Remote PR)</span>
+					<select
+						bind:value={repoDeliveryModeDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+					>
+						<option value="auto">Auto (detect remote + PR plugin)</option>
+						<option value="remote_pr">Remote PR (push_pr → PR plugin)</option>
+						<option value="local_merge">Local Merge (merge into default_branch)</option>
+						<option value="local_branch">Local Branch (keep verified branch only)</option>
+					</select>
+				</label>
+				<label class="space-y-1 block">
+					<span class="text-ctp-subtext1">Active Merge Approval Policy</span>
+					<select
+						bind:value={repoApprovalPolicyDraft}
+						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
+					>
+						<option value="allow_green_without_review_rule">
+							Allow green CI without review rule (Solo / Default)
+						</option>
+						<option value="require_approved">
+							Strictly require explicit APPROVED review + green CI
+						</option>
+					</select>
+				</label>
+			</div>
 			<label class="space-y-1 block">
 				<span class="text-ctp-subtext1">In-Repo Memory Paths (read-only relative paths, one per line)</span>
 				<textarea

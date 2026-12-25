@@ -285,6 +285,7 @@ impl FactoryStore {
     // ---- Per-Repository PR State (`change_repo_prs`) ----
 
     pub fn upsert_change_repo_pr(&self, pr: &ChangeRepoPr) -> StoreResult<()> {
+        let delivery_mode_s = encode_enum(&pr.delivery_mode)?;
         let restack_s = encode_enum(&pr.restack_state)?;
         let state_s = encode_enum(&pr.state)?;
         let checks_summary_json = pr
@@ -310,14 +311,15 @@ impl FactoryStore {
             }
             tx.execute(
                 "INSERT INTO change_repo_prs (
-                    id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+                    id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
                     restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
                  ON CONFLICT(id) DO UPDATE SET
+                    delivery_mode = excluded.delivery_mode,
                     base_branch = excluded.base_branch,
                     merge_order = excluded.merge_order,
                     pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
@@ -344,6 +346,7 @@ impl FactoryStore {
                     pr.change_id,
                     pr.repo_id,
                     pr.repo_slug,
+                    delivery_mode_s,
                     pr.branch,
                     pr.base_branch,
                     pr.merge_order,
@@ -372,7 +375,7 @@ impl FactoryStore {
 
     pub fn get_change_repo_pr(&self, pr_id: &str) -> StoreResult<Option<ChangeRepoPr>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
@@ -387,14 +390,14 @@ impl FactoryStore {
 
     pub fn list_change_repo_prs(&self, change_id: Option<&str>) -> StoreResult<Vec<ChangeRepoPr>> {
         let sql = if change_id.is_some() {
-            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
                     restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
              FROM change_repo_prs WHERE change_id = ?1 ORDER BY merge_order ASC, repo_slug ASC"
         } else {
-            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, branch, base_branch,
+            "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
@@ -1189,6 +1192,8 @@ impl FactoryStore {
         new_workspace: &RequirementWorkspace,
         now_materialized: bool,
         updated_workflow_yaml: Option<&str>,
+        updated_workflow_params: Option<&std::collections::BTreeMap<String, WorkflowParamValue>>,
+        updated_pinned_delivery_modes: Option<&std::collections::BTreeMap<String, DeliveryMode>>,
         branch_strategy: BranchStrategy,
         now_ms: i64,
     ) -> StoreResult<()> {
@@ -1206,6 +1211,20 @@ impl FactoryStore {
                 updated_workflow_yaml,
                 now_ms,
             )?;
+            if let Some(params_map) = updated_workflow_params {
+                let params_json = serde_json::to_string(params_map)?;
+                tx.execute(
+                    "UPDATE runs SET workflow_params_json = ?1 WHERE id = ?2",
+                    params![params_json, run_id],
+                )?;
+            }
+            if let Some(pinned_map) = updated_pinned_delivery_modes {
+                let pinned_json = serde_json::to_string(pinned_map)?;
+                tx.execute(
+                    "UPDATE runs SET pinned_delivery_modes_json = ?1 WHERE id = ?2",
+                    params![pinned_json, run_id],
+                )?;
+            }
             if let Some(mut active_plan) = self.get_active_plan(run_id)?
                 && active_plan.implicit
             {
@@ -1751,6 +1770,188 @@ impl FactoryStore {
     /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
     /// `HumanStageDecision` gate (plus optional durable `control/pending_action/schedule_loop`
     /// intent when entering a ChangeLoop-scoped Human stage frees a Change harness slot — P0 #4 & P1 #3).
+    /// Atomically persist all locally-delivered `ChangeRepoPr` rows, verify Run/Plan/Change/Takeover
+    /// & gate/attempt invariants, consume the triggering attempt or resolved human gate, mark
+    /// `Change::Merged`, and either finalize a flat singleton (`runs` + `requirements` -> `completed`)
+    /// OR commit a crash-safe durable `control/pending_action` (`post_merge`) intent in ONE `BEGIN IMMEDIATE`
+    /// transaction (Track 2B P0 #4 & P1 #8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_change_local_delivery_atomic(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        parent_attempt_id: Option<&str>,
+        consuming_gate_id: Option<&str>,
+        pr_records: &[ChangeRepoPr],
+        complete_flat_singleton: bool,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            // 1. Verify Run is advanceable & NOT PausedForTakeover!
+            let (run_status_s, req_id): (String, String) = tx
+                .query_row(
+                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot complete local delivery on run `{run_id}` in status `{run_status:?}`"
+                )));
+            }
+
+            // 2. Verify Change belongs to Active Plan and neither Change nor any of its attempts is in takeover!
+            let active_plan_id = self.get_active_plan(run_id)?.map(|p| p.id);
+            let change = self
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "change",
+                    id: change_id.to_string(),
+                })?;
+            if active_plan_id.as_deref() != Some(change.plan_id.as_str()) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "change `{change_id}` belongs to non-active plan `{}`",
+                    change.plan_id
+                )));
+            }
+            if matches!(
+                change.status,
+                ChangeStatus::PausedForTakeover
+                    | ChangeStatus::Superseded
+                    | ChangeStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot complete local delivery for change `{change_id}` in status `{:?}`",
+                    change.status
+                )));
+            }
+            let any_paused_att = self.list_stage_attempts(Some(run_id))?.into_iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+            });
+            if any_paused_att {
+                return Err(StoreError::TransitionConflict(
+                    "local delivery blocked while an attempt is PausedForTakeover".into(),
+                ));
+            }
+
+            // 3. Strictly validate and consume the originating gate OR parent attempt!
+            if let Some(gid) = consuming_gate_id {
+                let (att_id, gate_status_s, gate_consumed): (String, String, Option<i64>) = tx
+                    .query_row(
+                        "SELECT attempt_id, status, consumed_at_ms FROM gates WHERE id = ?1 AND run_id = ?2",
+                        params![gid, run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "gate",
+                        id: gid.to_string(),
+                    })?;
+                let gate_status: GateStatus = decode_enum("gates.status", &gate_status_s)?;
+                if gate_status != GateStatus::Resolved || gate_consumed.is_some() {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "gate `{gid}` is not resolved and unconsumed (status={gate_status:?}, consumed={gate_consumed:?})"
+                    )));
+                }
+                let att = self
+                    .list_stage_attempts(Some(run_id))?
+                    .into_iter()
+                    .find(|a| a.id == att_id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "stage_attempt",
+                        id: att_id.clone(),
+                    })?;
+                if att.stage_kind != StageKind::Human
+                    || att.status != StageAttemptStatus::WaitingForHuman
+                    || att.change_id.as_deref() != Some(change_id)
+                    || !self.is_attempt_current_and_unconsumed(run_id, &att_id)?
+                {
+                    return Err(StoreError::TransitionConflict(format!(
+                        "gate `{gid}` attempt `{att_id}` is stale, consumed, or not bound to change `{change_id}`"
+                    )));
+                }
+                tx.execute(
+                    "UPDATE gates SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
+                    params![now_ms, gid, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE stage_attempts
+                     SET consumed_at_ms = ?1, status = 'succeeded', ended_at_ms = COALESCE(ended_at_ms, ?1)
+                     WHERE id = ?2 AND run_id = ?3 AND consumed_at_ms IS NULL",
+                    params![now_ms, att_id, run_id],
+                )?;
+            } else if let Some(pid) = parent_attempt_id {
+                crate::verify_consumable_parent_attempt(tx, run_id, pid)?;
+                tx.execute(
+                    "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, pid, run_id],
+                )?;
+            }
+
+            // 4. Upsert all locally delivered repo records & mark Change::Merged!
+            for pr in pr_records {
+                self.upsert_change_repo_pr(pr)?;
+            }
+
+            let merged_s = encode_enum(&ChangeStatus::Merged)?;
+            tx.execute(
+                "UPDATE changes
+                 SET status = ?1, merged_at_ms = COALESCE(merged_at_ms, ?2), updated_at_ms = ?2
+                 WHERE id = ?3 AND run_id = ?4",
+                params![merged_s, now_ms, change_id, run_id],
+            )?;
+
+            // 5. Flat singleton -> atomically mark BOTH Run AND Requirement Completed (P1 #8);
+            //    ChangeLoop -> commit durable `post_merge` control intent for crash-safe advancement!
+            if complete_flat_singleton {
+                let completed_run_s = encode_enum(&RunStatus::Completed)?;
+                let completed_req_s = encode_enum(&RequirementStatus::Completed)?;
+                tx.execute(
+                    "UPDATE runs SET status = ?1, intervention_reason = NULL, updated_at_ms = ?2 WHERE id = ?3",
+                    params![completed_run_s, now_ms, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE requirements SET status = ?1 WHERE id = ?2",
+                    params![completed_req_s, req_id],
+                )?;
+            } else {
+                let intent_content = serde_json::json!({
+                    "kind": "post_merge",
+                    "change_id": change_id
+                })
+                .to_string();
+                let intent_sha = format!("local-post-merge-{change_id}-{now_ms}");
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-pm-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: None,
+                    scope_kind: TaskMemoryScopeKind::Initiative,
+                    mem_key: format!("control/pending_action/post_merge_{change_id}"),
+                    content: intent_content,
+                    content_sha256: intent_sha,
+                    revision: 1,
+                    updated_at_ms: now_ms,
+                })?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn transition_completed_attempt_to_human_gate_atomic(
         &self,
         run_id: &str,
@@ -3337,26 +3538,27 @@ fn map_change_repo_pr_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRep
         change_id: row.get(3)?,
         repo_id: row.get(4)?,
         repo_slug: row.get(5)?,
-        branch: row.get(6)?,
-        base_branch: row.get(7)?,
-        merge_order: row.get(8)?,
-        pr_number: row.get(9)?,
-        pr_url: row.get(10)?,
-        pr_title: row.get(11)?,
-        checks_summary_json: row.get(12)?,
-        last_polled_at_ms: row.get(13)?,
-        last_poll_error: row.get(14)?,
-        expected_head_sha: row.get(15)?,
-        remote_head_sha: row.get(16)?,
-        pre_push_remote_sha: row.get(17)?,
-        pending_push_head_sha: row.get(18)?,
-        parent_change_id: row.get(19)?,
-        branch_point_sha: row.get(20)?,
-        restack_state: row.get(21)?,
-        merge_commit_sha: row.get(22)?,
-        state: row.get(23)?,
-        cursor_json: row.get(24)?,
-        updated_at_ms: row.get(25)?,
+        delivery_mode: row.get(6)?,
+        branch: row.get(7)?,
+        base_branch: row.get(8)?,
+        merge_order: row.get(9)?,
+        pr_number: row.get(10)?,
+        pr_url: row.get(11)?,
+        pr_title: row.get(12)?,
+        checks_summary_json: row.get(13)?,
+        last_polled_at_ms: row.get(14)?,
+        last_poll_error: row.get(15)?,
+        expected_head_sha: row.get(16)?,
+        remote_head_sha: row.get(17)?,
+        pre_push_remote_sha: row.get(18)?,
+        pending_push_head_sha: row.get(19)?,
+        parent_change_id: row.get(20)?,
+        branch_point_sha: row.get(21)?,
+        restack_state: row.get(22)?,
+        merge_commit_sha: row.get(23)?,
+        state: row.get(24)?,
+        cursor_json: row.get(25)?,
+        updated_at_ms: row.get(26)?,
     })
 }
 
@@ -3373,6 +3575,7 @@ fn decode_change_repo_pr_row(r: ChangeRepoPrRow) -> StoreResult<ChangeRepoPr> {
         change_id: r.change_id,
         repo_id: r.repo_id,
         repo_slug: r.repo_slug,
+        delivery_mode: decode_enum("change_repo_prs.delivery_mode", &r.delivery_mode)?,
         branch: r.branch,
         base_branch: r.base_branch,
         merge_order: r.merge_order,
@@ -3403,6 +3606,7 @@ struct ChangeRepoPrRow {
     change_id: String,
     repo_id: String,
     repo_slug: String,
+    delivery_mode: String,
     branch: String,
     base_branch: String,
     merge_order: u32,

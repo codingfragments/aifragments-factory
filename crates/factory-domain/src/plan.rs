@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::workflow::{BranchStrategy, RunStatus};
+use crate::workflow::{BranchStrategy, DeliveryMode, RunStatus};
 use crate::workspace::RequirementWorkspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -184,6 +184,9 @@ pub struct ChangeRepoPr {
     pub change_id: String,
     pub repo_id: String,
     pub repo_slug: String,
+    /// Resolved delivery mode for this repository within this Change (`remote_pr` | `local_merge` | `local_branch`).
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
     pub branch: String,
     pub base_branch: String,
     #[serde(default)]

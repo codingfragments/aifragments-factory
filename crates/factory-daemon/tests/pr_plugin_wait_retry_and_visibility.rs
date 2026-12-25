@@ -275,6 +275,8 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -408,6 +410,7 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         store
@@ -712,6 +715,8 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -844,6 +849,7 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         store
@@ -874,6 +880,7 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         store

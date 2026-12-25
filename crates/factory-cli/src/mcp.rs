@@ -359,6 +359,7 @@ async fn execute_mcp_tool(
                     preferred_harness_id: None,
                     external_ref,
                     external_metadata_json: None,
+                    preferred_workflow_params: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -525,6 +526,7 @@ mod tests {
                     strict_arch_blocking: false,
                     default_harness_id: None,
                     created_at_ms: 1,
+                    workflow_param_defaults: Default::default(),
                 },
                 &[Repository {
                     id: "repo-api".into(),
@@ -537,6 +539,7 @@ mod tests {
                     arch_role: "api".into(),
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
+                    delivery_mode: Default::default(),
                 }],
             )
             .unwrap();

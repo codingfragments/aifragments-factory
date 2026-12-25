@@ -201,6 +201,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             strict_arch_blocking: false,
             default_harness_id: None,
             created_at_ms: 1,
+            workflow_param_defaults: Default::default(),
         };
         let repo = Repository {
             id: "r1".into(),
@@ -213,6 +214,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             arch_role: "workspace".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         };
         let ws = RequirementWorkspace::new(
             "/tmp/w/p1/req1",
@@ -242,6 +244,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         };
         let run = Run {
             id: "run1".into(),
@@ -261,6 +264,8 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att = StageAttempt {
             id: "att1".into(),

@@ -85,6 +85,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/projects/{id}/harness", put(put_project_harness))
         .route(
+            "/api/projects/{id}/effective-delivery",
+            get(get_project_effective_delivery),
+        )
+        .route(
             "/api/projects/{id}",
             put(put_update_project).delete(delete_project),
         )
@@ -577,6 +581,7 @@ async fn post_launch_stage(
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: now_ms,
+        workflow_param_defaults: Default::default(),
     };
     let repo_record = Repository {
         id: repo_id.clone(),
@@ -589,6 +594,7 @@ async fn post_launch_stage(
         arch_role: "workspace".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     };
     let req_record = Requirement {
         id: req_id.clone(),
@@ -607,6 +613,7 @@ async fn post_launch_stage(
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: now_ms,
+        preferred_workflow_params: Default::default(),
     };
     let run_record = Run {
         id: run_id.clone(),
@@ -626,6 +633,8 @@ async fn post_launch_stage(
         parent_run_id: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     };
     let attempt_record = StageAttempt {
         id: attempt_id.clone(),
@@ -1852,6 +1861,7 @@ async fn post_create_project(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
         created_at_ms: now_ms,
+        workflow_param_defaults: Default::default(),
     };
     if let Some(ref hid) = project.default_harness_id {
         validate_safe_id(hid, "project.default_harness_id")?;
@@ -1894,6 +1904,7 @@ async fn post_create_project(
             },
             in_repo_memory_paths: repo.in_repo_memory_paths,
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         });
     }
 
@@ -2114,6 +2125,8 @@ async fn post_start_requirement(
                 target_repo_ids: req.target_repo_ids,
                 work_kind: req.work_kind,
                 workflow_yaml: effective_workflow_yaml,
+                workflow_preset: req.workflow_preset,
+                workflow_params: req.workflow_params.unwrap_or_default(),
                 harness_id: req_harness_id,
                 node_id: req_node_id,
                 node_group_id: req_node_group_id,
@@ -2363,6 +2376,7 @@ fn build_queued_requirement_from_request(
             priority: req.priority,
             labels,
             preferred_workflow_id,
+            preferred_workflow_params: req.preferred_workflow_params.unwrap_or_default(),
             preferred_harness_id,
             external_metadata_json,
             created_at_ms: now_ms,
@@ -2692,6 +2706,7 @@ async fn post_sync_tracker_requirements(
                     external_url: issue.external_url,
                 }),
                 external_metadata_json: issue.metadata_json.map(|v| v.to_string()),
+                preferred_workflow_params: None,
             }
         })
         .collect();
@@ -3831,6 +3846,7 @@ async fn post_promote_feedback(
                 external_url: None,
             }),
             external_metadata_json: None,
+            preferred_workflow_params: None,
         };
         let (candidate, _has_work_kind) =
             build_queued_requirement_from_request(&store, create_req, now_ms)?;
@@ -7771,5 +7787,39 @@ async fn post_merge_pr(
         other => ApiError::Internal(other.to_string()),
     })?;
 
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EffectiveDeliveryQuery {
+    workflow_delivery_mode: Option<String>,
+}
+
+async fn get_project_effective_delivery(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    Query(query): Query<EffectiveDeliveryQuery>,
+) -> ApiResult<Json<ResolveEffectiveDeliveryResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    let wf_override: Option<RepositoryDeliveryMode> =
+        match query.workflow_delivery_mode.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => Some(
+                serde_json::from_str::<RepositoryDeliveryMode>(&format!("\"{raw}\"")).map_err(
+                    |_| ApiError::BadRequest(format!("invalid workflow_delivery_mode `{raw}`")),
+                )?,
+            ),
+        };
+    let resp = state
+        .engine
+        .resolve_effective_delivery_for_project(&state.store, &project_id, wf_override)
+        .await
+        .map_err(|err| match err {
+            factory_engine::EngineError::NotFound { entity, id } => {
+                ApiError::NotFound(format!("{entity} `{id}`"))
+            }
+            factory_engine::EngineError::InvalidState(msg) => ApiError::Conflict(msg),
+            other => ApiError::Internal(other.to_string()),
+        })?;
     Ok(Json(resp))
 }

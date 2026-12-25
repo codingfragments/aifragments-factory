@@ -2273,6 +2273,9 @@ export class FactoryMissionStore {
 			if (payload.default_harness_id !== undefined) {
 				cur.default_harness_id = payload.default_harness_id;
 			}
+			if (payload.workflow_param_defaults !== undefined) {
+				cur.workflow_param_defaults = { ...payload.workflow_param_defaults };
+			}
 			list[idx] = cur;
 			this.snapshot.projects = list;
 			this.showNotice('success', `Saved settings for ${cur.name} (Demo)`);
@@ -2456,6 +2459,9 @@ export class FactoryMissionStore {
 			}
 			if (payload.approval_policy !== undefined) {
 				cur.approval_policy = payload.approval_policy;
+			}
+			if (payload.delivery_mode !== undefined) {
+				cur.delivery_mode = payload.delivery_mode;
 			}
 			list[idx] = cur;
 			this.snapshot.repositories = list;

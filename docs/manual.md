@@ -407,6 +407,16 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - `POST /api/prs/{id}/merge` (or **Merge** in `/prs` and `factory pr merge <id> [--mode squash|merge|rebase]`) pins `expected_head_sha` end-to-end (`409 Conflict` on drift), enforces Human Takeover precedence and strict parent→child stack order, honors the workflow's effective `delivery.merge_mode` (or explicit override), and immediately advances the Change/Run and stacked child restacks upon merge.
   - Per-repository **Active Merge Approval Policy** (`allow_green_without_review_rule` default for solo/personal repos vs. `require_approved` for strict team repos) is configurable under **Factory Hub → Projects → Edit Repo…**.
 
+### 3.11 Workflow v2 Parameters & Presets + Local / Non-GitHub Repositories (`fb-0960371b`, `fb-1bbd62e1` / Track 2B)
+- **Typed Workflow Parameters & Named Presets (`fb-0960371b`):**
+  - Core workflows (`feature-sdlc-v2`, `bugfix-fast-v2`) declare typed `parameters:` (`enum`, `bool`, `int`, `string`) and named `presets:` (`wait-per-pr`, `autopush-stacked`, `local-merge`, `local-branch`) while preserving all 10 built-in workflow IDs.
+  - Resolved across 3 layers (**Workflow defaults → Project defaults → Requirement / Preset / Run overrides**), compiled into `DeliveryConfig` bindings, stage `when:` guards (cleanly bypassing skipped gates like `pr_signoff` or `plan_signoff`), and `{{param.<key>}}` prompt interpolation, then pinned immutably onto `Run.workflow_params` and `Run.workflow_yaml`.
+  - Selecting a Preset or toggling any Parameter in the Board **Start Task** or **Start Queued Requirement** modal updates the live `WorkflowStepsDag` preview immediately.
+- **First-Class Local & Non-GitHub Repositories (`fb-1bbd62e1`):**
+  - Configure per-repository **Delivery Mode** (`auto` | `remote_pr` | `local_merge` | `local_branch`) under **Factory Hub → Projects → Edit Repo…**, previewed live via `GET /api/projects/{id}/effective-delivery`.
+  - Pure local Changes complete at zero LLM token cost after `test_review`, and mixed-repo Changes (GitHub + local-only sibling repos) resolve `DeliveryMode` independently per repository.
+  - On `local_merge`, if `default_branch` is checked out with uncommitted edits (or hits a merge conflict), the Coordinator fails closed into a `local_merge_gate` Human gate offering **Retry after clean**, **Keep local branch (`local_branch`)**, or **Merge into dedicated local integration branch (`factory/<slug>`)** via an isolated temp worktree — never clobbering uncommitted work.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

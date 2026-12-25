@@ -233,6 +233,8 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -403,6 +405,8 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -645,6 +649,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -784,6 +790,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -869,6 +877,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -961,6 +971,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -1459,6 +1471,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1535,6 +1549,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1610,6 +1626,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1673,6 +1691,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1751,6 +1771,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                                 node_id: None,
                                 node_group_id: None,
                                 parent_run_id: None,
+                                workflow_preset: None,
+                                workflow_params: None,
                             })
                             .unwrap(),
                         ))
@@ -1837,6 +1859,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1894,6 +1918,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -1968,6 +1994,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -2089,6 +2117,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))

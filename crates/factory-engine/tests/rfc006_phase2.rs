@@ -211,6 +211,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: 1,
+        workflow_param_defaults: Default::default(),
     };
     let repo = Repository {
         id: "repo-api".into(),
@@ -223,6 +224,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     };
     let mut ssh_node = Node {
         id: NodeId::from("devbox-linux"),
@@ -357,6 +359,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         strict_arch_blocking: false,
         default_harness_id: None,
         created_at_ms: 1,
+        workflow_param_defaults: Default::default(),
     };
     let repo = Repository {
         id: "repo-api".into(),
@@ -369,6 +372,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     };
 
     let wt_mgr = WorktreeManager::new(work_root.clone());
@@ -531,6 +535,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             strict_arch_blocking: false,
             default_harness_id: None,
             created_at_ms: 100,
+            workflow_param_defaults: Default::default(),
         },
         &[Repository {
             id: "repo-api".into(),
@@ -543,6 +548,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             arch_role: "api".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         }],
     )
     .unwrap();
@@ -575,6 +581,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 100,
+        preferred_workflow_params: Default::default(),
     })
     .unwrap();
     src.upsert_run(&Run {
@@ -603,6 +610,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_run_id: None,
         created_at_ms: 101,
         updated_at_ms: 102,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })
     .unwrap();
     src.upsert_plan(&Plan {
@@ -670,6 +679,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     })
     .unwrap();
     src.upsert_change_repo_pr(&ChangeRepoPr {
@@ -699,6 +709,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         checks_summary: None,
         last_polled_at_ms: None,
         last_poll_error: None,
+        delivery_mode: Default::default(),
     })
     .unwrap();
     // Completed attempt with verdict Pass (must be marked `consumed_at_ms` on import so recovery ignores it — P0 #3)!
@@ -1067,6 +1078,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             strict_arch_blocking: false,
             default_harness_id: None,
             created_at_ms: 705,
+            workflow_param_defaults: Default::default(),
         },
         &[Repository {
             id: "repo-beta-owned".into(),
@@ -1079,6 +1091,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             arch_role: "api".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         }],
     )
     .unwrap();
@@ -1099,6 +1112,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 706,
+        preferred_workflow_params: Default::default(),
     })
     .unwrap();
     dest.upsert_run(&Run {
@@ -1119,6 +1133,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_run_id: None,
         created_at_ms: 706,
         updated_at_ms: 706,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     })
     .unwrap();
 
@@ -1134,6 +1150,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         arch_role: "api".into(),
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
+        delivery_mode: Default::default(),
     });
     let mut foreign_req_bundle = cfg_only_bundle.clone();
     foreign_req_bundle.data.requirements.push(Requirement {
@@ -1153,6 +1170,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 707,
+        preferred_workflow_params: Default::default(),
     });
     let mut foreign_run_bundle = cfg_only_bundle.clone();
     foreign_run_bundle.data.runs.push(Run {
@@ -1173,6 +1191,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_run_id: None,
         created_at_ms: 708,
         updated_at_ms: 708,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     let mut bad_ov_bundle = cfg_only_bundle.clone();
     bad_ov_bundle
@@ -1202,6 +1222,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_run_id: None,
         created_at_ms: 709,
         updated_at_ms: 709,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     for dry_run in [true, false] {
         for bad_b in [
@@ -1255,6 +1277,8 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         parent_run_id: None,
         created_at_ms: 710,
         updated_at_ms: 710,
+        workflow_params: Default::default(),
+        pinned_delivery_modes: Default::default(),
     });
     for dry_run in [true, false] {
         assert!(matches!(
@@ -1310,6 +1334,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 711,
+        preferred_workflow_params: Default::default(),
     })
     .unwrap();
     let mut split_req_bundle = cfg_only_bundle.clone();
@@ -1330,6 +1355,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 712,
+        preferred_workflow_params: Default::default(),
     });
     for dry_run in [true, false] {
         assert!(matches!(
@@ -1438,6 +1464,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             },
             &[Repository {
                 id: "repo-api-local".into(),
@@ -1450,6 +1477,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 arch_role: "api".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             }],
         )
         .unwrap();

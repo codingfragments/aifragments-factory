@@ -210,7 +210,12 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 			runStatus === 'paused';
 
 		let blockedReason: string | null = null;
-		if (!isActivePlan) {
+		if (pr.delivery_mode && pr.delivery_mode !== 'remote_pr') {
+			blockedReason =
+				pr.delivery_mode === 'local_merge'
+					? 'Delivered via local git merge (no remote PR)'
+					: 'Delivered as local branch (no remote PR)';
+		} else if (!isActivePlan) {
 			blockedReason = 'Belongs to a superseded plan';
 		} else if (pr.state === 'merged') {
 			blockedReason = 'Already merged';

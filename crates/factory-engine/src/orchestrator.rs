@@ -22,6 +22,10 @@ use crate::dag::{
     parse_and_validate_workflow,
 };
 use crate::error::{EngineError, EngineResult};
+use crate::local_delivery::{
+    LOCAL_MERGE_GATE_STAGE_ID, LocalMergeBlockKind, LocalRepoDeliveryOutcome, RemoteProbeResult,
+    deliver_single_local_repo, probe_repo_git_remote, resolve_effective_repo_delivery_mode,
+};
 use crate::plan_v2::{
     ReplanOutcome, build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
     select_ready_changes, supersede_active_plan_with_optional_draft,
@@ -38,9 +42,9 @@ use crate::v2_runtime::{
     stage_requires_concurrency_review,
 };
 use crate::workflow_v2::{
-    FEATURE_SDLC_V2_YAML, is_legacy_v1_yaml, is_safe_workflow_task_memory_key,
-    load_builtin_workflow_yaml, parse_and_validate_workflow_v2, validate_workflow_v2,
-    workflow_needs_implicit_singleton_change,
+    FEATURE_SDLC_V2_YAML, compile_workflow_with_params, is_legacy_v1_yaml,
+    is_safe_workflow_task_memory_key, load_builtin_workflow_yaml, parse_and_validate_workflow_v2,
+    validate_workflow_v2, workflow_needs_implicit_singleton_change,
 };
 use crate::worktrees::{WorktreeManager, validate_safe_slug};
 
@@ -52,6 +56,8 @@ pub struct StartRequirementInput {
     pub target_repo_ids: Vec<String>,
     pub work_kind: Option<RequirementWorkKind>,
     pub workflow_yaml: Option<String>,
+    pub workflow_preset: Option<String>,
+    pub workflow_params: std::collections::BTreeMap<String, WorkflowParamValue>,
     pub harness_id: Option<String>,
     pub node_id: Option<String>,
     pub node_group_id: Option<String>,
@@ -497,6 +503,7 @@ impl FactoryEngine {
             preferred_harness_id: input.harness_id.clone(),
             external_metadata_json: None,
             created_at_ms: now_ms,
+            preferred_workflow_params: Default::default(),
         };
         let run_id = format!("run-{run_uuid}");
         let run = Run {
@@ -504,6 +511,8 @@ impl FactoryEngine {
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
             workflow_yaml,
+            workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
             harness_id: resolved_run_harness_id.clone(),
             node_id: selected_node_id.clone(),
             node_group_id: input
@@ -1442,6 +1451,24 @@ impl FactoryEngine {
             stage_prompt.to_string()
         };
 
+        // Track 2B P0 #5: If this `push_pr` attempt belongs to a mixed-repo Change, append the
+        // durable Remote-Only Publication Scope notice directly into the stage prompt!
+        let mut effective_stage_prompt = effective_stage_prompt;
+        if attempt.stage_id == "push_pr"
+            && let Some(ref cid) = attempt.change_id
+        {
+            let notice_opt = with_store(store, |s| {
+                Ok(s.list_task_memory_entries(&run.id, Some(cid))?
+                    .into_iter()
+                    .find(|e| e.mem_key == format!("control/remote_pub_notice/{cid}"))
+                    .map(|e| e.content))
+            })?;
+            if let Some(notice) = notice_opt {
+                effective_stage_prompt.push_str("\n\n");
+                effective_stage_prompt.push_str(&notice);
+            }
+        }
+
         // Feedback fb-37dc8f1d: every operator comment written on ANY earlier human step of this
         // Run is appended as `## Operator Comments` so later LLM stages pick up the human guidance.
         let effective_stage_prompt = {
@@ -2033,18 +2060,7 @@ impl FactoryEngine {
             }
         };
 
-        let effective_workflow_yaml =
-            if let Some(ref delivery_override) = req_opts.delivery_override {
-                let mut spec = parse_and_validate_workflow_v2(&base_workflow_yaml)?;
-                spec.delivery = delivery_override.clone();
-                validate_workflow_v2(&spec)?;
-                serde_yaml::to_string(&spec).map_err(|e| EngineError::InvalidWorkflow {
-                    workflow_id: spec.id,
-                    reason: format!("failed to serialize delivery-overridden workflow: {e}"),
-                })?
-            } else {
-                base_workflow_yaml
-            };
+        let effective_workflow_yaml = base_workflow_yaml;
 
         let input = StartRequirementInput {
             project_id: existing_req.project_id.clone(),
@@ -2053,6 +2069,8 @@ impl FactoryEngine {
             target_repo_ids: chosen_repo_ids,
             work_kind: Some(existing_req.work_kind),
             workflow_yaml: Some(effective_workflow_yaml.clone()),
+            workflow_preset: req_opts.workflow_preset.clone(),
+            workflow_params: req_opts.workflow_params.clone().unwrap_or_default(),
             harness_id: req_opts
                 .harness_id
                 .clone()
@@ -2068,6 +2086,7 @@ impl FactoryEngine {
             effective_workflow_yaml,
             Some(existing_req),
             req_opts.skip_enqueue,
+            req_opts.delivery_override.clone(),
         )
         .await
     }
@@ -2078,7 +2097,7 @@ impl FactoryEngine {
         input: StartRequirementInput,
         workflow_yaml: String,
     ) -> EngineResult<StartedRun> {
-        self.start_requirement_v2_inner(store, input, workflow_yaml, None, false)
+        self.start_requirement_v2_inner(store, input, workflow_yaml, None, false, None)
             .await
     }
 
@@ -2089,8 +2108,111 @@ impl FactoryEngine {
         workflow_yaml: String,
         existing_queued: Option<Requirement>,
         skip_enqueue: bool,
+        explicit_delivery_override: Option<DeliveryConfig>,
     ) -> EngineResult<StartedRun> {
-        let workflow = parse_and_validate_workflow_v2(&workflow_yaml)?;
+        let base_workflow = parse_and_validate_workflow_v2(&workflow_yaml)?;
+        let project_param_defaults = with_store(store, |s| {
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == input.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: input.project_id.clone(),
+                })?;
+            Ok(project.workflow_param_defaults)
+        })?;
+        let req_param_defaults = existing_queued
+            .as_ref()
+            .map(|r| r.preferred_workflow_params.clone())
+            .unwrap_or_default();
+
+        let (mut workflow, mut resolved_workflow_params, mut workflow_yaml) =
+            if !base_workflow.parameters.is_empty()
+                || input.workflow_preset.is_some()
+                || !input.workflow_params.is_empty()
+            {
+                let compiled = compile_workflow_with_params(
+                    &base_workflow,
+                    &project_param_defaults,
+                    &req_param_defaults,
+                    input.workflow_preset.as_deref(),
+                    &input.workflow_params,
+                )?;
+                (
+                    compiled.spec,
+                    compiled.resolved_params,
+                    compiled.compiled_yaml,
+                )
+            } else {
+                (
+                    base_workflow,
+                    std::collections::BTreeMap::new(),
+                    workflow_yaml,
+                )
+            };
+
+        // P1 #14: Apply explicit queued-start `delivery_override` AFTER parameter compilation
+        // and sync matching pinned parameter values so explicit operator overrides win cleanly!
+        if let Some(del_override) = explicit_delivery_override {
+            workflow.delivery = del_override;
+            validate_workflow_v2(&workflow)?;
+            for (k, pspec) in &workflow.parameters {
+                match pspec.binds.as_deref() {
+                    Some("branch_strategy") => {
+                        if let Ok(val) = serde_json::to_value(workflow.delivery.branch_strategy)
+                            && let Some(s) = val.as_str()
+                        {
+                            resolved_workflow_params
+                                .insert(k.clone(), WorkflowParamValue::String(s.to_string()));
+                        }
+                    }
+                    Some("merge_mode") => {
+                        if let Ok(val) = serde_json::to_value(workflow.delivery.merge_mode)
+                            && let Some(s) = val.as_str()
+                        {
+                            resolved_workflow_params
+                                .insert(k.clone(), WorkflowParamValue::String(s.to_string()));
+                        }
+                    }
+                    Some("delivery_mode") => {
+                        // P1 #14: Sync `None` -> `"auto"` too so `run.workflow_params` NEVER keeps
+                        // a stale non-auto mode contradicting the explicit `delivery_override`!
+                        let eff_dm = workflow
+                            .delivery
+                            .delivery_mode
+                            .unwrap_or(RepositoryDeliveryMode::Auto);
+                        if let Ok(val) = serde_json::to_value(eff_dm)
+                            && let Some(s) = val.as_str()
+                        {
+                            resolved_workflow_params
+                                .insert(k.clone(), WorkflowParamValue::String(s.to_string()));
+                        }
+                    }
+                    Some("auto_merge_when_green") => {
+                        resolved_workflow_params.insert(
+                            k.clone(),
+                            WorkflowParamValue::Bool(workflow.delivery.auto_merge_when_green),
+                        );
+                    }
+                    Some("start_next_after") => {
+                        resolved_workflow_params.insert(
+                            k.clone(),
+                            WorkflowParamValue::String(
+                                workflow.delivery.stacked.start_next_after.clone(),
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            workflow_yaml =
+                serde_yaml::to_string(&workflow).map_err(|e| EngineError::InvalidWorkflow {
+                    workflow_id: workflow.id.clone(),
+                    reason: format!("failed to serialize delivery-overridden workflow: {e}"),
+                })?;
+        }
+
         let first_stage = if skip_enqueue
             && workflow.stages[0].kind == StageKind::Human
             && workflow.stages[0].id == "enqueue"
@@ -2234,6 +2356,7 @@ impl FactoryEngine {
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: now_ms,
+                preferred_workflow_params: Default::default(),
             };
             (req_id, req_slug, req)
         };
@@ -2283,6 +2406,43 @@ impl FactoryEngine {
             None
         };
 
+        // P1 #9: Deterministically resolve & pin per-repository `DeliveryMode` right onto `Run`
+        // atomically at Run start (zero task_memory pollution; immutable across repo/daemon edits)!
+        let mut pinned_delivery_modes: std::collections::BTreeMap<String, DeliveryMode> =
+            std::collections::BTreeMap::new();
+        {
+            let node_ctx = self.resolve_executing_node_and_mappings(store, now_ms).ok();
+            let pr_plugin_active = self.pr_plugin.is_some();
+            for repo in &target_repos {
+                let resolved_dir = node_ctx
+                    .as_ref()
+                    .and_then(|(node_rec, proj_roots, repo_overrides)| {
+                        crate::repo_resolver::NodeRepoResolver::resolve(
+                            node_rec,
+                            &project,
+                            repo,
+                            proj_roots,
+                            repo_overrides,
+                        )
+                        .ok()
+                    })
+                    .map(|r| r.git_dir);
+                let probe = probe_repo_git_remote(
+                    self.transport.as_ref(),
+                    resolved_dir.as_deref(),
+                    repo.git_url.as_deref(),
+                )
+                .await;
+                let (mode, _) = resolve_effective_repo_delivery_mode(
+                    repo,
+                    workflow.delivery.delivery_mode,
+                    &probe,
+                    pr_plugin_active,
+                );
+                pinned_delivery_modes.insert(repo.id.clone(), mode);
+            }
+        }
+
         let initial_run_status = match first_stage.kind {
             StageKind::Human => RunStatus::WaitingForHuman,
             StageKind::Wait => RunStatus::WaitingForExternal,
@@ -2293,6 +2453,8 @@ impl FactoryEngine {
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
             workflow_yaml,
+            workflow_params: resolved_workflow_params,
+            pinned_delivery_modes,
             harness_id: resolved_run_harness_id.clone(),
             node_id: selected_node_id.clone(),
             node_group_id: input
@@ -3366,6 +3528,87 @@ impl FactoryEngine {
         // (conflict resolution, merge confirmation, PR merges, or transition commits).
         *safe_to_reopen_gate = false;
 
+        // Track 2B (`fb-1bbd62e1`): Handle `local_merge_gate` (dirty source working tree or conflict
+        // during Coordinator `local_merge` delivery)!
+        if gated_attempt.stage_id == LOCAL_MERGE_GATE_STAGE_ID {
+            let cid = gated_attempt.change_id.as_deref().ok_or_else(|| {
+                EngineError::InvalidState("local_merge_gate missing change_id".into())
+            })?;
+            if chosen_transition == "cancel" {
+                with_store(store, |s| {
+                    s.consume_human_stage_decision_and_transition_atomic(
+                        run_id,
+                        gate_id,
+                        None,
+                        None,
+                        None,
+                        Some(RunStatus::Cancelled),
+                        None,
+                        None,
+                        None,
+                        &[],
+                        &[],
+                        now_ms,
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(StageAdvanceOutcome {
+                    decision: DagDecision::CompleteRun,
+                    launched_attempt: None,
+                    opened_gate: None,
+                    arch_report: None,
+                    docs_summary: None,
+                });
+            }
+            if !matches!(
+                chosen_transition.as_str(),
+                "retry_after_clean" | "keep_local_branch" | "merge_integration_branch"
+            ) {
+                return Err(EngineError::InvalidState(format!(
+                    "unsupported local_merge_gate transition `{chosen_transition}`"
+                )));
+            }
+            let (blocked_repo_id, integration_branch) = gated_attempt
+                .transition_reason
+                .as_deref()
+                .and_then(|r| r.strip_prefix("local_merge_block:"))
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(rid, br)| (rid.to_string(), br.to_string()))
+                .ok_or_else(|| {
+                    EngineError::InvalidState(
+                        "local_merge_gate missing bound repo_id/integration_branch".into(),
+                    )
+                })?;
+
+            let repo_override = match chosen_transition.as_str() {
+                "keep_local_branch" => Some((blocked_repo_id, DeliveryMode::LocalBranch, None)),
+                "merge_integration_branch" => Some((
+                    blocked_repo_id,
+                    DeliveryMode::LocalMerge,
+                    Some(integration_branch),
+                )),
+                _ => None,
+            };
+
+            let push_stage = find_stage_v2(&workflow, "push_pr", true)?;
+            return self
+                .execute_local_delivery_for_change_after_gate(
+                    store,
+                    &project,
+                    &requirement,
+                    &run,
+                    &workflow,
+                    &prior_attempts,
+                    &gated_attempt,
+                    gate_id,
+                    cid,
+                    push_stage,
+                    repo_override,
+                    now_ms,
+                )
+                .await;
+        }
+
         // P1 #2: Handle `conflict_human_gate` (`ConflictPolicyMode::HumanGate`) resolution!
         if gated_attempt.stage_id == "conflict_human_gate"
             && (chosen_transition == "resolved_repush"
@@ -3944,13 +4187,112 @@ impl FactoryEngine {
                         (materialized, true)
                     };
 
+                    // P0 #9/#14: Re-resolve & pin per-repository `DeliveryMode` + sync bound
+                    // `workflow_params` whenever enqueue approval edits delivery or target repos!
+                    let mut synced_wf_params = run.workflow_params.clone();
+                    if edited_delivery_override.is_some() {
+                        for (k, pspec) in &workflow.parameters {
+                            match pspec.binds.as_deref() {
+                                Some("branch_strategy") => {
+                                    if let Ok(v) =
+                                        serde_json::to_value(workflow.delivery.branch_strategy)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("merge_mode") => {
+                                    if let Ok(v) =
+                                        serde_json::to_value(workflow.delivery.merge_mode)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("delivery_mode") => {
+                                    let eff_dm = workflow
+                                        .delivery
+                                        .delivery_mode
+                                        .unwrap_or(RepositoryDeliveryMode::Auto);
+                                    if let Ok(v) = serde_json::to_value(eff_dm)
+                                        && let Some(s) = v.as_str()
+                                    {
+                                        synced_wf_params.insert(
+                                            k.clone(),
+                                            WorkflowParamValue::String(s.to_string()),
+                                        );
+                                    }
+                                }
+                                Some("auto_merge_when_green") => {
+                                    synced_wf_params.insert(
+                                        k.clone(),
+                                        WorkflowParamValue::Bool(
+                                            workflow.delivery.auto_merge_when_green,
+                                        ),
+                                    );
+                                }
+                                Some("start_next_after") => {
+                                    synced_wf_params.insert(
+                                        k.clone(),
+                                        WorkflowParamValue::String(
+                                            workflow.delivery.stacked.start_next_after.clone(),
+                                        ),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let mut updated_pinned_modes: std::collections::BTreeMap<String, DeliveryMode> =
+                        std::collections::BTreeMap::new();
+                    let node_ctx_enq = self.resolve_executing_node_and_mappings(store, now_ms).ok();
+                    let pr_plugin_active_enq = self.pr_plugin.is_some();
+                    let delivery_changed = edited_delivery_override.is_some();
+                    for repo in &resolved_repos {
+                        if !delivery_changed
+                            && let Some(&existing_pin) = run.pinned_delivery_modes.get(&repo.id)
+                        {
+                            updated_pinned_modes.insert(repo.id.clone(), existing_pin);
+                        } else {
+                            let resolved_dir = node_ctx_enq
+                                .as_ref()
+                                .and_then(|(nr, pr, ro)| {
+                                    crate::repo_resolver::NodeRepoResolver::resolve(
+                                        nr, &project, repo, pr, ro,
+                                    )
+                                    .ok()
+                                })
+                                .map(|r| r.git_dir);
+                            let probe = probe_repo_git_remote(
+                                self.transport.as_ref(),
+                                resolved_dir.as_deref(),
+                                repo.git_url.as_deref(),
+                            )
+                            .await;
+                            let (mode, _) = resolve_effective_repo_delivery_mode(
+                                repo,
+                                workflow.delivery.delivery_mode,
+                                &probe,
+                                pr_plugin_active_enq,
+                            );
+                            updated_pinned_modes.insert(repo.id.clone(), mode);
+                        }
+                    }
+
                     // Fail-closed: disable reopening BEFORE persisting the workspace transition
                     // so subsequent failures (e.g. persona lookup) never reopen an already-applied
                     // workspace/target_repo_ids/delivery_override decision.
                     *safe_to_reopen_gate = false;
 
-                    // P1 #3: Persist Requirement, Run, and implicit singleton Plan/Change updates
-                    // inside ONE atomic SQLite `BEGIN IMMEDIATE` transaction!
+                    // P1 #3 & P0 #9: Persist Requirement, Run (including updated workflow_params &
+                    // pinned_delivery_modes), and implicit singleton Plan/Change inside ONE atomic tx!
                     with_store(store, |s| {
                         s.apply_enqueue_workspace_transition_atomic(
                             run_id,
@@ -3960,6 +4302,12 @@ impl FactoryEngine {
                             &new_ws,
                             now_materialized,
                             updated_wf_yaml.as_deref(),
+                            if delivery_changed {
+                                Some(&synced_wf_params)
+                            } else {
+                                None
+                            },
+                            Some(&updated_pinned_modes),
                             workflow.delivery.branch_strategy,
                             now_ms,
                         )?;
@@ -3968,10 +4316,40 @@ impl FactoryEngine {
                     requirement.target_repo_ids = new_repo_ids;
                     run.workspace = new_ws;
                     run.workspace_materialized = now_materialized;
+                    if delivery_changed {
+                        run.workflow_params = synced_wf_params;
+                    }
+                    run.pinned_delivery_modes = updated_pinned_modes;
                 }
 
                 let in_change = gated_attempt.change_id.is_some();
                 let next_stage = find_stage_v2(&workflow, &next_stage_id, in_change)?;
+
+                // P0 #1: Unified publication dispatcher — human-approved transitions into `push_pr`
+                // (e.g. default `feature-sdlc-v2` `pr_signoff -> approve -> push_pr`) route through
+                // the exact same local-delivery pipeline as automatic transitions!
+                if next_stage.id == "push_pr"
+                    && let Some(cid) = gated_attempt.change_id.as_deref()
+                    && let Some(local_outcome) = self
+                        .run_local_delivery_pipeline_for_change(
+                            store,
+                            &project,
+                            &requirement,
+                            &run,
+                            &workflow,
+                            &prior_attempts,
+                            &gated_attempt,
+                            Some(gate_id),
+                            cid,
+                            next_stage,
+                            None,
+                            now_ms,
+                        )
+                        .await?
+                {
+                    return Ok(local_outcome);
+                }
+
                 match next_stage.kind {
                     StageKind::Harness => {
                         let (persona, next_att) = with_store(store, |s| {
@@ -6621,6 +6999,713 @@ impl FactoryEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Resolve live per-repository `DeliveryMode` for all repositories in `project_id`
+    /// using node-aware repository resolution (`GET /api/projects/{id}/effective-delivery` — Track 2B).
+    pub async fn resolve_effective_delivery_for_project(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project_id: &str,
+        workflow_override: Option<RepositoryDeliveryMode>,
+    ) -> EngineResult<ResolveEffectiveDeliveryResponse> {
+        let (project, repos) = with_store(store, |s| {
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: project_id.to_string(),
+                })?;
+            let repos = s
+                .list_repositories()?
+                .into_iter()
+                .filter(|r| r.project_id == project_id)
+                .collect::<Vec<_>>();
+            Ok((project, repos))
+        })?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let node_ctx = self.resolve_executing_node_and_mappings(store, now_ms).ok();
+        let pr_plugin_active = self.pr_plugin.is_some();
+        let mut out = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let resolved_dir = node_ctx
+                .as_ref()
+                .and_then(|(node_rec, proj_roots, repo_overrides)| {
+                    crate::repo_resolver::NodeRepoResolver::resolve(
+                        node_rec,
+                        &project,
+                        &repo,
+                        proj_roots,
+                        repo_overrides,
+                    )
+                    .ok()
+                })
+                .map(|r| r.git_dir);
+            let probe = probe_repo_git_remote(
+                self.transport.as_ref(),
+                resolved_dir.as_deref(),
+                repo.git_url.as_deref(),
+            )
+            .await;
+            let has_git_remote = matches!(probe, RemoteProbeResult::HasRemote);
+            let (resolved_mode, reason) = resolve_effective_repo_delivery_mode(
+                &repo,
+                workflow_override,
+                &probe,
+                pr_plugin_active,
+            );
+            out.push(EffectiveRepoDeliveryInfo {
+                repo_id: repo.id,
+                repo_slug: repo.slug,
+                configured_mode: repo.delivery_mode,
+                resolved_mode,
+                has_git_remote,
+                pr_plugin_active,
+                reason,
+            });
+        }
+        Ok(ResolveEffectiveDeliveryResponse {
+            project_id: project_id.to_string(),
+            pr_plugin_active,
+            repositories: out,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_local_delivery_pipeline_for_change(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        prior_attempts: &[StageAttempt],
+        parent_attempt: &StageAttempt,
+        consuming_gate_id: Option<&str>,
+        change_id: &str,
+        push_stage: &WorkflowStageSpecV2,
+        repo_override: Option<(String, DeliveryMode, Option<String>)>,
+        now_ms: i64,
+    ) -> EngineResult<Option<StageAdvanceOutcome>> {
+        self.assert_run_pinned_to_transport(run)?;
+
+        let (change, repos, existing_prs, pinned_modes) = with_store(store, |s| {
+            let run_now = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run.id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: run.id.clone(),
+                })?;
+            if matches!(
+                run_now.status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Err(EngineError::InvalidState(format!(
+                    "local delivery refused: run `{}` is in status `{:?}`",
+                    run.id, run_now.status
+                )));
+            }
+            let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+            let ch = s
+                .list_changes(Some(&run.id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change",
+                    id: change_id.to_string(),
+                })?;
+            if active_plan_id.as_deref() != Some(ch.plan_id.as_str()) {
+                return Err(EngineError::InvalidState(format!(
+                    "local delivery refused: change `{change_id}` belongs to non-active plan `{}`",
+                    ch.plan_id
+                )));
+            }
+            if matches!(
+                ch.status,
+                ChangeStatus::PausedForTakeover
+                    | ChangeStatus::Superseded
+                    | ChangeStatus::Cancelled
+            ) {
+                return Err(EngineError::InvalidState(format!(
+                    "local delivery refused: change `{change_id}` is `{:?}`",
+                    ch.status
+                )));
+            }
+            let attempts_now = s.list_stage_attempts(Some(&run.id))?;
+            let any_paused = attempts_now.iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+            });
+            if any_paused {
+                return Err(EngineError::InvalidState(
+                    "local delivery blocked while Human Takeover (PausedForTakeover) is active"
+                        .into(),
+                ));
+            }
+            if let Some(gid) = consuming_gate_id {
+                let gate = s
+                    .list_gates(false)?
+                    .into_iter()
+                    .find(|g| g.id == gid && g.run_id == run.id)
+                    .ok_or_else(|| EngineError::NotFound {
+                        entity: "gate",
+                        id: gid.to_string(),
+                    })?;
+                let is_unconsumed = s
+                    .list_unconsumed_resolved_human_stage_decisions()?
+                    .iter()
+                    .any(|(rid, g)| rid == &run.id && g == gid);
+                if gate.status != GateStatus::Resolved
+                    || !is_unconsumed
+                    || gate.attempt_id != parent_attempt.id
+                    || !s.is_attempt_current_and_unconsumed(&run.id, &gate.attempt_id)?
+                {
+                    return Err(EngineError::InvalidState(format!(
+                        "local delivery gate `{gid}` is stale, already consumed, or not bound to current attempt"
+                    )));
+                }
+            } else if !s.is_attempt_current_and_unconsumed(&run.id, &parent_attempt.id)? {
+                return Err(EngineError::InvalidState(format!(
+                    "parent attempt `{}` is already consumed or stale",
+                    parent_attempt.id
+                )));
+            }
+
+            let all_repos = s.list_repositories()?;
+            let mut target_repos = Vec::new();
+            for rid in &ch.target_repos {
+                if let Some(r) = all_repos.iter().find(|r| r.id == *rid) {
+                    target_repos.push(r.clone());
+                }
+            }
+            let prs = s.list_change_repo_prs(Some(change_id))?;
+            let pinned = run_now.pinned_delivery_modes;
+            Ok((ch, target_repos, prs, pinned))
+        })?;
+
+        let (node_rec, proj_roots, repo_overrides) =
+            self.resolve_executing_node_and_mappings(store, now_ms)?;
+        let pr_plugin_active = self.pr_plugin.is_some();
+
+        let mut local_targets: Vec<(Repository, String, DeliveryMode, Option<String>, u32)> =
+            Vec::new();
+        let mut all_remote_repo_ids: Vec<String> = Vec::new();
+        let mut remote_repo_slugs: Vec<String> = Vec::new();
+        let mut any_local_repo_in_change = false;
+
+        for (idx, repo) in repos.into_iter().enumerate() {
+            let already_delivered = existing_prs
+                .iter()
+                .any(|p| p.repo_id == repo.id && p.state == ChangePrState::Merged);
+
+            let resolved_node_repo = crate::repo_resolver::NodeRepoResolver::resolve(
+                &node_rec,
+                project,
+                &repo,
+                &proj_roots,
+                &repo_overrides,
+            )?;
+
+            let already_has_remote_pr = existing_prs
+                .iter()
+                .any(|p| p.repo_id == repo.id && p.pr_number.is_some());
+
+            let (mode, branch_override) = if already_has_remote_pr {
+                (DeliveryMode::RemotePr, None)
+            } else if let Some((ref ov_rid, ov_mode, ref ov_branch)) = repo_override
+                && ov_rid == &repo.id
+            {
+                (ov_mode, ov_branch.clone())
+            } else if let Some(&pinned_mode) = pinned_modes.get(&repo.id) {
+                (pinned_mode, None)
+            } else {
+                let probe = probe_repo_git_remote(
+                    self.transport.as_ref(),
+                    Some(resolved_node_repo.git_dir.as_str()),
+                    repo.git_url.as_deref(),
+                )
+                .await;
+                let (resolved, _) = resolve_effective_repo_delivery_mode(
+                    &repo,
+                    workflow.delivery.delivery_mode,
+                    &probe,
+                    pr_plugin_active,
+                );
+                (resolved, None)
+            };
+
+            if mode == DeliveryMode::RemotePr {
+                all_remote_repo_ids.push(repo.id.clone());
+                if !already_delivered {
+                    remote_repo_slugs.push(repo.slug.clone());
+                }
+            } else {
+                any_local_repo_in_change = true;
+                if !already_delivered {
+                    local_targets.push((
+                        repo,
+                        resolved_node_repo.git_dir,
+                        mode,
+                        branch_override,
+                        idx as u32,
+                    ));
+                }
+            }
+        }
+
+        if !any_local_repo_in_change {
+            return Ok(None);
+        }
+
+        let mut delivered_records: Vec<ChangeRepoPr> = Vec::new();
+        let mut delivered_summaries: Vec<String> = Vec::new();
+
+        for (repo, source_git_dir, mode, branch_override, merge_order) in local_targets {
+            let verify_still_eligible = || -> EngineResult<()> {
+                with_store(store, |s| {
+                    let run_ok = s
+                        .list_runs()?
+                        .into_iter()
+                        .find(|r| r.id == run.id)
+                        .is_some_and(|r| {
+                            !matches!(
+                                r.status,
+                                RunStatus::PausedForTakeover
+                                    | RunStatus::Completed
+                                    | RunStatus::Failed
+                                    | RunStatus::Cancelled
+                            )
+                        });
+                    let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+                    let ch_ok = s
+                        .list_changes(Some(&run.id), None)?
+                        .into_iter()
+                        .find(|c| c.id == change_id)
+                        .is_some_and(|c| {
+                            active_plan_id.as_deref() == Some(c.plan_id.as_str())
+                                && !matches!(
+                                    c.status,
+                                    ChangeStatus::PausedForTakeover
+                                        | ChangeStatus::Superseded
+                                        | ChangeStatus::Cancelled
+                                )
+                        });
+                    let any_paused_att =
+                        s.list_stage_attempts(Some(&run.id))?.into_iter().any(|a| {
+                            a.status == StageAttemptStatus::PausedForTakeover
+                                && (a.change_id.is_none()
+                                    || a.change_id.as_deref() == Some(change_id))
+                        });
+                    let source_still_unconsumed = if let Some(gid) = consuming_gate_id {
+                        s.list_unconsumed_resolved_human_stage_decisions()?
+                            .iter()
+                            .any(|(rid, g)| rid == &run.id && g == gid)
+                            && s.is_attempt_current_and_unconsumed(&run.id, &parent_attempt.id)?
+                    } else {
+                        s.is_attempt_current_and_unconsumed(&run.id, &parent_attempt.id)?
+                    };
+                    if !run_ok || !ch_ok || any_paused_att || !source_still_unconsumed {
+                        return Err(EngineError::InvalidState(
+                            "local delivery halted: Run, Plan, Change, Gate, or Takeover state changed before final integration".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            };
+
+            verify_still_eligible()?;
+
+            let wt = change
+                .workspace
+                .repos
+                .iter()
+                .find(|w| w.repo_id == repo.id)
+                .ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "change `{change_id}` workspace missing worktree for repo `{}`",
+                        repo.slug
+                    ))
+                })?;
+
+            match deliver_single_local_repo(
+                self.transport.as_ref(),
+                &self.work_root,
+                &run.id,
+                &requirement.slug,
+                &change,
+                &repo,
+                &source_git_dir,
+                wt,
+                mode,
+                workflow.delivery.merge_mode,
+                branch_override.as_deref(),
+                merge_order,
+                now_ms,
+                verify_still_eligible,
+            )
+            .await?
+            {
+                LocalRepoDeliveryOutcome::Delivered { pr_record } => {
+                    delivered_summaries.push(format!(
+                        "- `{}` delivered locally via `{:?}` into `{}` (`{}`)",
+                        repo.slug,
+                        pr_record.delivery_mode,
+                        pr_record.base_branch,
+                        pr_record
+                            .merge_commit_sha
+                            .as_deref()
+                            .unwrap_or("unknown")
+                            .chars()
+                            .take(10)
+                            .collect::<String>()
+                    ));
+                    // P0 #4: Guard per-repo persistence with the exact same eligibility check!
+                    verify_still_eligible()?;
+                    with_store(store, |s| {
+                        s.upsert_change_repo_pr(&pr_record)?;
+                        Ok(())
+                    })?;
+                    delivered_records.push(*pr_record);
+                }
+                LocalRepoDeliveryOutcome::NeedsHumanGate {
+                    repo_id,
+                    repo_slug,
+                    kind,
+                    detail,
+                    integration_branch,
+                } => {
+                    let headline = match kind {
+                        LocalMergeBlockKind::DirtyWorkingTree => {
+                            format!(
+                                "Local merge blocked — `{repo_slug}` working tree has uncommitted edits"
+                            )
+                        }
+                        LocalMergeBlockKind::DirtyChangeWorktree => {
+                            format!(
+                                "Local delivery blocked — `{repo_slug}` Change worktree has uncommitted files"
+                            )
+                        }
+                        LocalMergeBlockKind::MergeConflict => {
+                            format!("Local merge blocked — merge conflict in `{repo_slug}`")
+                        }
+                    };
+                    let next_no = prior_attempts
+                        .iter()
+                        .filter(|a| {
+                            a.stage_id == LOCAL_MERGE_GATE_STAGE_ID
+                                && a.change_id.as_deref() == Some(change_id)
+                        })
+                        .map(|a| a.attempt_no)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let gate_att = StageAttempt {
+                        id: format!("att-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        change_id: Some(change_id.to_string()),
+                        stage_id: LOCAL_MERGE_GATE_STAGE_ID.to_string(),
+                        stage_kind: StageKind::Human,
+                        board_column: SemanticBoardColumn::PrAndMerge,
+                        stage_label: Some(headline.clone()),
+                        attempt_no: next_no,
+                        parent_attempt_id: Some(parent_attempt.id.clone()),
+                        transition_reason: Some(format!(
+                            "local_merge_block:{repo_id}:{integration_branch}"
+                        )),
+                        node_id: Some(run.node_id.clone()),
+                        harness_id: None,
+                        persona_id: None,
+                        mux_handle: None,
+                        last_event_offset: 0,
+                        status: StageAttemptStatus::WaitingForHuman,
+                        verdict: None,
+                        outcome_transition: None,
+                        intervention_reason: None,
+                        started_at_ms: now_ms,
+                        ended_at_ms: None,
+                    };
+                    let gate_prompt = format!(
+                        "{detail}\n\nChoose how to proceed:\n\
+                         - `retry_after_clean`: Retry local merge after cleaning/stashing your source working tree.\n\
+                         - `keep_local_branch`: Keep the verified Change branch locally (`local_branch`) without touching `{}`.\n\
+                         - `merge_integration_branch`: Merge into dedicated local integration branch `{integration_branch}` (clean temp worktree, never touches your working tree).\n\
+                         - `cancel`: Cancel this Run.",
+                        repo.default_branch
+                    );
+                    let gate = GateRecord {
+                        id: format!("gate-{}", Uuid::new_v4().simple()),
+                        run_id: run.id.clone(),
+                        attempt_id: gate_att.id.clone(),
+                        gate_type: GateType::HumanStageDecision,
+                        request: GatePayload::HumanStageDecision {
+                            stage_id: LOCAL_MERGE_GATE_STAGE_ID.into(),
+                            stage_label: Some(headline),
+                            prompt: Some(gate_prompt),
+                            artifact_ids: vec![],
+                            transitions: vec![
+                                "retry_after_clean".into(),
+                                "keep_local_branch".into(),
+                                "merge_integration_branch".into(),
+                                "cancel".into(),
+                            ],
+                            allow_plan_edit: false,
+                            concurrency_review_required: false,
+                        },
+                        status: GateStatus::Pending,
+                        response: None,
+                        created_at_ms: now_ms,
+                        resolved_at_ms: None,
+                    };
+                    with_store(store, |s| {
+                        if let Some(prev_gate) = consuming_gate_id {
+                            s.consume_human_stage_decision_and_transition_atomic(
+                                &run.id,
+                                prev_gate,
+                                Some(&gate_att),
+                                Some(&gate),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                &[],
+                                &[],
+                                now_ms,
+                            )?;
+                        } else {
+                            s.transition_completed_attempt_to_human_gate_atomic(
+                                &run.id,
+                                &parent_attempt.id,
+                                &gate_att,
+                                &gate,
+                                false,
+                                now_ms,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(Some(StageAdvanceOutcome {
+                        decision: DagDecision::OpenStageGate {
+                            stage_id: LOCAL_MERGE_GATE_STAGE_ID.into(),
+                            mode: GateAfterMode::Interactive,
+                            on_revise: "retry_after_clean".into(),
+                        },
+                        launched_attempt: None,
+                        opened_gate: Some(gate),
+                        arch_report: None,
+                        docs_summary: None,
+                    }));
+                }
+            }
+        }
+
+        if remote_repo_slugs.is_empty() {
+            let has_change_loop = workflow
+                .stages
+                .iter()
+                .any(|s| s.kind == StageKind::ChangeLoop);
+            with_store(store, |s| {
+                s.complete_change_local_delivery_atomic(
+                    &run.id,
+                    change_id,
+                    if consuming_gate_id.is_none() {
+                        Some(parent_attempt.id.as_str())
+                    } else {
+                        None
+                    },
+                    consuming_gate_id,
+                    &delivered_records,
+                    !has_change_loop,
+                    now_ms,
+                )?;
+                Ok(())
+            })?;
+            if has_change_loop {
+                let _ = self
+                    .reconcile_pending_v2_control_actions_for_run(store, &run.id, now_ms)
+                    .await?;
+            }
+            return Ok(Some(StageAdvanceOutcome {
+                decision: if has_change_loop {
+                    DagDecision::AdvanceStage {
+                        next_stage_id: "change_loop_local_delivered".into(),
+                        next_attempt_no: 1,
+                        reason: "local_delivery_complete".into(),
+                    }
+                } else {
+                    DagDecision::CompleteRun
+                },
+                launched_attempt: None,
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            }));
+        }
+
+        let remote_ids_json =
+            serde_json::to_string(&all_remote_repo_ids).unwrap_or_else(|_| "[]".into());
+        let remote_ids_sha = sha256_hex(remote_ids_json.as_bytes());
+        let notice_text = format!(
+            "## Remote-Only Publication Scope (Mixed-Repo Change)\n\
+             Sibling local repositories for this Change have ALREADY been delivered locally by the Coordinator.\n\
+             Do **NOT** push or open remote Pull Requests for locally-delivered repositories.\n\
+             Open remote Pull Request(s) and emit `pr-result.json` entries **STRICTLY** for these remote repository ID(s): {}.\n{}",
+            all_remote_repo_ids.join(", "),
+            if delivered_summaries.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Already delivered locally:\n{}",
+                    delivered_summaries.join("\n")
+                )
+            }
+        );
+        let notice_sha = sha256_hex(notice_text.as_bytes());
+        with_store(store, |s| {
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-rpr-{}", Uuid::new_v4().simple()),
+                run_id: run.id.clone(),
+                change_id: Some(change_id.to_string()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: format!("control/remote_pub_repos/{change_id}"),
+                content: remote_ids_json,
+                content_sha256: remote_ids_sha,
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-rpn-{}", Uuid::new_v4().simple()),
+                run_id: run.id.clone(),
+                change_id: Some(change_id.to_string()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: format!("control/remote_pub_notice/{change_id}"),
+                content: notice_text,
+                content_sha256: notice_sha,
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+            Ok(())
+        })?;
+
+        if let Some(prev_gate) = consuming_gate_id {
+            let next_attempt = with_store(store, |s| {
+                let persona =
+                    resolve_persona_strict(s, push_stage.persona.as_deref().unwrap_or_default())?;
+                let next_no = prior_attempts
+                    .iter()
+                    .filter(|a| {
+                        a.stage_id == push_stage.id && a.change_id.as_deref() == Some(change_id)
+                    })
+                    .map(|a| a.attempt_no)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let next_att = StageAttempt {
+                    id: format!("att-{}", Uuid::new_v4().simple()),
+                    run_id: run.id.clone(),
+                    change_id: Some(change_id.to_string()),
+                    stage_id: push_stage.id.clone(),
+                    stage_kind: StageKind::Harness,
+                    board_column: push_stage.board_column,
+                    stage_label: push_stage
+                        .label
+                        .clone()
+                        .or_else(|| Some(push_stage.id.clone())),
+                    attempt_no: next_no,
+                    parent_attempt_id: Some(parent_attempt.id.clone()),
+                    transition_reason: Some("local_delivery_mixed_remote".into()),
+                    node_id: Some(run.node_id.clone()),
+                    harness_id: None,
+                    persona_id: Some(persona.id.clone()),
+                    mux_handle: None,
+                    last_event_offset: 0,
+                    status: StageAttemptStatus::Queued,
+                    verdict: None,
+                    outcome_transition: None,
+                    intervention_reason: None,
+                    started_at_ms: now_ms,
+                    ended_at_ms: None,
+                };
+                s.consume_human_stage_decision_and_transition_atomic(
+                    &run.id,
+                    prev_gate,
+                    Some(&next_att),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    now_ms,
+                )?;
+                Ok(next_att)
+            })?;
+            let _ = self
+                .launch_queued_v2_attempt(store, &run.id, &next_attempt.id)
+                .await?;
+            return Ok(Some(StageAdvanceOutcome {
+                decision: DagDecision::AdvanceStage {
+                    next_stage_id: push_stage.id.clone(),
+                    next_attempt_no: next_attempt.attempt_no,
+                    reason: "local_delivery_mixed_remote".into(),
+                },
+                launched_attempt: Some(next_attempt),
+                opened_gate: None,
+                arch_report: None,
+                docs_summary: None,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_local_delivery_for_change_after_gate(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        prior_attempts: &[StageAttempt],
+        gated_attempt: &StageAttempt,
+        gate_id: &str,
+        change_id: &str,
+        push_stage: &WorkflowStageSpecV2,
+        repo_override: Option<(String, DeliveryMode, Option<String>)>,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let outcome = self
+            .run_local_delivery_pipeline_for_change(
+                store,
+                project,
+                requirement,
+                run,
+                workflow,
+                prior_attempts,
+                gated_attempt,
+                Some(gate_id),
+                change_id,
+                push_stage,
+                repo_override,
+                now_ms,
+            )
+            .await?;
+        outcome.ok_or_else(|| {
+            EngineError::InvalidState(
+                "local_merge_gate resolution did not produce a successor state".into(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn transition_to_v2_stage(
         &self,
         store: &Mutex<FactoryStore>,
@@ -6635,6 +7720,28 @@ impl FactoryEngine {
         reason: &str,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
+        if next_stage.id == "push_pr"
+            && let Some(cid) = change_id
+            && let Some(local_outcome) = self
+                .run_local_delivery_pipeline_for_change(
+                    store,
+                    project,
+                    requirement,
+                    run,
+                    workflow,
+                    prior_attempts,
+                    parent_attempt,
+                    None,
+                    cid,
+                    next_stage,
+                    None,
+                    now_ms,
+                )
+                .await?
+        {
+            return Ok(local_outcome);
+        }
+
         match next_stage.kind {
             StageKind::Harness => {
                 let (persona, next_attempt) = with_store(store, |s| {
@@ -7386,26 +8493,178 @@ impl FactoryEngine {
         let mut seeded_parent_links: std::collections::BTreeMap<String, (String, String)> =
             std::collections::BTreeMap::new();
 
-        if change.branch_strategy == BranchStrategy::Stacked {
-            for repo in &target_repo_objs {
-                let unmerged_parents: Vec<&Change> = change
-                    .depends_on
-                    .iter()
-                    .filter_map(|dep| plan_changes.iter().find(|c| c.slug == *dep || c.id == *dep))
-                    .filter(|p| {
-                        p.status != ChangeStatus::Merged
-                            && p.target_repos.iter().any(|rid| rid == &repo.id)
-                    })
-                    .collect();
+        // P1 #10: Seed base overrides for BOTH unmerged stacked parents AND locally delivered
+        // non-default parents (`LocalBranch` or `LocalMerge` into non-default integration branch).
+        // Whenever ANY same-repo parent requires a non-default override, include ALL same-repo
+        // delivered parents (including default-branch deliveries!) in the ancestry check so
+        // divergent mixed parents (e.g. Parent A on `factory/int` + Parent B merged into `main`)
+        // fail closed instead of silently losing Parent B's work!
+        for repo in &target_repo_objs {
+            let all_same_repo_parents: Vec<&Change> = change
+                .depends_on
+                .iter()
+                .filter_map(|dep| plan_changes.iter().find(|c| c.slug == *dep || c.id == *dep))
+                .filter(|p| p.target_repos.iter().any(|rid| rid == &repo.id))
+                .collect();
 
-                if unmerged_parents.len() == 1 {
-                    let parent = unmerged_parents[0];
-                    let parent_pr = plan_prs.iter().find(|pr| {
+            let needs_non_default_override = all_same_repo_parents.iter().any(|p| {
+                (change.branch_strategy == BranchStrategy::Stacked
+                    && p.status != ChangeStatus::Merged)
+                    || plan_prs.iter().any(|pr| {
                         pr.plan_id == change.plan_id
-                            && pr.change_id == parent.id
+                            && pr.change_id == p.id
+                            && pr.repo_id == repo.id
+                            && (pr.delivery_mode == DeliveryMode::LocalBranch
+                                || (pr.delivery_mode == DeliveryMode::LocalMerge
+                                    && pr.base_branch != repo.default_branch))
+                    })
+            });
+
+            if !needs_non_default_override {
+                continue;
+            }
+
+            let parent_candidates = all_same_repo_parents;
+
+            if parent_candidates.len() > 1 {
+                let (node_rec, proj_roots, repo_overrides) = self
+                    .resolve_executing_node_and_mappings(
+                        store,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
+                let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                    &node_rec,
+                    project,
+                    repo,
+                    &proj_roots,
+                    &repo_overrides,
+                )?;
+                crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                    self.transport.as_ref(),
+                    &resolved,
+                    None,
+                )
+                .await?;
+                let mut shas: Vec<String> = Vec::with_capacity(parent_candidates.len());
+                for p in &parent_candidates {
+                    let pr = plan_prs.iter().find(|pr| {
+                        pr.plan_id == change.plan_id
+                            && pr.change_id == p.id
                             && pr.repo_id == repo.id
                     });
-                    let parent_ref = parent_pr
+                    let pref = pr
+                        .and_then(|x| {
+                            x.merge_commit_sha
+                                .clone()
+                                .or_else(|| x.expected_head_sha.clone())
+                        })
+                        .or_else(|| {
+                            p.workspace
+                                .repos
+                                .iter()
+                                .find(|w| w.repo_id == repo.id)
+                                .map(|w| w.branch.clone())
+                        })
+                        .ok_or_else(|| {
+                            EngineError::InvalidState(format!(
+                                "cannot resolve commit ref for parent `{}` in repo `{}`",
+                                p.slug, repo.slug
+                            ))
+                        })?;
+                    let rev = self
+                        .transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                resolved.git_dir.clone(),
+                                "rev-parse".into(),
+                                pref.clone(),
+                            ],
+                            None,
+                            std::time::Duration::from_secs(15),
+                        )
+                        .await?;
+                    if rev.exit_code != 0 {
+                        return Err(EngineError::GitFailed {
+                            repo: repo.slug.clone(),
+                            message: format!(
+                                "failed to resolve parent ref `{pref}`: {}",
+                                rev.stderr.trim()
+                            ),
+                        });
+                    }
+                    shas.push(rev.stdout.trim().to_string());
+                }
+                let mut winner: Option<String> = None;
+                for cand in &shas {
+                    let mut covers_all = true;
+                    for other in &shas {
+                        if other == cand {
+                            continue;
+                        }
+                        let anc = self
+                            .transport
+                            .exec(
+                                &[
+                                    "git".into(),
+                                    "-C".into(),
+                                    resolved.git_dir.clone(),
+                                    "merge-base".into(),
+                                    "--is-ancestor".into(),
+                                    other.clone(),
+                                    cand.clone(),
+                                ],
+                                None,
+                                std::time::Duration::from_secs(15),
+                            )
+                            .await?;
+                        if anc.exit_code != 0 {
+                            covers_all = false;
+                            break;
+                        }
+                    }
+                    if covers_all {
+                        winner = Some(cand.clone());
+                        break;
+                    }
+                }
+                let Some(common_tip) = winner else {
+                    return Err(EngineError::InvalidState(format!(
+                        "change `{}` depends on multiple divergent parent changes in repo `{}` (including non-default local delivery) — cannot choose a single unambiguous base without losing parent work",
+                        change.slug, repo.slug
+                    )));
+                };
+                base_overrides.insert(repo.id.clone(), common_tip);
+            } else if parent_candidates.len() == 1 {
+                let parent = parent_candidates[0];
+                let parent_pr = plan_prs.iter().find(|pr| {
+                    pr.plan_id == change.plan_id
+                        && pr.change_id == parent.id
+                        && pr.repo_id == repo.id
+                });
+                let is_local_non_default_parent = parent_pr.is_some_and(|pr| {
+                    pr.delivery_mode == DeliveryMode::LocalBranch
+                        || (pr.delivery_mode == DeliveryMode::LocalMerge
+                            && pr.base_branch != repo.default_branch)
+                });
+                let parent_ref = if is_local_non_default_parent {
+                    parent_pr
+                        .and_then(|pr| {
+                            pr.merge_commit_sha
+                                .clone()
+                                .or_else(|| pr.expected_head_sha.clone())
+                        })
+                        .or_else(|| {
+                            parent
+                                .workspace
+                                .repos
+                                .iter()
+                                .find(|w| w.repo_id == repo.id)
+                                .map(|w| w.branch.clone())
+                        })
+                } else {
+                    parent_pr
                         .and_then(|pr| pr.expected_head_sha.clone())
                         .or_else(|| {
                             parent
@@ -7414,52 +8673,54 @@ impl FactoryEngine {
                                 .iter()
                                 .find(|w| w.repo_id == repo.id)
                                 .map(|w| w.branch.clone())
-                        });
-                    if let Some(pref) = parent_ref {
-                        let (node_rec, proj_roots, repo_overrides) = self
-                            .resolve_executing_node_and_mappings(
-                                store,
-                                chrono::Utc::now().timestamp_millis(),
-                            )?;
-                        let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
-                            &node_rec,
-                            project,
-                            repo,
-                            &proj_roots,
-                            &repo_overrides,
+                        })
+                };
+                if let Some(pref) = parent_ref {
+                    let (node_rec, proj_roots, repo_overrides) = self
+                        .resolve_executing_node_and_mappings(
+                            store,
+                            chrono::Utc::now().timestamp_millis(),
                         )?;
-                        crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
-                            self.transport.as_ref(),
-                            &resolved,
+                    let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
+                        &node_rec,
+                        project,
+                        repo,
+                        &proj_roots,
+                        &repo_overrides,
+                    )?;
+                    crate::repo_resolver::NodeRepoResolver::ensure_mirror_ready(
+                        self.transport.as_ref(),
+                        &resolved,
+                        None,
+                    )
+                    .await?;
+                    let rev_out = self
+                        .transport
+                        .exec(
+                            &[
+                                "git".into(),
+                                "-C".into(),
+                                resolved.git_dir.clone(),
+                                "rev-parse".into(),
+                                pref.clone(),
+                            ],
                             None,
+                            std::time::Duration::from_secs(15),
                         )
                         .await?;
-                        let rev_out = self
-                            .transport
-                            .exec(
-                                &[
-                                    "git".into(),
-                                    "-C".into(),
-                                    resolved.git_dir.clone(),
-                                    "rev-parse".into(),
-                                    pref.clone(),
-                                ],
-                                None,
-                                std::time::Duration::from_secs(15),
-                            )
-                            .await?;
-                        if rev_out.exit_code != 0 {
-                            return Err(EngineError::GitFailed {
-                                repo: repo.slug.clone(),
-                                message: format!(
-                                    "failed to resolve stacked parent ref `{pref}` in `{}`: {}",
-                                    resolved.git_dir,
-                                    rev_out.stderr.trim()
-                                ),
-                            });
-                        }
-                        let exact_sha = rev_out.stdout.trim().to_string();
-                        base_overrides.insert(repo.id.clone(), exact_sha.clone());
+                    if rev_out.exit_code != 0 {
+                        return Err(EngineError::GitFailed {
+                            repo: repo.slug.clone(),
+                            message: format!(
+                                "failed to resolve parent ref `{pref}` in `{}`: {}",
+                                resolved.git_dir,
+                                rev_out.stderr.trim()
+                            ),
+                        });
+                    }
+                    let exact_sha = rev_out.stdout.trim().to_string();
+                    base_overrides.insert(repo.id.clone(), exact_sha.clone());
+                    if !is_local_non_default_parent {
                         seeded_parent_links.insert(repo.id.clone(), (parent.id.clone(), exact_sha));
                     }
                 }
@@ -8859,15 +10120,43 @@ impl FactoryEngine {
             })?;
         }
 
+        // Track 2B P0 #5: Load and strictly validate durable remote-only publication allowlist
+        // BEFORE checking `pr-result.json` existence so missing files or malformed allowlists
+        // NEVER silently bypass mixed-repo remote PR coverage enforcement!
+        let preloaded_remote_pub_allowlist: Option<std::collections::BTreeSet<String>> =
+            if is_passing_pr_publication && let Some(ref cid) = completed_attempt.change_id {
+                with_store(store, |s| {
+                    let entry_opt = s
+                        .list_task_memory_entries(&run.id, Some(cid))?
+                        .into_iter()
+                        .find(|e| e.mem_key == format!("control/remote_pub_repos/{cid}"));
+                    match entry_opt {
+                        None => Ok(None),
+                        Some(entry) => {
+                            let parsed: Vec<String> = serde_json::from_str(&entry.content)
+                                .map_err(|err| {
+                                    EngineError::InvalidState(format!(
+                                        "corrupt `control/remote_pub_repos/{cid}` entry: {err}"
+                                    ))
+                                })?;
+                            Ok(Some(parsed.into_iter().collect()))
+                        }
+                    }
+                })?
+            } else {
+                None
+            };
+
         let mut cleared_required_conflict = false;
+        let mut pr_result_file_present = false;
         if is_passing_pr_publication
             && let Some(ref cid) = completed_attempt.change_id
             && self
                 .transport
                 .path_exists(&artifacts_root.join("pr-result.json"))
-                .await
-                .unwrap_or(false)
+                .await?
         {
+            pr_result_file_present = true;
             let (bytes, truncated) = self
                 .transport
                 .read_bounded_contained_file(&artifacts_root, "pr-result.json", 256 * 1024)
@@ -8944,6 +10233,11 @@ impl FactoryEngine {
                 let mut cleared_conflict_repos: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
 
+                // Track 2B P0 #5: Reuse strictly validated durable remote-only publication allowlist!
+                let remote_pub_allowlist = preloaded_remote_pub_allowlist.as_ref();
+                let mut seen_remote_repo_ids: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+
                 for entry in entries {
                     if entry.head_sha.trim().is_empty() {
                         return Err(EngineError::InvalidState(
@@ -8966,6 +10260,15 @@ impl FactoryEngine {
                             repo.id, cid
                         )));
                     }
+                    if let Some(allowed) = remote_pub_allowlist
+                        && !allowed.contains(&repo.id)
+                    {
+                        return Err(EngineError::InvalidState(format!(
+                            "pr-result.json attempted remote PR publication for locally-delivered repo `{}` (allowed remote repos: {:?})",
+                            repo.id, allowed
+                        )));
+                    }
+                    seen_remote_repo_ids.insert(repo.id.clone());
                     let existing_pr = existing_prs.iter().find(|p| p.repo_id == repo.id);
                     // P1 #7: NEVER overwrite an already-Merged sibling PR back to Open!
                     if let Some(prev) = existing_pr
@@ -9153,6 +10456,7 @@ impl FactoryEngine {
                         checks_summary: None,
                         last_polled_at_ms: None,
                         last_poll_error: None,
+                        delivery_mode: Default::default(),
                     });
 
                     if needs_immediate_restack {
@@ -9241,6 +10545,26 @@ impl FactoryEngine {
                     }
                 }
 
+                if let Some(allowed) = remote_pub_allowlist
+                    && required_conflict_clear_repo.is_none()
+                {
+                    let missing: Vec<&String> = allowed
+                        .iter()
+                        .filter(|rid| {
+                            !seen_remote_repo_ids.contains(*rid)
+                                && !existing_prs
+                                    .iter()
+                                    .any(|p| &p.repo_id == *rid && p.state == ChangePrState::Merged)
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(EngineError::InvalidState(format!(
+                            "mixed-repo push_pr pr-result.json omitted required remote repo(s): {:?}",
+                            missing
+                        )));
+                    }
+                }
+
                 s.commit_pr_result_ingestion_atomic(
                     &run.id,
                     cid,
@@ -9258,6 +10582,31 @@ impl FactoryEngine {
                 }
                 Ok(())
             })?;
+        }
+        // P0 #5: Fail closed if mixed-repo `push_pr` passed WITHOUT emitting `pr-result.json`
+        // while one or more required remote repositories remain unmerged!
+        if is_passing_pr_publication
+            && !pr_result_file_present
+            && let Some(ref cid) = completed_attempt.change_id
+            && let Some(ref allowed) = preloaded_remote_pub_allowlist
+        {
+            let unresolved_remote: Vec<String> = with_store(store, |s| {
+                let prs = s.list_change_repo_prs(Some(cid))?;
+                Ok(allowed
+                    .iter()
+                    .filter(|rid| {
+                        !prs.iter()
+                            .any(|p| p.repo_id == **rid && p.state == ChangePrState::Merged)
+                    })
+                    .cloned()
+                    .collect())
+            })?;
+            if !unresolved_remote.is_empty() {
+                return Err(EngineError::InvalidState(format!(
+                    "mixed-repo push_pr missing pr-result.json for required remote repo(s): {:?}",
+                    unresolved_remote
+                )));
+            }
         }
         // P1 #4: Fail closed if conflict-bound `push_pr` had NO `pr-result.json` file at all!
         if let Some(ref req_repo) = required_conflict_clear_repo

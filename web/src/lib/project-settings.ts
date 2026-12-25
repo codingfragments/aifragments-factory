@@ -2,6 +2,7 @@ import type {
 	Project,
 	RepoApprovalPolicy,
 	Repository,
+	RepositoryDeliveryMode,
 	UpdateProjectRequest,
 	UpdateRepositorySettingsRequest
 } from '$lib/generated';
@@ -23,6 +24,7 @@ export interface RepoSettingsDraft {
 	arch_role: string;
 	in_repo_memory_paths: string[];
 	approval_policy: RepoApprovalPolicy;
+	delivery_mode: RepositoryDeliveryMode;
 }
 
 const ALL_FIELDS: ProjectDraftField[] = [
@@ -229,6 +231,9 @@ export function buildDirtyRepoPatch(
 	}
 	if (draft.approval_policy !== (repo.approval_policy ?? 'allow_green_without_review_rule')) {
 		patch.approval_policy = draft.approval_policy;
+	}
+	if (draft.delivery_mode !== (repo.delivery_mode ?? 'auto')) {
+		patch.delivery_mode = draft.delivery_mode;
 	}
 	return patch;
 }

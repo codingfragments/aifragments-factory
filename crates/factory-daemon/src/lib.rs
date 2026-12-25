@@ -787,6 +787,7 @@ mod tests {
             strict_arch_blocking: true,
             default_harness_id: None,
             created_at_ms: 1,
+            workflow_param_defaults: Default::default(),
         };
         store.upsert_project(&custom_proj).unwrap();
         store
@@ -822,6 +823,7 @@ mod tests {
             strict_arch_blocking: false,
             default_harness_id: None,
             created_at_ms: 2,
+            workflow_param_defaults: Default::default(),
         };
         let repo = Repository {
             id: "repo-custom-app".into(),
@@ -834,6 +836,7 @@ mod tests {
             arch_role: "workspace".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: Default::default(),
         };
         let ws = RequirementWorkspace::new(
             "/work/custom/req-1",
@@ -863,6 +866,7 @@ mod tests {
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 2,
+            preferred_workflow_params: Default::default(),
         };
         let run = Run {
             id: "run-1".into(),
@@ -882,6 +886,8 @@ mod tests {
             parent_run_id: None,
             created_at_ms: 2,
             updated_at_ms: 2,
+            workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att = StageAttempt {
             id: "att-pr-deploy-1".into(),
@@ -1149,6 +1155,7 @@ mod tests {
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             })
             .unwrap();
 
@@ -3265,6 +3272,8 @@ mod tests {
                                 node_id: None,
                                 node_group_id: None,
                                 parent_run_id: None,
+                                workflow_preset: None,
+                                workflow_params: None,
                             })
                             .unwrap(),
                         ))
@@ -3938,6 +3947,7 @@ mod tests {
                 arch_role: "collision".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             })
             .unwrap();
         let colliding_legacy_prop = MemoryProposal {
@@ -4361,6 +4371,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -5012,6 +5024,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -5559,6 +5573,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -5853,6 +5869,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6016,6 +6034,7 @@ changes:
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             // Seed coordinator `stack/parent_links` on `ch-s2` as if branched from `ch-s1` before `ch-s1` merged
@@ -6282,6 +6301,7 @@ changes:
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -6311,6 +6331,7 @@ changes:
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         }
@@ -6456,6 +6477,8 @@ stages:
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -6895,6 +6918,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7009,6 +7034,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -7038,6 +7064,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -7067,6 +7094,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         }
@@ -7510,6 +7538,8 @@ stages:
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -7620,6 +7650,7 @@ stages:
                     checks_summary: None,
                     last_polled_at_ms: None,
                     last_poll_error: None,
+                    delivery_mode: Default::default(),
                 })
                 .unwrap();
             }
@@ -7950,6 +7981,8 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -8153,6 +8186,7 @@ process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result }}) + 
                     checks_summary: None,
                     last_polled_at_ms: None,
                     last_poll_error: None,
+                    delivery_mode: Default::default(),
                 })
                 .unwrap();
             }
@@ -9211,6 +9245,8 @@ stages:
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9293,6 +9329,7 @@ stages:
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
         }
@@ -9556,6 +9593,8 @@ if (req.method === 'pr.poll') {{
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -9665,6 +9704,7 @@ if (req.method === 'pr.poll') {{
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             s.open_wait_stage_and_external_wait_atomic(
@@ -9926,6 +9966,8 @@ if (req.method === 'pr.poll') {{
                                     node_id: None,
                                     node_group_id: None,
                                     parent_run_id: None,
+                                    workflow_preset: None,
+                                    workflow_params: None,
                                 })
                                 .unwrap(),
                             ))
@@ -10014,6 +10056,7 @@ if (req.method === 'pr.poll') {{
                 checks_summary: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
+                delivery_mode: Default::default(),
             })
             .unwrap();
             s.open_wait_stage_and_external_wait_atomic(
@@ -10536,6 +10579,7 @@ if (req.method === 'pr.poll') {{
                 strict_arch_blocking: false,
                 default_harness_id: None,
                 created_at_ms: 1,
+                workflow_param_defaults: Default::default(),
             };
             let race_repo = Repository {
                 id: "repo-race".into(),
@@ -10548,6 +10592,7 @@ if (req.method === 'pr.poll') {{
                 arch_role: "service".into(),
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
+                delivery_mode: Default::default(),
             };
             let race_ws = RequirementWorkspace::new(
                 "/tmp/race-repo",
@@ -10577,6 +10622,7 @@ if (req.method === 'pr.poll') {{
                 preferred_harness_id: None,
                 external_metadata_json: None,
                 created_at_ms: 1,
+                preferred_workflow_params: Default::default(),
             };
             let race_run = Run {
                 id: "run-race".into(),
@@ -10596,6 +10642,8 @@ if (req.method === 'pr.poll') {{
                 parent_run_id: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
+                workflow_params: Default::default(),
+                pinned_delivery_modes: Default::default(),
             };
             let race_att = StageAttempt {
                 id: "att-race-dangling".into(),
@@ -11527,6 +11575,8 @@ if (req.method === 'pr.poll') {{
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -12092,6 +12142,8 @@ if (req.method === 'pr.poll') {{
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -12335,6 +12387,7 @@ if (req.method === 'pr.poll') {{
             preferred_harness_id: None,
             external_metadata_json: None,
             created_at_ms: 10,
+            preferred_workflow_params: Default::default(),
         };
         {
             let store = state.store.lock().unwrap();
@@ -12634,6 +12687,8 @@ stages:
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -12794,6 +12849,7 @@ stages:
                     preferred_harness_id: None,
                     external_metadata_json: None,
                     created_at_ms: 100,
+                    preferred_workflow_params: Default::default(),
                 })
                 .unwrap();
             store
@@ -12815,6 +12871,8 @@ stages:
                     parent_run_id: None,
                     created_at_ms: 100,
                     updated_at_ms: 100,
+                    workflow_params: Default::default(),
+                    pinned_delivery_modes: Default::default(),
                 })
                 .unwrap();
             store
@@ -12897,6 +12955,7 @@ stages:
                         checks_summary: None,
                         last_polled_at_ms: None,
                         last_poll_error: None,
+                        delivery_mode: Default::default(),
                     })
                     .unwrap();
             }

@@ -301,6 +301,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -361,6 +363,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -389,6 +393,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -488,6 +494,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -562,6 +570,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -601,6 +611,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: None,
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -687,6 +699,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             preferred_harness_id: Some("deleted-harness".into()),
             external_metadata_json: None,
             created_at_ms: 1,
+            preferred_workflow_params: Default::default(),
         };
         let ws = RequirementWorkspace::new(
             tmp.join("ghost-ws").to_string_lossy(),
@@ -717,6 +730,8 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             parent_run_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
+            workflow_params: Default::default(),
+            pinned_delivery_modes: Default::default(),
         };
         let att_ghost = StageAttempt {
             id: "att-ghost".into(),

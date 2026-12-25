@@ -227,6 +227,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))
@@ -302,6 +304,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: Some("   ".into()),
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -329,6 +333,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: Some(parent.run_id.clone()),
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -412,6 +418,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: Some("run-does-not-exist".into()),
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -439,6 +447,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: Some(parent.run_id.clone()),
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -468,6 +478,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                         node_id: None,
                         node_group_id: None,
                         parent_run_id: Some(parent.run_id.clone()),
+                        workflow_preset: None,
+                        workflow_params: None,
                     })
                     .unwrap(),
                 ))
@@ -724,6 +736,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
         preferred_harness_id: None,
         external_metadata_json: None,
         created_at_ms: 10,
+        preferred_workflow_params: Default::default(),
     };
     xproj_bundle.data.requirements.push(beta_req);
     let mut beta_run = imported_child.clone();

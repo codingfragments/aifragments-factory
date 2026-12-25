@@ -273,6 +273,7 @@ fn setup_env(tag: &str) -> TestEnv {
             strict_arch_blocking: false,
             default_harness_id: None,
             created_at_ms: 1,
+            workflow_param_defaults: Default::default(),
         })
         .unwrap();
     store_inner
@@ -287,6 +288,7 @@ fn setup_env(tag: &str) -> TestEnv {
             arch_role: "api-service".into(),
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
+            delivery_mode: RepositoryDeliveryMode::RemotePr,
         })
         .unwrap();
 
@@ -364,6 +366,8 @@ async fn superpowers_tdd_delivers_stage_prompt_outputs_and_task_memory_handoffs(
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(SUPERPOWERS_TDD_V2_YAML.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -495,6 +499,8 @@ async fn gsd_waves_parallel_change_task_memory_isolation_and_budget_cap() {
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -710,6 +716,8 @@ async fn ralph_oracle_delivers_prompt_and_auto_replans_without_replacement_draft
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(RALPH_ORACLE_V2_YAML.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -927,6 +935,8 @@ changes:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(custom_yaml),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -1001,6 +1011,8 @@ async fn methodology_workflow_conflict_recovery_through_revision_reverify_and_pu
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                    workflow_preset: None,
+                    workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -1164,6 +1176,7 @@ changes:
             checks_summary: None,
             last_polled_at_ms: None,
             last_poll_error: None,
+            delivery_mode: Default::default(),
         })
         .unwrap();
         let ctx_json = serde_json::to_string(&conflict_ctx).unwrap();
@@ -1377,6 +1390,8 @@ async fn task_memory_validation_replay_idempotency_and_truncation_rejection() {
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(GSD_WAVES_V2_YAML.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -1497,6 +1512,8 @@ workflow_family: bugfix-fast
 summary: Flat singleton workflow with initiative task memory.
 description: Tests outer initiative writes on implicit singleton Change runs, `task.`-prefixed read keys, and fallback bundle provenance.
 best_use: Regression test for flat singleton workflows.
+delivery:
+  delivery_mode: remote_pr
 task_memory:
   initiative:
     - { key: repro, file: repro.md }
@@ -1556,6 +1573,8 @@ stages:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(flat_yaml.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,
@@ -1687,6 +1706,8 @@ stages:
                 target_repo_ids: vec!["repo-api".into()],
                 work_kind: None,
                 workflow_yaml: Some(same_id_yaml.into()),
+                workflow_preset: None,
+                workflow_params: Default::default(),
                 harness_id: None,
                 node_id: None,
                 node_group_id: None,

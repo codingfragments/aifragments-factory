@@ -224,6 +224,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             node_id: None,
                             node_group_id: None,
                             parent_run_id: None,
+                            workflow_preset: None,
+                            workflow_params: None,
                         })
                         .unwrap(),
                     ))

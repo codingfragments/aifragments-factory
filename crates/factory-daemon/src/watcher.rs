@@ -1843,6 +1843,7 @@ mod tests {
                     strict_arch_blocking: false,
                     default_harness_id: None,
                     created_at_ms: 1,
+                    workflow_param_defaults: Default::default(),
                 },
                 &[Repository {
                     id: "repo-1".into(),
@@ -1855,6 +1856,7 @@ mod tests {
                     arch_role: "service".into(),
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
+                    delivery_mode: Default::default(),
                 }],
             )
             .unwrap();
@@ -1885,6 +1887,7 @@ mod tests {
                     preferred_harness_id: None,
                     external_metadata_json: None,
                     created_at_ms: 1,
+                    preferred_workflow_params: Default::default(),
                 })
                 .unwrap();
             store
@@ -1906,6 +1909,8 @@ mod tests {
                     parent_run_id: None,
                     created_at_ms: 1,
                     updated_at_ms: 1,
+                    workflow_params: Default::default(),
+                    pinned_delivery_modes: Default::default(),
                 })
                 .unwrap();
             store

@@ -3,10 +3,15 @@ import type { ExternalRequirementRef } from "./ExternalRequirementRef";
 import type { RequirementPriority } from "./RequirementPriority";
 import type { RequirementStatus } from "./RequirementStatus";
 import type { RequirementWorkKind } from "./RequirementWorkKind";
+import type { WorkflowParamValue } from "./WorkflowParamValue";
 
 export type Requirement = { id: string, project_id: string, slug: string, title: string, description: string, target_repo_ids: Array<string>, 
 /**
  * Stable workflow playbook family (e.g. `feature-sdlc`, `bugfix-fast`, `refactor-stacked`,
  * `research-spike`, `doc-sync`) used for UI filtering and `WorkflowType` memory scoping (RFC-004 §2).
  */
-workflow_family: string, status: RequirementStatus, external_ref: ExternalRequirementRef | null, work_kind: RequirementWorkKind, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, preferred_harness_id: string | null, external_metadata_json: string | null, created_at_ms: number, };
+workflow_family: string, status: RequirementStatus, external_ref: ExternalRequirementRef | null, work_kind: RequirementWorkKind, priority: RequirementPriority, labels: Array<string>, preferred_workflow_id: string | null, 
+/**
+ * Optional preferred Workflow v2 parameter overrides for this Requirement (Track 2B).
+ */
+preferred_workflow_params: { [key in string]?: WorkflowParamValue }, preferred_harness_id: string | null, external_metadata_json: string | null, created_at_ms: number, };
