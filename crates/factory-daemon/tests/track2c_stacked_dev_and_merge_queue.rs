@@ -255,6 +255,8 @@ fn init_repo_with_bare_origin(root: &Path) -> (std::path::PathBuf, std::path::Pa
     std::fs::create_dir_all(&local).unwrap();
     git(&bare, &["init", "--bare", "-b", "main"]);
     git(&local, &["init", "-b", "main"]);
+    git(&local, &["config", "user.name", "Factory Test"]);
+    git(&local, &["config", "user.email", "test@factory.local"]);
     std::fs::write(local.join("README.md"), "base\n").unwrap();
     git(&local, &["add", "."]);
     git(&local, &["commit", "-m", "initial"]);
