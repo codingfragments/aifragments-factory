@@ -255,6 +255,7 @@ pub fn resolve_attempt_v2_transition_target(
         attempt.change_id.as_deref(),
         attempt.outcome_transition.as_deref(),
         attempt.verdict,
+        attempt.transition_reason.as_deref(),
     )
 }
 
@@ -265,6 +266,7 @@ pub fn resolve_transition_target_from_key(
     change_id: Option<&str>,
     explicit_outcome: Option<&str>,
     verdict: Option<StageVerdict>,
+    transition_reason: Option<&str>,
 ) -> EngineResult<V2TransitionTarget> {
     let stage = find_stage_v2(workflow, stage_id, change_id.is_some())?;
     let transition_key = if let Some(key) = explicit_outcome {
@@ -304,7 +306,25 @@ pub fn resolve_transition_target_from_key(
             reason: format!("stage `{}` transitioned to `$needs_intervention`", stage.id),
             auto_recoverable: false,
         }),
-        next_stage_id => {
+        raw_next_stage_id => {
+            // Track 2C P1 #8: Apply the post-restack verification shortcut strictly on an ordinary
+            // resolved `"pass"` publication transition BEFORE target-specific cap validation so
+            // explicit backtracking (`outcome_transition: "backtrack_implement"`) is NEVER
+            // overridden AND `pr_review_wait`'s own stage cap is enforced!
+            let next_stage_id = if change_id.is_some()
+                && stage_id == "test_review"
+                && transition_reason == Some("post_restack_verify")
+                && transition_key == "pass"
+                && matches!(
+                    raw_next_stage_id,
+                    "pr_signoff" | "push_pr" | "pr_review_wait"
+                )
+                && find_stage_v2(workflow, "pr_review_wait", true).is_ok()
+            {
+                "pr_review_wait"
+            } else {
+                raw_next_stage_id
+            };
             let next_stage = find_stage_v2(workflow, next_stage_id, change_id.is_some())?;
             let count_in_scope = all_attempts
                 .iter()

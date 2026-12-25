@@ -419,6 +419,22 @@ pub enum RunCommand {
         #[arg(long)]
         client: Option<String>,
     },
+    /// Promote an active Run parked in PR review wait to stacked delivery and start Change N+1 immediately (Track 2C).
+    StackNext {
+        /// Active Run ID.
+        run_id: String,
+    },
+    /// Enable or disable opt-in `"Auto-Merge Stack When Green"` for a Run (Track 2C).
+    AutoMerge {
+        /// Run ID.
+        run_id: String,
+        /// Turn Auto-Merge Stack When Green ON.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Turn Auto-Merge Stack When Green OFF.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
     /// Archive (or `--unarchive` restore) a finished Run from the Board DONE column (PR 3 / #28).
     Archive {
         /// Terminal Run ID.
@@ -2684,6 +2700,32 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 println!("{cli_command}");
                             }
                         }
+                    }
+                }
+                RunCommand::StackNext { run_id } => {
+                    let resp = client.promote_run_to_stacked(&run_id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!("{}", resp.message);
+                    }
+                }
+                RunCommand::AutoMerge {
+                    run_id,
+                    enable,
+                    disable,
+                } => {
+                    if !enable && !disable {
+                        return Err(Box::new(CliError::Message(
+                            "specify either --enable or --disable for `factory run auto-merge`"
+                                .into(),
+                        )));
+                    }
+                    let resp = client.update_run_auto_merge(&run_id, enable).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!("{}", resp.message);
                     }
                 }
                 RunCommand::Archive { run_id, unarchive } => {

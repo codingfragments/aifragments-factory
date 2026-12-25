@@ -1194,6 +1194,7 @@ impl FactoryStore {
         updated_workflow_yaml: Option<&str>,
         updated_workflow_params: Option<&std::collections::BTreeMap<String, WorkflowParamValue>>,
         updated_pinned_delivery_modes: Option<&std::collections::BTreeMap<String, DeliveryMode>>,
+        updated_auto_merge_when_green: Option<bool>,
         branch_strategy: BranchStrategy,
         now_ms: i64,
     ) -> StoreResult<()> {
@@ -1223,6 +1224,12 @@ impl FactoryStore {
                 tx.execute(
                     "UPDATE runs SET pinned_delivery_modes_json = ?1 WHERE id = ?2",
                     params![pinned_json, run_id],
+                )?;
+            }
+            if let Some(auto_merge) = updated_auto_merge_when_green {
+                tx.execute(
+                    "UPDATE runs SET auto_merge_when_green = ?1 WHERE id = ?2",
+                    params![i64::from(auto_merge), run_id],
                 )?;
             }
             if let Some(mut active_plan) = self.get_active_plan(run_id)?
@@ -1770,6 +1777,349 @@ impl FactoryStore {
     /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
     /// `HumanStageDecision` gate (plus optional durable `control/pending_action/schedule_loop`
     /// intent when entering a ChangeLoop-scoped Human stage frees a Change harness slot — P0 #4 & P1 #3).
+    /// Atomically promote an active `Plan` from `rebase_on_main` to `stacked` mid-run
+    /// (`POST /api/runs/{id}/stack-next` — Track 2C / Locked Decision #8):
+    /// 1. Validates Run is advanceable & NOT `PausedForTakeover | NeedsIntervention | Paused`.
+    /// 2. Validates Active `Plan` exists with zero pending human gates, zero `PausedForTakeover`
+    ///    Changes/Attempts, zero `RestackState::Conflict` PRs, >= 1 Change parked in
+    ///    `WaitingForExternal` with verified `expected_head_sha`, and >= 1 `Queued` successor Change.
+    /// 3. Persists `branch_strategy: stacked` into `active_plan.delivery_override_json` (preserving
+    ///    any existing `execution` / `max_concurrent_changes`), promotes all `Queued` Changes to
+    ///    `BranchStrategy::Stacked`, records an audit `RunComment`, and writes durable
+    ///    `control/pending_action/schedule_loop` in ONE `BEGIN IMMEDIATE` transaction!
+    pub fn promote_active_plan_to_stacked_atomic(
+        &self,
+        run_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<(String, Vec<String>)> {
+        self.with_write_tx(|tx| {
+            let (run_status_s, req_id): (String, String) = tx
+                .query_row(
+                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot promote run `{run_id}` to stacked while status is `{run_status:?}`"
+                )));
+            }
+            let has_pending_gate = self
+                .list_gates(true)?
+                .iter()
+                .any(|g| g.run_id == run_id && g.status == GateStatus::Pending);
+            if has_pending_gate {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while a human gate is pending".into(),
+                ));
+            }
+            let any_paused_att = self
+                .list_stage_attempts(Some(run_id))?
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover);
+            if any_paused_att {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while Human Takeover is active".into(),
+                ));
+            }
+
+            let mut active_plan = self.get_active_plan(run_id)?.ok_or_else(|| {
+                StoreError::TransitionConflict(format!("run `{run_id}` has no active Plan"))
+            })?;
+            let changes = self.list_changes(Some(run_id), Some(&active_plan.id))?;
+            if changes
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while a Change is PausedForTakeover".into(),
+                ));
+            }
+            let all_prs = self.list_change_repo_prs(None)?;
+            let plan_prs: Vec<&ChangeRepoPr> = all_prs
+                .iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == active_plan.id)
+                .collect();
+            if plan_prs
+                .iter()
+                .any(|p| p.restack_state == RestackState::Conflict)
+            {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while an active PR has a restack conflict".into(),
+                ));
+            }
+
+            let has_waiting_predecessor = changes.iter().any(|c| {
+                c.status == ChangeStatus::WaitingForExternal
+                    && !c.target_repos.is_empty()
+                    && c.target_repos.iter().all(|rid| {
+                        plan_prs.iter().any(|p| {
+                            p.change_id == c.id
+                                && p.repo_id == *rid
+                                && p.expected_head_sha
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
+            });
+            if !has_waiting_predecessor {
+                return Err(StoreError::TransitionConflict(
+                    "Stack Next Change Now requires a predecessor Change parked in PR review wait with a verified head SHA".into(),
+                ));
+            }
+
+            let queued_changes: Vec<Change> = changes
+                .into_iter()
+                .filter(|c| c.status == ChangeStatus::Queued)
+                .collect();
+            if queued_changes.is_empty() {
+                return Err(StoreError::TransitionConflict(
+                    "no Queued successor Changes remain in the active Plan to stack".into(),
+                ));
+            }
+
+            // Merge `branch_strategy: "stacked"` into `delivery_override_json` while preserving any
+            // existing `execution` / `max_concurrent_changes` fields!
+            let mut ov_obj = active_plan
+                .delivery_override_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            ov_obj.insert(
+                "branch_strategy".into(),
+                serde_json::Value::String("stacked".into()),
+            );
+            active_plan.delivery_override_json =
+                Some(serde_json::Value::Object(ov_obj).to_string());
+            self.upsert_plan(&active_plan)?;
+
+            let mut promoted_ids = Vec::with_capacity(queued_changes.len());
+            for mut ch in queued_changes {
+                ch.branch_strategy = BranchStrategy::Stacked;
+                ch.updated_at_ms = now_ms;
+                promoted_ids.push(ch.id.clone());
+                self.upsert_change(&ch)?;
+            }
+
+            // Durable audit trail in `run_comments`!
+            self.insert_run_comment(&RunComment {
+                id: format!("rc-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                requirement_id: req_id,
+                stage_id: Some("pr_review_wait".into()),
+                attempt_id: None,
+                body: format!(
+                    "Operator promoted active Plan v{} to stacked delivery mid-run (Stack Next Change Now; {} queued Change(s) promoted).",
+                    active_plan.version,
+                    promoted_ids.len()
+                ),
+                created_at_ms: now_ms,
+            })?;
+
+            // Durable crash-safe `schedule_loop` intent!
+            let intent_content = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+            self.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-stack-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                change_id: None,
+                scope_kind: TaskMemoryScopeKind::Initiative,
+                mem_key: "control/pending_action/schedule_loop".into(),
+                content: intent_content,
+                content_sha256: format!("stack-promote-{run_id}-{now_ms}"),
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+
+            Ok((active_plan.id, promoted_ids))
+        })
+    }
+
+    /// Atomically retire a Change's stale `WaitingForExternal` wait after a Git-clean restack
+    /// and enqueue a local `test_review` verification attempt (`verify_after_restack` — Track 2C).
+    /// Returns `Ok(true)` if enqueued, or `Ok(false)` if the Run/Change is paused, non-waiting,
+    /// or no longer on the active Plan.
+    pub fn enqueue_post_restack_verify_attempt_atomic(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        next_attempt: &StageAttempt,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let run_status_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(rs) = run_status_s else {
+                return Ok(false);
+            };
+            let run_status: RunStatus = decode_enum("runs.status", &rs)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Ok(false);
+            }
+            let active_plan_id = self.get_active_plan(run_id)?.map(|p| p.id);
+            let Some(mut ch) = self
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+            else {
+                return Ok(false);
+            };
+            if active_plan_id.as_deref() != Some(ch.plan_id.as_str())
+                || ch.status != ChangeStatus::WaitingForExternal
+            {
+                return Ok(false);
+            }
+            let attempts = self.list_stage_attempts(Some(run_id))?;
+            if attempts.iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+            }) {
+                return Ok(false);
+            }
+            // P0 #3: Never enqueue while ANY non-wait attempt is active on this Change OR any
+            // pending human gate exists on this Run!
+            if attempts.iter().any(|a| {
+                a.change_id.as_deref() == Some(change_id)
+                    && a.stage_kind != StageKind::Wait
+                    && matches!(
+                        a.status,
+                        StageAttemptStatus::Queued
+                            | StageAttemptStatus::Running
+                            | StageAttemptStatus::WaitingForHuman
+                            | StageAttemptStatus::PausedForTakeover
+                    )
+            }) {
+                return Ok(false);
+            }
+            if self
+                .list_gates(true)?
+                .iter()
+                .any(|g| g.run_id == run_id && g.status == GateStatus::Pending)
+            {
+                return Ok(false);
+            }
+
+            // P0 #2: Require durable `control/post_restack_verify` obligation AND ALL active-plan
+            // PRs for `change_id` to be `RestackState::Idle` before launching `test_review`,
+            // binding the launched attempt_id to the complete current set of repo SHAs!
+            let ch_prs: Vec<ChangeRepoPr> = self
+                .list_change_repo_prs(Some(change_id))?
+                .into_iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == ch.plan_id)
+                .collect();
+            if ch_prs.is_empty() || ch_prs.iter().any(|p| p.restack_state != RestackState::Idle) {
+                return Ok(false);
+            }
+            let obligation = self
+                .list_task_memory_entries(run_id, Some(change_id))?
+                .into_iter()
+                .find(|e| e.mem_key == "control/post_restack_verify");
+            if obligation.is_none() {
+                return Ok(false);
+            }
+
+            let mut bound_heads: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            for p in &ch_prs {
+                let sha = p
+                    .expected_head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if sha.is_empty() {
+                    return Ok(false);
+                }
+                bound_heads.insert(p.repo_id.clone(), sha.to_string());
+            }
+
+            // Update `control/post_restack_verify` atomically with `attempt_id` + complete `expected_heads`!
+            let payload = serde_json::json!({
+                "attempt_id": next_attempt.id,
+                "expected_heads": bound_heads,
+            })
+            .to_string();
+            self.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: obligation
+                    .map(|o| o.id)
+                    .unwrap_or_else(|| format!("tm-prv-{}", uuid::Uuid::new_v4().simple())),
+                run_id: run_id.to_string(),
+                change_id: Some(change_id.to_string()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "control/post_restack_verify".into(),
+                content: payload,
+                content_sha256: format!("prv-{}-{}", next_attempt.id, now_ms),
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+
+            // Retire any active pending `ExternalWait` belonging to `change_id` cleanly!
+            let pending_waits = self.list_external_waits(Some(run_id), true)?;
+            for w in pending_waits {
+                let owned_by_change = attempts.iter().any(|a| {
+                    a.id == w.attempt_id
+                        && a.stage_kind == StageKind::Wait
+                        && a.change_id.as_deref() == Some(change_id)
+                });
+                if owned_by_change {
+                    tx.execute(
+                        "UPDATE external_waits
+                         SET status = 'resolved', resolved_at_ms = COALESCE(resolved_at_ms, ?1),
+                             consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![now_ms, w.id, run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = 'succeeded', consumed_at_ms = COALESCE(consumed_at_ms, ?1),
+                             ended_at_ms = COALESCE(ended_at_ms, ?1)
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![now_ms, w.attempt_id, run_id],
+                    )?;
+                }
+            }
+
+            self.upsert_stage_attempt(next_attempt)?;
+            ch.status = ChangeStatus::Running;
+            ch.current_stage = Some(next_attempt.stage_id.clone());
+            ch.updated_at_ms = now_ms;
+            self.upsert_change(&ch)?;
+            let all_changes = self.list_changes(Some(run_id), Some(&ch.plan_id))?;
+            let agg_s = encode_enum(&aggregate_run_status_from_changes(&all_changes))?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![agg_s, now_ms, run_id],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Atomically persist all locally-delivered `ChangeRepoPr` rows, verify Run/Plan/Change/Takeover
     /// & gate/attempt invariants, consume the triggering attempt or resolved human gate, mark
     /// `Change::Merged`, and either finalize a flat singleton (`runs` + `requirements` -> `completed`)
@@ -3232,21 +3582,112 @@ impl FactoryStore {
         })
     }
 
-    /// Atomically finalize a completed child restack (`RestackState::Idle`) AND mark every immediate
-    /// active-Plan descendant on the same `(plan_id, repo_id)` as `RestackState::Pending` in ONE
-    /// `BEGIN IMMEDIATE` transaction (P0 #2: zero child-to-grandchild crash boundary!).
+    /// Atomically persist a restack checkpoint (`RebasedPendingPush`) AND its pinned target base
+    /// `(base_branch, base_sha)` inside ONE `BEGIN IMMEDIATE` transaction (Track 2C Pass 2 P0 #3:
+    /// zero crash gap between PR row and target-base metadata!).
+    pub fn persist_restack_checkpoint_atomic(
+        &self,
+        pr: &ChangeRepoPr,
+        target_base_branch: &str,
+        target_base_sha: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|_tx| {
+            self.upsert_change_repo_pr(pr)?;
+            let payload = serde_json::json!({
+                "base_branch": target_base_branch,
+                "base_sha": target_base_sha,
+            })
+            .to_string();
+            self.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-rtb-{}", uuid::Uuid::new_v4().simple()),
+                run_id: pr.run_id.clone(),
+                change_id: Some(pr.change_id.clone()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: format!("control/restack_target_base/{}", pr.repo_id),
+                content: payload,
+                content_sha256: format!("rtb-{}-{now_ms}", pr.id),
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Atomically finalize a completed child restack (`RestackState::Idle`), mark every immediate
+    /// active-Plan descendant on the same `(plan_id, repo_id)` as `RestackState::Pending`, and
+    /// (Track 2C P0 #2, Pass 2 P0 #3 & P1 #7):
+    /// 1. If `pinned_target` (`(base_branch, base_sha)`) no longer matches the parent's current
+    ///    branch/head (parent repush OR open -> `Merged` transition), keep
+    ///    `restack_state = RestackState::Pending` so the next tick runs a fresh squash-safe rebase!
+    /// 2. Otherwise, when `require_verify == true`, atomically persist a durable head-bound
+    ///    `control/post_restack_verify` obligation in the SAME transaction so a crash can NEVER
+    ///    bypass verification or expose an unverified head for merging!
+    ///
+    /// Returns `(marked_children_count, requeued_for_newer_parent)`.
     pub fn complete_restack_and_mark_children_pending_atomic(
         &self,
         completed_pr: &ChangeRepoPr,
+        pinned_target: Option<(&str, &str)>,
+        require_verify: bool,
         now_ms: i64,
-    ) -> StoreResult<usize> {
+    ) -> StoreResult<(usize, bool)> {
         self.with_write_tx(|_tx| {
+            let all_prs = self.list_change_repo_prs(None)?;
+            let default_branch = self
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == completed_pr.repo_id)
+                .map(|r| r.default_branch)
+                .unwrap_or_else(|| "main".into());
+
+            // P0 #3 & P1 #7: Detect if parent moved OR transitioned open -> Merged while child
+            // was pushing/retargeting a checkpoint!
+            let mut pr_to_save = completed_pr.clone();
+            let mut requeued_for_newer_parent = false;
+            if let Some((pinned_branch, pinned_sha)) = pinned_target {
+                let branch_changed = pinned_branch != pr_to_save.base_branch;
+                let parent_pr_opt = pr_to_save
+                    .parent_change_id
+                    .as_deref()
+                    .and_then(|parent_cid| {
+                        all_prs.iter().find(|p| {
+                            p.run_id == pr_to_save.run_id
+                                && p.plan_id == pr_to_save.plan_id
+                                && p.repo_id == pr_to_save.repo_id
+                                && p.change_id == parent_cid
+                        })
+                    });
+                let parent_merged_since_rebase = parent_pr_opt.is_some_and(|pp| {
+                    pp.state == ChangePrState::Merged && pinned_branch != default_branch
+                });
+                let open_parent_moved = parent_pr_opt.is_some_and(|pp| {
+                    pp.state != ChangePrState::Merged
+                        && pp
+                            .expected_head_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|cur| cur != pinned_sha)
+                });
+
+                if branch_changed || parent_merged_since_rebase || open_parent_moved {
+                    pr_to_save.base_branch = pinned_branch.to_string();
+                    pr_to_save.branch_point_sha = Some(pinned_sha.to_string());
+                    pr_to_save.pre_push_remote_sha = None;
+                    pr_to_save.pending_push_head_sha = None;
+                    pr_to_save.restack_state = RestackState::Pending;
+                    pr_to_save.updated_at_ms = now_ms;
+                    requeued_for_newer_parent = true;
+                }
+            }
+
             let mut marked = 0usize;
-            for mut child in self.list_change_repo_prs(None)? {
-                if child.run_id == completed_pr.run_id
-                    && child.plan_id == completed_pr.plan_id
-                    && child.repo_id == completed_pr.repo_id
-                    && child.parent_change_id.as_deref() == Some(completed_pr.change_id.as_str())
+            for mut child in all_prs.iter().cloned() {
+                if child.run_id == pr_to_save.run_id
+                    && child.plan_id == pr_to_save.plan_id
+                    && child.repo_id == pr_to_save.repo_id
+                    && child.parent_change_id.as_deref() == Some(pr_to_save.change_id.as_str())
                     && child.state != ChangePrState::Merged
                     && child.restack_state == RestackState::Idle
                 {
@@ -3256,8 +3697,173 @@ impl FactoryStore {
                     marked += 1;
                 }
             }
-            self.upsert_change_repo_pr(completed_pr)?;
-            Ok(marked)
+            self.upsert_change_repo_pr(&pr_to_save)?;
+
+            // Clean up any per-repo checkpoint target-base key once this checkpoint finalized!
+            let target_key = format!("control/restack_target_base/{}", pr_to_save.repo_id);
+            let _ = self.delete_task_memory_entry_by_key(
+                &pr_to_save.run_id,
+                Some(&pr_to_save.change_id),
+                &target_key,
+            );
+
+            // P0 #2: Persist durable head-bound `control/post_restack_verify` in the SAME tx!
+            if require_verify && !requeued_for_newer_parent {
+                let mut heads: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                for p in self.list_change_repo_prs(Some(&pr_to_save.change_id))? {
+                    if p.run_id == pr_to_save.run_id
+                        && p.plan_id == pr_to_save.plan_id
+                        && let Some(sha) = p
+                            .expected_head_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        heads.insert(p.repo_id, sha.to_string());
+                    }
+                }
+                let content = serde_json::json!({
+                    "attempt_id": serde_json::Value::Null,
+                    "expected_heads": heads,
+                })
+                .to_string();
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: format!("tm-prv-{}", uuid::Uuid::new_v4().simple()),
+                    run_id: pr_to_save.run_id.clone(),
+                    change_id: Some(pr_to_save.change_id.clone()),
+                    scope_kind: TaskMemoryScopeKind::Change,
+                    mem_key: "control/post_restack_verify".into(),
+                    content,
+                    content_sha256: format!("prv-{}-{}", pr_to_save.id, now_ms),
+                    revision: 1,
+                    updated_at_ms: now_ms,
+                })?;
+            }
+
+            Ok((marked, requeued_for_newer_parent))
+        })
+    }
+
+    /// Return all distinct `run_id`s that have a durable `control/post_restack_verify` obligation
+    /// so daemon crash recovery (`watcher.rs`) ALWAYS retries pending post-restack verifications (P0 #2).
+    pub fn list_runs_with_post_restack_verify(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT run_id FROM task_memory_entries WHERE mem_key = 'control/post_restack_verify'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Check whether `change_id` currently has an outstanding `control/post_restack_verify` obligation (P0 #2).
+    pub fn has_pending_post_restack_verify(
+        &self,
+        run_id: &str,
+        change_id: &str,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .list_task_memory_entries(run_id, Some(change_id))?
+            .into_iter()
+            .any(|e| e.mem_key == "control/post_restack_verify"))
+    }
+
+    /// Atomically validate and clear `control/post_restack_verify` when `attempt_id` passes `test_review`:
+    /// returns `Ok(true)` ONLY if `control/post_restack_verify` is bound to `attempt_id`, EVERY
+    /// active-plan repo PR for `change_id` is `RestackState::Idle`, AND EVERY repo's current
+    /// `expected_head_sha` still matches the exact `expected_heads` snapshot tested by `attempt_id`!
+    /// Otherwise preserves `control/post_restack_verify` (updating its `attempt_id` to `null` for
+    /// fresh re-verification!) and returns `Ok(false)` (P0 #2 & P0 #3).
+    pub fn clear_post_restack_verify_if_attempt_matches_atomic(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        attempt_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|_tx| {
+            let Some(active_plan) = self.get_active_plan(run_id)? else {
+                return Ok(false);
+            };
+            let Some(entry) = self
+                .list_task_memory_entries(run_id, Some(change_id))?
+                .into_iter()
+                .find(|e| e.mem_key == "control/post_restack_verify")
+            else {
+                return Ok(true);
+            };
+            let parsed: serde_json::Value =
+                serde_json::from_str(&entry.content).unwrap_or(serde_json::Value::Null);
+            let bound_attempt = parsed.get("attempt_id").and_then(|v| v.as_str());
+            let expected_map = parsed
+                .get("expected_heads")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+
+            let ch_prs: Vec<ChangeRepoPr> = self
+                .list_change_repo_prs(Some(change_id))?
+                .into_iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == active_plan.id)
+                .collect();
+
+            let all_idle =
+                !ch_prs.is_empty() && ch_prs.iter().all(|p| p.restack_state == RestackState::Idle);
+            let all_heads_match = bound_attempt == Some(attempt_id)
+                && all_idle
+                && expected_map.len() == ch_prs.len()
+                && ch_prs.iter().all(|p| {
+                    expected_map
+                        .get(&p.repo_id)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|sha| {
+                            !sha.is_empty() && p.expected_head_sha.as_deref() == Some(sha)
+                        })
+                });
+
+            if all_heads_match {
+                self.delete_task_memory_entry_by_key(
+                    run_id,
+                    Some(change_id),
+                    "control/post_restack_verify",
+                )?;
+                Ok(true)
+            } else {
+                // Stale verification pass (e.g. a repo head changed during test_review!):
+                // clear `attempt_id` so the reconciler immediately schedules a fresh verification!
+                let mut current_heads: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                for p in &ch_prs {
+                    if let Some(sha) = p
+                        .expected_head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        current_heads.insert(p.repo_id.clone(), sha.to_string());
+                    }
+                }
+                let refreshed = serde_json::json!({
+                    "attempt_id": serde_json::Value::Null,
+                    "expected_heads": current_heads,
+                })
+                .to_string();
+                self.upsert_task_memory_entry(&TaskMemoryEntry {
+                    id: entry.id,
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    scope_kind: TaskMemoryScopeKind::Change,
+                    mem_key: "control/post_restack_verify".into(),
+                    content: refreshed,
+                    content_sha256: format!("prv-stale-{attempt_id}-{now_ms}"),
+                    revision: entry.revision.saturating_add(1),
+                    updated_at_ms: now_ms,
+                })?;
+                Ok(false)
+            }
         })
     }
 

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildPrRegistryRows,
+	buildStackMergeQueues,
+	canPromoteRunToStacked,
 	countOpenActivePlanPrs,
 	countPrBuckets,
 	filterPrRows,
@@ -249,5 +251,157 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.activeMergeBlockedReason).toContain(
 			'Human Takeover'
 		);
+	});
+
+	it('builds ordered Stack Merge Queues and surfaces head-of-stack Merge Next + pause reasons (Track 2C)', () => {
+		const snap = createStaticDemoSnapshot();
+		snap.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge', 'pr.retarget_base'],
+			status: 'active',
+			message: '/plugins/factory-plugin-github.mjs'
+		});
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		sdkChange.status = 'waiting_for_external';
+		snap.stage_attempts = snap.stage_attempts.filter(
+			(a) => !(a.change_id === 'ch-gw-v2-sdk' && a.stage_kind !== 'wait')
+		);
+		snap.gates = snap.gates.filter((g) => g.run_id !== 'run-atlas-stacked-v2');
+		const queues = buildStackMergeQueues(snap);
+		const stack = queues.find((q) => q.runId === 'run-atlas-stacked-v2');
+		expect(stack).toBeDefined();
+		expect(stack!.isStacked).toBe(true);
+		const ids = stack!.rows.map((r) => r.pr.id);
+		expect(ids.indexOf('pr-gw-sdk')).toBeLessThan(ids.indexOf('pr-gw-web-sdk'));
+		expect(stack!.nextMergeableRow?.pr.id).toBe('pr-gw-sdk');
+		expect(stack!.autoMergeEnabled).toBe(false);
+
+		// Conflict pauses the stack queue cleanly AND blocks Merge Next across the entire stack (P1 #6)!
+		const webPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-web-sdk')!;
+		webPr.restack_state = 'conflict';
+		const paused = buildStackMergeQueues(snap).find((q) => q.runId === 'run-atlas-stacked-v2')!;
+		expect(paused.hasConflict).toBe(true);
+		expect(paused.nextMergeableRow).toBeNull();
+		expect(paused.pauseReason).toContain('conflict');
+		webPr.restack_state = 'idle';
+
+		// Blocked head PR MUST NOT be skipped to offer a downstream child PR (P1 #6)!
+		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		sdkPr.state = 'checks_failed';
+		const blockedHead = buildStackMergeQueues(snap).find(
+			(q) => q.runId === 'run-atlas-stacked-v2'
+		)!;
+		expect(blockedHead.nextMergeableRow).toBeNull();
+		expect(blockedHead.pauseReason).toBeTruthy();
+		sdkPr.state = 'approved';
+
+		// Pass 2 P1 #5: 2-Change × 2-Repo stack where Change 1 / Repo A is merged and Change 1 / Repo B
+		// is still open MUST order Change 1 / Repo B ahead of Change 2 / Repo A (coordinator parity)!
+		const snap2 = createStaticDemoSnapshot();
+		snap2.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge', 'pr.retarget_base'],
+			status: 'active',
+			message: '/plugins/factory-plugin-github.mjs'
+		});
+		const runId2 = 'run-atlas-stacked-v2';
+		snap2.gates = snap2.gates.filter((g) => g.run_id !== runId2);
+		for (const c of snap2.changes.filter((ch) => ch.run_id === runId2)) {
+			c.status = c.id === 'ch-gw-v2-api' ? 'merged' : 'waiting_for_external';
+		}
+		snap2.stage_attempts = snap2.stage_attempts.filter(
+			(a) => !(a.run_id === runId2 && a.stage_kind !== 'wait')
+		);
+		const sdkTemplate = snap2.change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		// Change 1 (`ch-gw-v2-sdk`) has Repo A merged (`pr-c1-a`) and Repo B open (`pr-c1-b`, merge_order=1).
+		// Change 2 (`ch-gw-v2-web`, depends_on Change 1) has Repo A open (`pr-c2-a`, merge_order=0, parent=`ch-gw-v2-sdk`).
+		snap2.change_repo_prs = [
+			{
+				...sdkTemplate,
+				id: 'pr-c1-a',
+				change_id: 'ch-gw-v2-sdk',
+				repo_slug: 'api',
+				merge_order: 0,
+				parent_change_id: null,
+				state: 'merged'
+			},
+			{
+				...sdkTemplate,
+				id: 'pr-c1-b',
+				change_id: 'ch-gw-v2-sdk',
+				repo_slug: 'sdk',
+				merge_order: 1,
+				parent_change_id: null,
+				state: 'approved'
+			},
+			{
+				...sdkTemplate,
+				id: 'pr-c2-a',
+				change_id: 'ch-gw-v2-web',
+				repo_slug: 'api',
+				merge_order: 0,
+				parent_change_id: 'ch-gw-v2-sdk',
+				state: 'approved'
+			}
+		];
+		const q2 = buildStackMergeQueues(snap2).find((q) => q.runId === runId2)!;
+		expect(q2.rows.map((r) => r.pr.id)).toEqual(['pr-c1-a', 'pr-c1-b', 'pr-c2-a']);
+		expect(q2.nextMergeableRow?.pr.id).toBe('pr-c1-b');
+
+		// Pass 3 P1 #3: An active `sensor:review_comment` remediation attempt on a child Change
+		// MUST pause the entire stack queue even when head PR `pr-c1-b` is approved & green!
+		snap2.stage_attempts.push({
+			id: 'att-sensor-remed',
+			run_id: runId2,
+			change_id: 'ch-gw-v2-web',
+			stage_id: 'implement',
+			stage_kind: 'harness',
+			board_column: 'implement',
+			stage_label: 'Implement',
+			attempt_no: 2,
+			persona_id: 'dev',
+			harness_id: 'pi-plain',
+			node_id: 'local',
+			status: 'running',
+			mux_handle: null,
+			last_event_offset: 0,
+			verdict: null,
+			outcome_transition: null,
+			transition_reason: 'sensor:review_comment',
+			parent_attempt_id: null,
+			started_at_ms: 1_700_000_000_000,
+			ended_at_ms: null
+		});
+		const q2Paused = buildStackMergeQueues(snap2).find((q) => q.runId === runId2)!;
+		expect(q2Paused.nextMergeableRow).toBeNull();
+		expect(q2Paused.pauseReason).toContain('review feedback');
+	});
+
+	it('evaluates mid-run Stack Next Change Now eligibility accurately (Track 2C)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		snap.gates = snap.gates.filter((g) => g.run_id !== runId);
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		sdkChange.status = 'waiting_for_external';
+		const webChange = snap.changes.find((c) => c.id === 'ch-gw-v2-web')!;
+		webChange.status = 'queued';
+		expect(canPromoteRunToStacked(snap, runId)).toEqual({ eligible: true, queuedCount: 1 });
+
+		// Human Takeover blocks promotion immediately
+		const run = snap.runs.find((r) => r.id === runId)!;
+		run.status = 'paused_for_takeover';
+		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
+		run.status = 'waiting_for_external';
+
+		// Restack conflict blocks promotion immediately
+		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		sdkPr.restack_state = 'conflict';
+		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
 	});
 });

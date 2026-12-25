@@ -241,6 +241,11 @@ pub struct StackedDeliveryConfig {
     pub retarget_base: bool,
     #[serde(default = "default_push_mode")]
     pub push_mode: String,
+    /// When `true`, after a Git-clean restack of a stacked child PR onto an updated or merged
+    /// parent, automatically run local `test_review` on the child (catching semantic breakages
+    /// like renamed helpers even without remote CI, and routing failures back to `implement` — Track 2C).
+    #[serde(default)]
+    pub verify_after_restack: bool,
 }
 
 impl Default for StackedDeliveryConfig {
@@ -250,6 +255,7 @@ impl Default for StackedDeliveryConfig {
             restack_timing: RestackTiming::OnParentMerge,
             retarget_base: true,
             push_mode: default_push_mode(),
+            verify_after_restack: false,
         }
     }
 }
@@ -617,6 +623,10 @@ pub struct Run {
     /// Per-repository `DeliveryMode` decisions resolved and pinned immutably at Run start (Track 2B).
     #[serde(default)]
     pub pinned_delivery_modes: BTreeMap<String, DeliveryMode>,
+    /// Opt-in Auto-Merge Stack When Green flag (default `false`; strictly parent->child, head-SHA pinned,
+    /// immediately paused on conflict, review comment, CI failure, or Human Takeover — Track 2C).
+    #[serde(default)]
+    pub auto_merge_when_green: bool,
     /// Harness profile pinned to this workflow instance (Run) at instantiation.
     #[serde(default = "default_run_harness_id")]
     pub harness_id: String,

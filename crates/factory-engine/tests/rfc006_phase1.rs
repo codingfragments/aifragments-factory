@@ -688,6 +688,7 @@ stages:
             requirement_id: "req-cas-5".into(),
             workflow_id: "enqueue-test-v2".into(),
             workflow_yaml: ENQUEUE_WORKFLOW_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,

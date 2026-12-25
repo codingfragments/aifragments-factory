@@ -447,3 +447,300 @@ export function isConfirmingMergeStillValid(
 		row.pr.base_branch === confirming.baseBranch
 	);
 }
+
+// ---- Track 2C: Stack Merge Queue / Inbox & Mid-Run Stack Promotion ----
+
+export interface StackMergeQueueGroup {
+	runId: string;
+	runTitle: string;
+	runStatus: RunStatus;
+	projectId: string;
+	projectName: string;
+	planVersion: number;
+	autoMergeEnabled: boolean;
+	isStacked: boolean;
+	hasConflict: boolean;
+	pauseReason: string | null;
+	openCount: number;
+	mergedCount: number;
+	totalCount: number;
+	/** Ordered parent→child active-Plan remote PR rows for this Run. */
+	rows: PrRegistryRow[];
+	/** Earliest head-of-stack PR currently eligible for 1-click `Merge Next`. */
+	nextMergeableRow: PrRegistryRow | null;
+}
+
+/**
+ * Deterministic Kahn topological ordering over Changes breaking ties by declaration/creation index
+ * (exact TypeScript mirror of `factory_engine::plan_v2::topological_changes_order` — Track 2C Pass 2 P1 #5).
+ */
+function topologicalOrderChanges<T extends { id: string; slug: string; depends_on: string[] }>(
+	changes: T[]
+): T[] {
+	const n = changes.length;
+	const idxBySlug = new Map<string, number>();
+	const idxById = new Map<string, number>();
+	for (let i = 0; i < n; i++) {
+		idxBySlug.set(changes[i].slug, i);
+		idxById.set(changes[i].id, i);
+	}
+	const indeg = new Array<number>(n).fill(0);
+	const adj: number[][] = Array.from({ length: n }, () => []);
+	for (let i = 0; i < n; i++) {
+		const seen = new Set<number>();
+		for (const dep of changes[i].depends_on) {
+			const d = idxBySlug.get(dep) ?? idxById.get(dep);
+			if (d !== undefined && d !== i && !seen.has(d)) {
+				seen.add(d);
+				adj[d].push(i);
+				indeg[i]++;
+			}
+		}
+	}
+	const ready: number[] = [];
+	for (let i = 0; i < n; i++) {
+		if (indeg[i] === 0) ready.push(i);
+	}
+	const out: T[] = [];
+	const visited = new Set<number>();
+	while (ready.length > 0) {
+		ready.sort((a, b) => a - b);
+		const u = ready.shift()!;
+		visited.add(u);
+		out.push(changes[u]);
+		for (const v of adj[u]) {
+			indeg[v]--;
+			if (indeg[v] === 0) ready.push(v);
+		}
+	}
+	for (let i = 0; i < n; i++) {
+		if (!visited.has(i)) out.push(changes[i]);
+	}
+	return out;
+}
+
+/**
+ * Group active-Plan remote PRs by Run into ordered parent→child Stack Merge Queues (Track 2C).
+ * Mirrors the Rust coordinator's exact Change-level topological ordering (`topologicalOrderChanges`
+ * -> `merge_order` -> `repo_slug` -> `pr.id`), earlier-unmerged-Change guard, and plan-wide
+ * review/CI/conflict/gate/takeover pause semantics!
+ */
+export function buildStackMergeQueues(
+	snapshot: FactorySnapshot,
+	projectId = 'all'
+): StackMergeQueueGroup[] {
+	const allRows = buildPrRegistryRows(snapshot).filter(
+		(r) =>
+			r.isActivePlan &&
+			r.pr.delivery_mode === 'remote_pr' &&
+			(projectId === 'all' || r.projectId === projectId)
+	);
+	const byRun = new Map<string, PrRegistryRow[]>();
+	for (const r of allRows) {
+		const list = byRun.get(r.pr.run_id) ?? [];
+		list.push(r);
+		byRun.set(r.pr.run_id, list);
+	}
+
+	const runById = new Map(snapshot.runs.map((r) => [r.id, r]));
+	const pendingGatesByRun = new Set(
+		snapshot.gates.filter((g) => g.status === 'pending').map((g) => g.run_id)
+	);
+
+	const queues: StackMergeQueueGroup[] = [];
+	for (const [runId, rawRows] of byRun) {
+		const openCount = rawRows.filter(
+			(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
+		).length;
+		if (openCount === 0) continue;
+
+		// Exact coordinator parity: sort by topological Change order -> merge_order -> repo_slug -> id!
+		const activePlan = (snapshot.plans ?? []).find(
+			(p) => p.run_id === runId && p.status === 'active'
+		);
+		const planChangesRaw = (snapshot.changes ?? [])
+			.filter((c) => c.run_id === runId && (!activePlan || c.plan_id === activePlan.id))
+			.slice()
+			.sort((a, b) => a.created_at_ms - b.created_at_ms || a.id.localeCompare(b.id));
+		const topoChanges = topologicalOrderChanges(planChangesRaw);
+		const changeRank = new Map<string, number>(topoChanges.map((c, idx) => [c.id, idx]));
+
+		const ordered = rawRows.slice().sort((a, b) => {
+			const ra = changeRank.get(a.pr.change_id) ?? Number.MAX_SAFE_INTEGER;
+			const rb = changeRank.get(b.pr.change_id) ?? Number.MAX_SAFE_INTEGER;
+			if (ra !== rb) return ra - rb;
+			if (a.pr.merge_order !== b.pr.merge_order) return a.pr.merge_order - b.pr.merge_order;
+			if (a.pr.repo_slug !== b.pr.repo_slug) return a.pr.repo_slug < b.pr.repo_slug ? -1 : 1;
+			return a.pr.id < b.pr.id ? -1 : a.pr.id > b.pr.id ? 1 : 0;
+		});
+
+		const run = runById.get(runId);
+		const first = ordered[0];
+		const hasConflict = ordered.some((r) => r.pr.restack_state === 'conflict');
+		const hasPendingGate = pendingGatesByRun.has(runId);
+		const hasStackReviewOrCiBlocker =
+			ordered.some(
+				(r) =>
+					r.pr.state !== 'merged' &&
+					r.pr.state !== 'closed_without_merge' &&
+					(r.pr.state === 'checks_failed' ||
+						r.pr.state === 'changes_requested' ||
+						(r.pr.checks_summary?.failed ?? 0) > 0)
+			) ||
+			snapshot.stage_attempts.some((a) => {
+				if (
+					a.run_id !== runId ||
+					(a.status !== 'queued' &&
+						a.status !== 'running' &&
+						a.status !== 'waiting_for_human')
+				) {
+					return false;
+				}
+				const raw = a.transition_reason ?? '';
+				const norm = raw.startsWith('sensor:') ? raw.slice('sensor:'.length) : raw;
+				return (
+					norm === 'review_comment' ||
+					norm === 'changes_requested' ||
+					norm === 'ci_failed'
+				);
+			});
+		const isStacked =
+			ordered.length > 1 || ordered.some((r) => r.parentPrId !== null || r.stackDepth > 0);
+		// Track 2C P1 #5 & #6: Strict queue-head-only ordering + earlier-unmerged-Change guard!
+		const headOpen =
+			ordered.find(
+				(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
+			) ?? null;
+		const headRank = headOpen
+			? (changeRank.get(headOpen.pr.change_id) ?? Number.MAX_SAFE_INTEGER)
+			: Number.MAX_SAFE_INTEGER;
+		const hasEarlierUnmergedChange = topoChanges.some(
+			(c, i) =>
+				i < headRank &&
+				c.status !== 'merged' &&
+				c.status !== 'superseded' &&
+				c.status !== 'cancelled'
+		);
+
+		let pauseReason: string | null = null;
+		let planWideBlocked = false;
+		if (run?.status === 'paused_for_takeover') {
+			pauseReason = 'Paused for Human Takeover';
+			planWideBlocked = true;
+		} else if (hasConflict) {
+			pauseReason = 'Paused on restack merge conflict';
+			planWideBlocked = true;
+		} else if (hasPendingGate) {
+			pauseReason = 'Waiting on pending human gate';
+			planWideBlocked = true;
+		} else if (run?.status === 'needs_intervention' || run?.status === 'paused') {
+			pauseReason = 'Run requires operator intervention';
+			planWideBlocked = true;
+		} else if (hasStackReviewOrCiBlocker) {
+			pauseReason = 'Paused: review feedback or failing CI in stack';
+			planWideBlocked = true;
+		} else if (hasEarlierUnmergedChange) {
+			pauseReason = 'Waiting for earlier Change in plan to finish';
+			planWideBlocked = true;
+		}
+
+		const nextMergeableRow =
+			!planWideBlocked && headOpen && headOpen.canActiveMerge ? headOpen : null;
+		if (!pauseReason && !nextMergeableRow) {
+			pauseReason = headOpen?.activeMergeBlockedReason ?? 'Waiting for head PR checks/review';
+		}
+
+		queues.push({
+			runId,
+			runTitle: first.runTitle,
+			runStatus: first.runStatus,
+			projectId: first.projectId,
+			projectName: first.projectName,
+			planVersion: first.planVersion,
+			autoMergeEnabled: run?.auto_merge_when_green ?? false,
+			isStacked,
+			hasConflict,
+			pauseReason,
+			openCount,
+			mergedCount: ordered.filter((r) => r.pr.state === 'merged').length,
+			totalCount: ordered.length,
+			rows: ordered,
+			nextMergeableRow
+		});
+	}
+
+	// Prioritize stacks with a mergeable head PR first, then multi-PR stacks, then project/title
+	queues.sort((a, b) => {
+		const aReady = a.nextMergeableRow ? 0 : 1;
+		const bReady = b.nextMergeableRow ? 0 : 1;
+		if (aReady !== bReady) return aReady - bReady;
+		if (a.isStacked !== b.isStacked) return a.isStacked ? -1 : 1;
+		return a.runTitle.localeCompare(b.runTitle);
+	});
+	return queues;
+}
+
+/**
+ * Exact client mirror of `promote_active_plan_to_stacked_atomic` eligibility (Track 2C):
+ * returns `true` when the Run is parked in `pr_review_wait` with a verified head SHA and has at
+ * least one `queued` successor Change ready to stack right now.
+ */
+export function canPromoteRunToStacked(
+	snapshot: FactorySnapshot,
+	runId: string
+): { eligible: boolean; queuedCount: number } {
+	const run = snapshot.runs.find((r) => r.id === runId);
+	if (!run) return { eligible: false, queuedCount: 0 };
+	if (
+		run.status === 'paused_for_takeover' ||
+		run.status === 'needs_intervention' ||
+		run.status === 'paused' ||
+		run.status === 'completed' ||
+		run.status === 'failed' ||
+		run.status === 'cancelled'
+	) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	if (snapshot.gates.some((g) => g.run_id === runId && g.status === 'pending')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	if (
+		snapshot.stage_attempts.some(
+			(a) => a.run_id === runId && a.status === 'paused_for_takeover'
+		)
+	) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const activePlan = (snapshot.plans ?? []).find(
+		(p) => p.run_id === runId && p.status === 'active'
+	);
+	if (!activePlan) return { eligible: false, queuedCount: 0 };
+
+	const planChanges = (snapshot.changes ?? []).filter(
+		(c) => c.run_id === runId && c.plan_id === activePlan.id
+	);
+	if (planChanges.some((c) => c.status === 'paused_for_takeover')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const planPrs = (snapshot.change_repo_prs ?? []).filter(
+		(p) => p.run_id === runId && p.plan_id === activePlan.id
+	);
+	if (planPrs.some((p) => p.restack_state === 'conflict')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const hasWaitingPredecessor = planChanges.some(
+		(c) =>
+			c.status === 'waiting_for_external' &&
+			c.target_repos.length > 0 &&
+			c.target_repos.every((rid) =>
+				planPrs.some(
+					(p) =>
+						p.change_id === c.id &&
+						p.repo_id === rid &&
+						Boolean(p.expected_head_sha?.trim())
+				)
+			)
+	);
+	const queuedCount = planChanges.filter((c) => c.status === 'queued').length;
+	return { eligible: hasWaitingPredecessor && queuedCount > 0, queuedCount };
+}

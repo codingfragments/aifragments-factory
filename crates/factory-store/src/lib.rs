@@ -207,6 +207,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0017_track2b_workflow_params_and_local_delivery.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 18,
+        sql: include_str!("../migrations/0018_track2c_run_auto_merge.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -3349,16 +3354,17 @@ impl FactoryStore {
         self.conn.execute(
             "INSERT INTO runs (
                 id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
-                harness_id, node_id, node_group_id, status, current_stage,
+                auto_merge_when_green, harness_id, node_id, node_group_id, status, current_stage,
                 intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                 created_at_ms, updated_at_ms
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
                workflow_params_json = excluded.workflow_params_json,
                pinned_delivery_modes_json = excluded.pinned_delivery_modes_json,
+               auto_merge_when_green = excluded.auto_merge_when_green,
                harness_id = excluded.harness_id,
                node_id = excluded.node_id,
                node_group_id = excluded.node_group_id,
@@ -3378,6 +3384,7 @@ impl FactoryStore {
                 run.workflow_yaml,
                 workflow_params_json,
                 pinned_delivery_modes_json,
+                i64::from(run.auto_merge_when_green),
                 run.harness_id,
                 run.node_id.as_str(),
                 run.node_group_id,
@@ -3394,6 +3401,34 @@ impl FactoryStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically toggle a Run's opt-in `auto_merge_when_green` flag (Track 2C).
+    pub fn update_run_auto_merge(
+        &self,
+        run_id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> StoreResult<Run> {
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE runs SET auto_merge_when_green = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![i64::from(enabled), now_ms, run_id],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                });
+            }
+            self.list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })
+        })
     }
 
     /// Atomically archive or unarchive a Run inside a `BEGIN IMMEDIATE` transaction (PR 3 / #28).
@@ -3440,7 +3475,7 @@ impl FactoryStore {
             }
             let run = tx.query_row(
                 "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
-                        harness_id, node_id, node_group_id, status, current_stage,
+                        auto_merge_when_green, harness_id, node_id, node_group_id, status, current_stage,
                         intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                         created_at_ms, updated_at_ms
                  FROM runs WHERE id = ?1",
@@ -3448,58 +3483,66 @@ impl FactoryStore {
                 |row| {
                     let wf_params_s: String = row.get(4)?;
                     let pinned_del_s: String = row.get(5)?;
-                    let node_s: String = row.get(7)?;
-                    let node_group_id: Option<String> = row.get(8)?;
-                    let status_s: String = row.get(9)?;
-                    let intervention_reason: Option<String> = row.get(11)?;
-                    let workspace_s: String = row.get(12)?;
-                    let materialized_i: i64 = row.get(13)?;
-                    let pr_set_s: String = row.get(14)?;
-                    let archived_at_ms: Option<i64> = row.get(15)?;
-                    let parent_run_id: Option<String> = row.get(16)?;
+                    let auto_merge_i: i64 = row.get(6)?;
+                    let node_s: String = row.get(8)?;
+                    let node_group_id: Option<String> = row.get(9)?;
+                    let status_s: String = row.get(10)?;
+                    let intervention_reason: Option<String> = row.get(12)?;
+                    let workspace_s: String = row.get(13)?;
+                    let materialized_i: i64 = row.get(14)?;
+                    let pr_set_s: String = row.get(15)?;
+                    let archived_at_ms: Option<i64> = row.get(16)?;
+                    let parent_run_id: Option<String> = row.get(17)?;
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        wf_params_s,
-                        pinned_del_s,
-                        row.get::<_, String>(6)?,
-                        node_s,
-                        node_group_id,
-                        status_s,
-                        row.get::<_, String>(10)?,
-                        intervention_reason,
-                        workspace_s,
-                        materialized_i,
-                        pr_set_s,
-                        archived_at_ms,
-                        parent_run_id,
-                        row.get::<_, i64>(17)?,
-                        row.get::<_, i64>(18)?,
+                        (
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            wf_params_s,
+                            pinned_del_s,
+                            auto_merge_i != 0,
+                        ),
+                        (
+                            row.get::<_, String>(7)?,
+                            node_s,
+                            node_group_id,
+                            status_s,
+                            row.get::<_, String>(11)?,
+                            intervention_reason,
+                            workspace_s,
+                            materialized_i,
+                            pr_set_s,
+                            archived_at_ms,
+                            parent_run_id,
+                            row.get::<_, i64>(18)?,
+                            row.get::<_, i64>(19)?,
+                        ),
                     ))
                 },
             )?;
+            let (p1, p2) = run;
             Ok(RunArchiveOutcome::Updated(Box::new(Run {
-                id: run.0,
-                requirement_id: run.1,
-                workflow_id: run.2,
-                workflow_yaml: run.3,
-                workflow_params: serde_json::from_str(&run.4)?,
-                pinned_delivery_modes: serde_json::from_str(&run.5)?,
-                harness_id: run.6,
-                node_id: NodeId(run.7),
-                node_group_id: run.8,
-                status: decode_enum("runs.status", &run.9)?,
-                current_stage: run.10,
-                intervention_reason: run.11,
-                workspace: serde_json::from_str(&run.12)?,
-                workspace_materialized: run.13 != 0,
-                pr_set: serde_json::from_str(&run.14)?,
-                archived_at_ms: run.15,
-                parent_run_id: run.16,
-                created_at_ms: run.17,
-                updated_at_ms: run.18,
+                id: p1.0,
+                requirement_id: p1.1,
+                workflow_id: p1.2,
+                workflow_yaml: p1.3,
+                workflow_params: serde_json::from_str(&p1.4)?,
+                pinned_delivery_modes: serde_json::from_str(&p1.5)?,
+                auto_merge_when_green: p1.6,
+                harness_id: p2.0,
+                node_id: NodeId(p2.1),
+                node_group_id: p2.2,
+                status: decode_enum("runs.status", &p2.3)?,
+                current_stage: p2.4,
+                intervention_reason: p2.5,
+                workspace: serde_json::from_str(&p2.6)?,
+                workspace_materialized: p2.7 != 0,
+                pr_set: serde_json::from_str(&p2.8)?,
+                archived_at_ms: p2.9,
+                parent_run_id: p2.10,
+                created_at_ms: p2.11,
+                updated_at_ms: p2.12,
             })))
         })
     }
@@ -4657,7 +4700,7 @@ impl FactoryStore {
     pub fn list_runs(&self) -> StoreResult<Vec<Run>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
-                    harness_id, node_id, node_group_id, status, current_stage,
+                    auto_merge_when_green, harness_id, node_id, node_group_id, status, current_stage,
                     intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
                     created_at_ms, updated_at_ms
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
@@ -4667,15 +4710,16 @@ impl FactoryStore {
         while let Some(row) = rows.next()? {
             let workflow_params_s: String = row.get(4)?;
             let pinned_del_s: String = row.get(5)?;
-            let node_s: String = row.get(7)?;
-            let node_group_id: Option<String> = row.get(8)?;
-            let status_s: String = row.get(9)?;
-            let intervention_reason: Option<String> = row.get(11)?;
-            let workspace_s: String = row.get(12)?;
-            let materialized_i: i64 = row.get(13)?;
-            let pr_set_s: String = row.get(14)?;
-            let archived_at_ms: Option<i64> = row.get(15)?;
-            let parent_run_id: Option<String> = row.get(16)?;
+            let auto_merge_i: i64 = row.get(6)?;
+            let node_s: String = row.get(8)?;
+            let node_group_id: Option<String> = row.get(9)?;
+            let status_s: String = row.get(10)?;
+            let intervention_reason: Option<String> = row.get(12)?;
+            let workspace_s: String = row.get(13)?;
+            let materialized_i: i64 = row.get(14)?;
+            let pr_set_s: String = row.get(15)?;
+            let archived_at_ms: Option<i64> = row.get(16)?;
+            let parent_run_id: Option<String> = row.get(17)?;
             out.push(Run {
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
@@ -4683,19 +4727,20 @@ impl FactoryStore {
                 workflow_yaml: row.get(3)?,
                 workflow_params: serde_json::from_str(&workflow_params_s)?,
                 pinned_delivery_modes: serde_json::from_str(&pinned_del_s)?,
-                harness_id: row.get(6)?,
+                auto_merge_when_green: auto_merge_i != 0,
+                harness_id: row.get(7)?,
                 node_id: NodeId(node_s),
                 node_group_id,
                 status: decode_enum("runs.status", &status_s)?,
-                current_stage: row.get(10)?,
+                current_stage: row.get(11)?,
                 intervention_reason,
                 workspace: serde_json::from_str(&workspace_s)?,
                 workspace_materialized: materialized_i != 0,
                 pr_set: serde_json::from_str(&pr_set_s)?,
                 archived_at_ms,
                 parent_run_id,
-                created_at_ms: row.get(17)?,
-                updated_at_ms: row.get(18)?,
+                created_at_ms: row.get(18)?,
+                updated_at_ms: row.get(19)?,
             });
         }
         Ok(out)
@@ -5687,8 +5732,8 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, auto_merge_when_green, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -5696,6 +5741,7 @@ impl FactoryStore {
                     run.workflow_yaml,
                     run_wf_params,
                     run_pinned_del,
+                    i64::from(run.auto_merge_when_green),
                     run.harness_id,
                     run.node_id.as_str(),
                     run.node_group_id,
@@ -8128,6 +8174,7 @@ mod tests {
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,
@@ -8826,6 +8873,7 @@ mod tests {
             requirement_id: "req-m2-ssh".into(),
             workflow_id: "default-sdlc-v1".into(),
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,
@@ -9720,6 +9768,7 @@ mod tests {
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
             workflow_yaml: "id: wf\nversion: 2\nworkflow_family: test\nstages: []\n".into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,

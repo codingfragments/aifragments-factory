@@ -209,6 +209,34 @@ impl FactoryClient {
         Self::decode_json(resp).await
     }
 
+    pub async fn promote_run_to_stacked(
+        &self,
+        run_id: &str,
+    ) -> CliResult<PromoteRunToStackedResponse> {
+        Self::check_id(run_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "runs", run_id, "stack-next"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn update_run_auto_merge(
+        &self,
+        run_id: &str,
+        enabled: bool,
+    ) -> CliResult<UpdateRunAutoMergeResponse> {
+        Self::check_id(run_id)?;
+        let resp = self
+            .http
+            .put(self.endpoint(&["api", "runs", run_id, "auto-merge"])?)
+            .json(&UpdateRunAutoMergeRequest { enabled })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
     pub async fn steer_stage(
         &self,
         attempt_id: &str,

@@ -51,6 +51,25 @@ parameters:
     label: Skip Plan Sign-Off gate
     description: When true, starts Change execution immediately after plan generation without waiting for human sign-off.
     default: false
+  restack_timing:
+    type: enum
+    label: Stacked Restack Timing
+    description: Rebase child PRs only after parent merges, or eagerly whenever a parent PR pushes a review fix.
+    options: [on_parent_merge, eager]
+    default: on_parent_merge
+    binds: restack_timing
+  verify_after_restack:
+    type: bool
+    label: Re-verify child PR locally after clean restack
+    description: Run local test_review on a stacked child PR after a Git-clean rebase to catch semantic breakages even without remote CI.
+    default: false
+    binds: verify_after_restack
+  auto_merge_when_green:
+    type: bool
+    label: Auto-merge stack when green
+    description: Opt-in parent->child auto-merge once CI checks and approval policy pass; pauses immediately on conflict, review comment, or Human Takeover.
+    default: false
+    binds: auto_merge_when_green
 presets:
   wait-per-pr:
     label: Conservative (Wait for Merge)
@@ -58,12 +77,18 @@ presets:
     values:
       branch_strategy: rebase_on_main
       auto_push_pr: false
+      restack_timing: on_parent_merge
+      verify_after_restack: false
+      auto_merge_when_green: false
   autopush-stacked:
     label: Autopush & Stack Changes
-    description: Skip pre-PR signoff and immediately stack Change N+1 on top of Change N after push_pr.
+    description: Skip pre-PR signoff, stack Change N+1 immediately after push_pr, eagerly restack children on review fixes, and re-verify locally after restack.
     values:
       branch_strategy: stacked
       auto_push_pr: true
+      restack_timing: eager
+      verify_after_restack: true
+      auto_merge_when_green: false
   local-merge:
     label: Local Only (Merge to Default Branch)
     description: Run locally without GitHub and merge verified Changes straight into the local default branch.
@@ -344,6 +369,12 @@ parameters:
     options: [squash, merge, rebase]
     default: squash
     binds: merge_mode
+  auto_merge_when_green:
+    type: bool
+    label: Auto-merge when green
+    description: Opt-in automatic merge once CI checks and approval policy pass (pauses on review comment, failure, or Human Takeover).
+    default: false
+    binds: auto_merge_when_green
 presets:
   remote-pr:
     label: Remote PR (Standard)
@@ -2285,6 +2316,33 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         }
     }
 
+    // Track 2C Pass 4 P1 #2: Reject `verify_after_restack: true` when no change-scoped
+    // `test_review` harness stage exists so custom workflows can never trap a Change in an
+    // unsatisfiable `control/post_restack_verify` obligation!
+    if spec.delivery.stacked.verify_after_restack {
+        let has_change_test_review = spec
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::ChangeLoop)
+            .map(|loop_s| {
+                loop_s
+                    .stages
+                    .iter()
+                    .any(|st| st.id == "test_review" && st.kind == StageKind::Harness)
+            })
+            .unwrap_or_else(|| {
+                spec.stages
+                    .iter()
+                    .any(|st| st.id == "test_review" && st.kind == StageKind::Harness)
+            });
+        if !has_change_test_review {
+            return Err(EngineError::InvalidWorkflow {
+                workflow_id: spec.id.clone(),
+                reason: "`delivery.stacked.verify_after_restack: true` requires a change-scoped `test_review` harness stage".into(),
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -2738,6 +2796,8 @@ const VALID_PARAM_BINDINGS: &[&str] = &[
     "delivery_mode",
     "auto_merge_when_green",
     "start_next_after",
+    "restack_timing",
+    "verify_after_restack",
 ];
 
 fn is_valid_param_key(key: &str) -> bool {
@@ -2900,15 +2960,38 @@ fn validate_param_binding_compatibility(
     bind: &str,
 ) -> EngineResult<()> {
     match bind {
-        "auto_merge_when_green" => {
+        "auto_merge_when_green" | "verify_after_restack" => {
             if pspec.param_type != WorkflowParamType::Bool {
                 return Err(EngineError::InvalidWorkflow {
                     workflow_id: workflow_id.into(),
                     reason: format!(
-                        "parameter `{key}` bound to `auto_merge_when_green` must have type `bool` (got `{:?}`)",
+                        "parameter `{key}` bound to `{bind}` must have type `bool` (got `{:?}`)",
                         pspec.param_type
                     ),
                 });
+            }
+        }
+        "restack_timing" => {
+            if !matches!(
+                pspec.param_type,
+                WorkflowParamType::Enum | WorkflowParamType::String
+            ) {
+                return Err(EngineError::InvalidWorkflow {
+                    workflow_id: workflow_id.into(),
+                    reason: format!(
+                        "parameter `{key}` bound to `restack_timing` must be enum/string"
+                    ),
+                });
+            }
+            for opt in &pspec.options {
+                if serde_json::from_str::<RestackTiming>(&format!("\"{opt}\"")).is_err() {
+                    return Err(EngineError::InvalidWorkflow {
+                        workflow_id: workflow_id.into(),
+                        reason: format!(
+                            "parameter `{key}` option `{opt}` is not a valid `restack_timing`"
+                        ),
+                    });
+                }
             }
         }
         "branch_strategy" => {
@@ -3327,6 +3410,21 @@ pub fn compile_workflow_with_params(
                 if let WorkflowParamValue::Bool(b) = val {
                     compiled.delivery.auto_merge_when_green = *b;
                 }
+            }
+            "verify_after_restack" => {
+                if let WorkflowParamValue::Bool(b) = val {
+                    compiled.delivery.stacked.verify_after_restack = *b;
+                }
+            }
+            "restack_timing" => {
+                let lit = val.display_literal();
+                compiled.delivery.stacked.restack_timing =
+                    serde_json::from_str(&format!("\"{lit}\"")).map_err(|_| {
+                        EngineError::InvalidWorkflow {
+                            workflow_id: base.id.clone(),
+                            reason: format!("invalid restack_timing value `{lit}`"),
+                        }
+                    })?;
             }
             "start_next_after" => {
                 compiled.delivery.stacked.start_next_after = val.display_literal();

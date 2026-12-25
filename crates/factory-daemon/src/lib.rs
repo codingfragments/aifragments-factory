@@ -873,6 +873,7 @@ mod tests {
             requirement_id: "req-1".into(),
             workflow_id: "strict-wf-v2".into(),
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,
@@ -9289,6 +9290,8 @@ stages:
         {
             let s = state.store.lock().unwrap();
             let mut ch = hg_ch.clone();
+            ch.status = ChangeStatus::WaitingForExternal;
+            ch.current_stage = Some("pr_wait".into());
             ch.target_repos = vec![repo_b_id.clone()];
             ch.workspace = RequirementWorkspace::new(
                 wt_hg.to_string_lossy(),
@@ -9302,6 +9305,11 @@ stages:
             )
             .unwrap();
             s.upsert_change(&ch).unwrap();
+            for mut att in s.list_stage_attempts(Some(&hg_start.run_id)).unwrap() {
+                att.status = StageAttemptStatus::Succeeded;
+                att.ended_at_ms = Some(now);
+                s.upsert_stage_attempt(&att).unwrap();
+            }
             s.upsert_change_repo_pr(&ChangeRepoPr {
                 id: "pr-hg-b".into(),
                 run_id: hg_start.run_id.clone(),
@@ -10629,6 +10637,7 @@ if (req.method === 'pr.poll') {{
                 requirement_id: "req-race".into(),
                 workflow_id: "default-sdlc-v1".into(),
                 workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+                auto_merge_when_green: false,
                 harness_id: DEFAULT_HARNESS_ID.into(),
                 node_id: NodeId::local(),
                 node_group_id: None,
@@ -12858,6 +12867,7 @@ stages:
                     requirement_id: req_m_id.into(),
                     workflow_id: "two-repo-merge-v2".into(),
                     workflow_yaml: merge_wf.into(),
+                    auto_merge_when_green: false,
                     harness_id: DEFAULT_HARNESS_ID.into(),
                     node_id: NodeId::local(),
                     node_group_id: None,

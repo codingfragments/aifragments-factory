@@ -16,6 +16,11 @@ workflow_params: { [key in string]?: WorkflowParamValue },
  */
 pinned_delivery_modes: { [key in string]?: DeliveryMode }, 
 /**
+ * Opt-in Auto-Merge Stack When Green flag (default `false`; strictly parent->child, head-SHA pinned,
+ * immediately paused on conflict, review comment, CI failure, or Human Takeover — Track 2C).
+ */
+auto_merge_when_green: boolean, 
+/**
  * Harness profile pinned to this workflow instance (Run) at instantiation.
  */
 harness_id: string, 

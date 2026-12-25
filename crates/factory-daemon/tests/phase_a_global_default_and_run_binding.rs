@@ -717,6 +717,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             requirement_id: "req-ghost".into(),
             workflow_id: "bugfix-fast-v2".into(),
             workflow_yaml: factory_engine::BUGFIX_FAST_V2_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: "deleted-harness".into(),
             node_id: NodeId::local(),
             node_group_id: None,

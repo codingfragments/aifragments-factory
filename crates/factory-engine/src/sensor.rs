@@ -772,7 +772,16 @@ pub fn evaluate_poll_batch_in_store_on_node(
         && transition_declared("ci_failed")
     {
         Some("ci_failed")
-    } else if all_required_prs_present && transition_declared("approved_and_green") {
+    } else if all_required_prs_present
+        && transition_declared("approved_and_green")
+        // Track 2C P1 #5 & Pass 2 P0 #1: Suppress ordinary `approved_and_green -> merge` whenever
+        // EITHER opt-in `run.auto_merge_when_green` is enabled (coordinator owns ordered stack merge)
+        // OR a durable `control/post_restack_verify` obligation is still pending for this Change!
+        // Higher-priority events (`PrMerged`, `PrClosedWithoutMerge`, `PrChangesRequested`,
+        // `PrReviewComment`, `PrChecksFailed`) STILL fire immediately above!
+        && !run.auto_merge_when_green
+        && !s.has_pending_post_restack_verify(run_id, change_id)?
+    {
         // P1 #7: Require authoritative LIVE base + LIVE head + verified approval/green status AND a
         // matching fresh `PrApprovedAndGreen` event for every unmerged PR (never fall back to stored base)!
         let unmerged_prs: Vec<&ChangeRepoPr> = change_prs
@@ -919,6 +928,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             Some(change_id),
             Some(transition_key),
             Some(StageVerdict::Pass),
+            attempt.transition_reason.as_deref(),
         ) {
             match target {
                 V2TransitionTarget::Stage(next_stage_id) => {

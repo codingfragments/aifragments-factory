@@ -150,6 +150,8 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
         .route("/api/runs/{run_id}/archive", post(post_archive_run))
         .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
+        .route("/api/runs/{run_id}/stack-next", post(post_stack_next_run))
+        .route("/api/runs/{run_id}/auto-merge", put(put_run_auto_merge))
         .route("/api/prs", get(get_prs))
         .route("/api/prs/poll", post(post_poll_prs))
         .route("/api/prs/{id}/poll", post(post_poll_single_pr))
@@ -620,6 +622,7 @@ async fn post_launch_stage(
         requirement_id: req_id,
         workflow_id: "default-sdlc-v1".into(),
         workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+        auto_merge_when_green: false,
         harness_id: resolved_harness_profile.id.clone(),
         node_id: NodeId::local(),
         node_group_id: None,
@@ -3447,6 +3450,79 @@ async fn post_archive_requirement(
 /// Abort a Run from ANY step — including a human gate where no live Pi/mux handle exists
 /// (feedback `fb-5d70e3ee`). Stops every live harness, then atomically cancels the Run and
 /// archives its Requirement.
+/// Mid-run `"Stack Next Change Now"` promotion (`POST /api/runs/{run_id}/stack-next`, Track 2C).
+/// Upgrades active Plan `delivery_override_json` to `stacked`, promotes Queued successor Changes,
+/// records an audit comment, and immediately dispatches Change N+1.
+/// Loopback-only (`demo_mode` rejected; serialized under `state.run_lock`).
+async fn post_stack_next_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<PromoteRunToStackedResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "cannot promote stacked delivery while daemon is in demo mode".into(),
+        ));
+    }
+    validate_safe_id(&run_id, "run_id")?;
+    let run_lock = state.run_lock(&run_id)?;
+    let _guard = run_lock.lock().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let resp = state
+        .engine
+        .promote_run_to_stacked_now(&state.store, &run_id, now_ms)
+        .await?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_promoted_stacked".into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(resp))
+}
+
+/// Toggle per-Run opt-in `"Auto-Merge Stack When Green"` (`PUT /api/runs/{run_id}/auto-merge`, Track 2C).
+/// Loopback-only (`demo_mode` rejected; serialized under `state.run_lock`).
+async fn put_run_auto_merge(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    Json(req): Json<UpdateRunAutoMergeRequest>,
+) -> ApiResult<Json<UpdateRunAutoMergeResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "cannot toggle auto-merge while daemon is in demo mode".into(),
+        ));
+    }
+    validate_safe_id(&run_id, "run_id")?;
+    let run_lock = state.run_lock(&run_id)?;
+    let _guard = run_lock.lock().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let run = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.update_run_auto_merge(&run_id, req.enabled, now_ms)?
+    };
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: if req.enabled {
+            "run_auto_merge_enabled".into()
+        } else {
+            "run_auto_merge_disabled".into()
+        },
+        ts_ms: now_ms,
+    });
+    let message = if req.enabled {
+        format!(
+            "Auto-Merge Stack When Green enabled for `{run_id}` (parent->child order; pauses on conflict, review, CI failure, or Human Takeover)."
+        )
+    } else {
+        format!("Auto-Merge Stack When Green disabled for `{run_id}`.")
+    };
+    Ok(Json(UpdateRunAutoMergeResponse {
+        ok: true,
+        run,
+        message,
+    }))
+}
+
 /// Archive or restore a finished (terminal) Run in the Board DONE column (`POST /api/runs/{run_id}/archive`, PR 3 / #28).
 /// Loopback-only (scoped tokens receive `403 Forbidden`).
 async fn post_archive_run(

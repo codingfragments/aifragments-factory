@@ -561,6 +561,36 @@ pub fn analyze_plan_concurrency(
     }
 }
 
+/// Return `changes` in deterministic dependency-respecting topological order (breaking ties by
+/// slice index — matching `select_ready_changes` for `ChangeExecutionMode::Sequential`, Track 2C P1 #4).
+pub fn topological_changes_order(changes: &[Change]) -> Vec<&Change> {
+    let idx_by_slug: BTreeMap<&str, usize> = changes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.slug.as_str(), i))
+        .collect();
+    let idx_by_id: BTreeMap<&str, usize> = changes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.as_str(), i))
+        .collect();
+    topological_order_by_index(changes.len(), |i| {
+        changes[i]
+            .depends_on
+            .iter()
+            .filter_map(|dep| {
+                idx_by_slug
+                    .get(dep.as_str())
+                    .or_else(|| idx_by_id.get(dep.as_str()))
+                    .copied()
+            })
+            .collect()
+    })
+    .into_iter()
+    .map(|i| &changes[i])
+    .collect()
+}
+
 /// Deterministic Kahn topological ordering breaking ties by original index `0..n` (P1 #5).
 /// When dependencies already go forward in declaration order, this returns `0..n` identically;
 /// when an earlier-declared Change depends on a later-declared one (`a depends_on [b]`), this

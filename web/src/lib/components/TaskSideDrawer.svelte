@@ -15,6 +15,7 @@
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
+	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
@@ -40,12 +41,26 @@
 	let confirmingAbort = $state(false);
 	let abortReason = $state('');
 	let abortingRun = $state(false);
+	let promotingStacked = $state(false);
 	let commentDraftByRun = $state<Record<string, string>>({});
 	let savingComment = $state(false);
 
 	const run = $derived(
 		runId ? missionStore.snapshot.runs.find((r) => r.id === runId) ?? null : null
 	);
+	const stackPromo = $derived(
+		run ? canPromoteRunToStacked(missionStore.snapshot, run.id) : { eligible: false, queuedCount: 0 }
+	);
+
+	async function handleDrawerPromoteStacked() {
+		if (!run || promotingStacked || !missionStore.canMutate) return;
+		promotingStacked = true;
+		try {
+			await missionStore.promoteRunToStacked(run.id);
+		} finally {
+			promotingStacked = false;
+		}
+	}
 	const isTerminalRun = $derived(
 		run != null && (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled')
 	);
@@ -548,6 +563,17 @@
 
 			<!-- Quick Drawer Actions -->
 			<div class="flex flex-wrap items-center gap-2 text-xs">
+				{#if stackPromo.eligible && missionStore.canMutate}
+					<button
+						type="button"
+						disabled={promotingStacked}
+						onclick={() => void handleDrawerPromoteStacked()}
+						title="Upgrade active Plan to stacked delivery mid-run and start Change N+1 immediately"
+						class="rounded-md border border-ctp-teal/60 bg-ctp-teal/18 hover:bg-ctp-teal/28 px-2.5 py-1 font-semibold text-ctp-teal cursor-pointer disabled:opacity-50"
+					>
+						{promotingStacked ? 'Stacking…' : `Stack Next Change (${stackPromo.queuedCount})`}
+					</button>
+				{/if}
 				<a
 					href="/runs/{run.id}"
 					target="_blank"

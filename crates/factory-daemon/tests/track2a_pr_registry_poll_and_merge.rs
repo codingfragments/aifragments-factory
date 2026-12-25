@@ -375,6 +375,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         requirement_id: req.id.clone(),
         workflow_id: "test-track2a-v2".into(),
         workflow_yaml: wf_yaml,
+        auto_merge_when_green: false,
         harness_id: "pi-plain".into(),
         node_id: NodeId::local(),
         node_group_id: None,

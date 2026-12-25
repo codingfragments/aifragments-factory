@@ -417,6 +417,18 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Pure local Changes complete at zero LLM token cost after `test_review`, and mixed-repo Changes (GitHub + local-only sibling repos) resolve `DeliveryMode` independently per repository.
   - On `local_merge`, if `default_branch` is checked out with uncommitted edits (or hits a merge conflict), the Coordinator fails closed into a `local_merge_gate` Human gate offering **Retry after clean**, **Keep local branch (`local_branch`)**, or **Merge into dedicated local integration branch (`factory/<slug>`)** via an isolated temp worktree — never clobbering uncommitted work.
 
+### 3.12 Stacked Development Promotion, Eager Restack & Stack Merge Queue (Track 2C)
+- **Mid-Run `"Stack Next Change Now"` Promotion:**
+  - When a Run starts in conservative `rebase_on_main` mode and Change N parks in `pr_review_wait` while Change N+1 is queued, click **Stack Next Change Now** on `/runs/[id]` or in the Board `TaskSideDrawer` (or run `POST /api/runs/{id}/stack-next` / `factory run stack-next <run_id>`).
+  - Atomically upgrades the active Plan's `delivery_override_json` to `stacked`, promotes queued successor Changes, records an audit comment, and immediately dispatches Change N+1 branched off Change N's verified head SHA (fails closed under Human Takeover, pending human gates, or restack conflicts).
+- **Eager Child Restacking & Post-Restack Local `test_review`:**
+  - Workflow parameters `restack_timing` (`on_parent_merge` default vs. `eager`, enabled on the `autopush-stacked` preset) and `verify_after_restack` (`bool`, enabled on `autopush-stacked`) keep stacked child PRs continuously synchronized when review fixes land on an open parent PR:
+    - Under `restack_timing: eager`, pushing a review fix to parent PR #2 immediately marks child PR #3 `RestackState::Pending` and rebases it onto PR #2's updated commits without waiting for PR #2 to merge.
+    - Under `verify_after_restack: true`, after any Git-clean restack (parent review fix or parent merge), the Coordinator automatically runs local `test_review` on child PR #3 so semantic breakages (such as a renamed helper in PR #2) are caught locally even without remote CI and routed cleanly through `implement → test_review → push_pr`; if local `test_review` passes, PR #3 returns straight to `pr_review_wait` without a redundant push.
+- **Ordered Stack Merge Queue & Opt-In Auto-Merge Stack When Green:**
+  - Switch `/prs` to **Stack Merge Queue** to view every open Run's active remote PRs in strict parent → child order with **1-click Merge Next** (head-SHA pinned, triggering automatic child restacks onto `main` after each merge).
+  - Enable per-Run **Auto-Merge Stack** (`default OFF`, `PUT /api/runs/{id}/auto-merge` or `factory run auto-merge <run_id> --enable|--disable`) to automatically merge head-of-stack PRs one at a time once live CI checks and `RepoApprovalPolicy` pass — pausing immediately on any merge conflict, review comment/requested change, CI failure, pending human gate, or Human Takeover.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

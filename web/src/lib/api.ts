@@ -58,6 +58,7 @@ import type {
 	PlanConcurrencyReport,
 	PollPrRequest,
 	PollPrResponse,
+	PromoteRunToStackedResponse,
 	PromoteFeedbackRequest,
 	PromoteFeedbackResponse,
 	RefreshHarnessCatalogRequest,
@@ -90,6 +91,8 @@ import type {
 	UpdateProjectHarnessRequest,
 	UpdateProjectHarnessResponse,
 	UpdateProjectRequest,
+	UpdateRunAutoMergeRequest,
+	UpdateRunAutoMergeResponse,
 	UpdateProjectResponse,
 	UpdateRepositorySettingsRequest,
 	UpdateRepositorySettingsResponse,
@@ -1108,6 +1111,36 @@ export const factoryApi = {
 			`${base}/api/prs/${encodeURIComponent(prId)}/merge`,
 			{
 				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async promoteRunToStacked(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PromoteRunToStackedResponse> {
+		return fetchJson<PromoteRunToStackedResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/stack-next`,
+			{
+				method: 'POST',
+				signal
+			}
+		);
+	},
+
+	async updateRunAutoMerge(
+		runId: string,
+		payload: UpdateRunAutoMergeRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateRunAutoMergeResponse> {
+		return fetchJson<UpdateRunAutoMergeResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/auto-merge`,
+			{
+				method: 'PUT',
 				body: JSON.stringify(payload),
 				signal
 			}

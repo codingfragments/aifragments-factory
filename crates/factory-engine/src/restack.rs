@@ -313,8 +313,10 @@ pub async fn restack_change_repo_pr(
         )));
     }
 
-    // P1 #7: Preserve recovery checkpoints (`RebasedPendingPush`, `PushedPendingRetarget`) while paused!
-    if is_takeover_active(store, run_id, change_id)? {
+    // P1 #7 & Track 2C Pass 2 P0 #2/#3: Preserve recovery checkpoints (`RebasedPendingPush`, `PushedPendingRetarget`)
+    // while paused OR while an active non-wait harness stage / Change-scoped human gate owns this child worktree!
+    let ownership_state = classify_child_worktree_ownership(store, run_id, change_id, repo_id)?;
+    if ownership_state == ChildWorktreeOwnership::Busy {
         if pr_row.restack_state == RestackState::Idle {
             pr_row.restack_state = RestackState::Pending;
             pr_row.updated_at_ms = now_ms;
@@ -325,6 +327,9 @@ pub async fn restack_change_repo_pr(
 
     // --- Recovery Path A: `RebasedPendingPush` ---
     if pr_row.restack_state == RestackState::RebasedPendingPush {
+        if ownership_state != ChildWorktreeOwnership::Free {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
         let actual_remote = fetch_remote_branch_sha(transport, wt, &pr_row.branch).await?;
         let pre_push = pr_row.pre_push_remote_sha.clone().unwrap_or_default();
         let pending_head = pr_row.pending_push_head_sha.clone().unwrap_or_default();
@@ -345,8 +350,10 @@ pub async fn restack_change_repo_pr(
         } else if (!pre_push.is_empty() && actual_remote.as_deref() == Some(pre_push.as_str()))
             || (pre_push.is_empty() && actual_remote.is_none())
         {
-            // Push never landed -> re-check takeover, then push the EXACT persisted `pending_head` SHA!
-            if is_takeover_active(store, run_id, change_id)? {
+            // Push never landed -> re-check ownership, then push the EXACT persisted `pending_head` SHA!
+            if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+                != ChildWorktreeOwnership::Free
+            {
                 return Ok(RestackOutcome::DeferredForTakeover);
             }
             git_push_exact_sha_with_lease(transport, wt, &pending_head, &pr_row.branch, &pre_push)
@@ -368,7 +375,37 @@ pub async fn restack_change_repo_pr(
 
     // --- Recovery Path B: `PushedPendingRetarget` ---
     if pr_row.restack_state == RestackState::PushedPendingRetarget {
-        if is_takeover_active(store, run_id, change_id)? {
+        if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+            != ChildWorktreeOwnership::Free
+        {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        // Track 2C Pass 2 P0 #3 & Pass 3 P1 #4: Load the EXACT crash-atomic `(base_branch, base_sha)`
+        // pinned before push! If an already-pushed checkpoint lacks a trustworthy target pin, fail
+        // closed into `NeedsIntervention` while preserving recovery evidence (NEVER silently rebase
+        // using a stale `branch_point_sha`!).
+        let Some((pinned_branch, pinned_base_oid)) =
+            load_pinned_restack_target_base(store, run_id, change_id, repo_id)?
+        else {
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Err(EngineError::InvalidState(format!(
+                "PushedPendingRetarget checkpoint for `{}` lacks durable target-base pin — escalated to NeedsIntervention",
+                pr_row.id
+            )));
+        };
+        if pinned_branch != new_base_branch {
+            pr_row.base_branch = pinned_branch.clone();
+            pr_row.branch_point_sha = Some(pinned_base_oid.clone());
+            pr_row.pre_push_remote_sha = None;
+            pr_row.pending_push_head_sha = None;
+            pr_row.restack_state = RestackState::Pending;
+            pr_row.updated_at_ms = now_ms;
+            let _ = complete_pr_and_mark_children_pending(
+                store,
+                &pr_row,
+                Some((&pinned_branch, &pinned_base_oid)),
+                now_ms,
+            )?;
             return Ok(RestackOutcome::DeferredForTakeover);
         }
         if let Some(pr_num) = pr_row.pr_number {
@@ -381,15 +418,21 @@ pub async fn restack_change_repo_pr(
                 })
                 .await?;
         }
-        let new_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
         pr_row.base_branch = new_base_branch.to_string();
-        pr_row.branch_point_sha = Some(new_base_oid);
+        pr_row.branch_point_sha = Some(pinned_base_oid.clone());
         pr_row.pre_push_remote_sha = None;
         pr_row.pending_push_head_sha = None;
         pr_row.restack_state = RestackState::Idle;
         pr_row.updated_at_ms = now_ms;
-        // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
-        complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
+        let requeued = complete_pr_and_mark_children_pending(
+            store,
+            &pr_row,
+            Some((&pinned_branch, &pinned_base_oid)),
+            now_ms,
+        )?;
+        if requeued {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
         return Ok(RestackOutcome::Completed {
             new_head_sha: pr_row.expected_head_sha.unwrap_or_default(),
         });
@@ -459,8 +502,51 @@ pub async fn restack_change_repo_pr(
     )
     .await?;
 
-    // P1 #7: Re-check takeover IMMEDIATELY before mutating `git rebase`!
-    if is_takeover_active(store, run_id, change_id)? {
+    // Pass 4 P0: Capture the CHILD BRANCH's actual pre-rebase OID (independently of whatever
+    // branch happens to be checked out!) AND any currently checked-out symbolic ref BEFORE
+    // mutating `git rebase`, then recheck ownership immediately before rebase!
+    let branch_ref = format!("refs/heads/{}", pr_row.branch);
+    let original_branch_oid = git_rev_parse(transport, wt, &branch_ref).await?;
+    let symref_out = transport
+        .exec(
+            &[
+                "git".into(),
+                "symbolic-ref".into(),
+                "--short".into(),
+                "-q".into(),
+                "HEAD".into(),
+            ],
+            Some(wt),
+            GIT_CMD_TIMEOUT,
+        )
+        .await?;
+    let original_checked_out_branch: Option<String> = if symref_out.exit_code == 0 {
+        let br = symref_out.stdout.trim();
+        if br.is_empty() {
+            return Err(EngineError::GitFailed {
+                repo: pr_row.repo_slug.clone(),
+                message: "git symbolic-ref returned exit 0 with empty branch name".into(),
+            });
+        }
+        Some(br.to_string())
+    } else if symref_out.exit_code == 1 && symref_out.stderr.trim().is_empty() {
+        // Expected detached HEAD (`symbolic-ref -q` exits 1 with empty stderr).
+        None
+    } else {
+        return Err(EngineError::GitFailed {
+            repo: pr_row.repo_slug.clone(),
+            message: format!(
+                "failed to determine checked-out branch before rebase (exit {}): {}",
+                symref_out.exit_code,
+                symref_out.stderr.trim()
+            ),
+        });
+    };
+
+    // Re-check ownership right AFTER async lookups, immediately before mutating `git rebase`!
+    if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+        == ChildWorktreeOwnership::Busy
+    {
         pr_row.restack_state = RestackState::Pending;
         pr_row.updated_at_ms = now_ms;
         persist_pr(store, &pr_row)?;
@@ -586,16 +672,95 @@ pub async fn restack_change_repo_pr(
         });
     }
 
-    // Rebase succeeded! Persist BOTH `pre_push_remote_sha` AND `pending_push_head_sha` BEFORE pushing!
+    // Track 2C Pass 3 P0 #2: Distinguish `Busy` (Human Takeover / active non-conflict work)
+    // from `SiblingConflictDetectOnly`!
+    // - Under `Busy`: ZERO further Git mutations (Human Agency Always Wins — never run `git reset`!).
+    // - Under `SiblingConflictDetectOnly`: explicitly restore `original_local_head` (failing closed
+    //   if rollback fails!) and defer with `RestackState::Pending` until sibling Repo A completes!
+    match classify_child_worktree_ownership(store, run_id, change_id, repo_id)? {
+        ChildWorktreeOwnership::Busy => {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        ChildWorktreeOwnership::SiblingConflictDetectOnly => {
+            // Restore the CHILD BRANCH to its exact pre-rebase OID (NEVER resetting it to `main`!)
+            let reset_out = transport
+                .exec(
+                    &[
+                        "git".into(),
+                        "reset".into(),
+                        "--hard".into(),
+                        original_branch_oid.clone(),
+                    ],
+                    Some(wt),
+                    GIT_CMD_TIMEOUT,
+                )
+                .await?;
+            if reset_out.exit_code != 0 {
+                return Err(EngineError::GitFailed {
+                    repo: pr_row.repo_slug.clone(),
+                    message: format!(
+                        "failed to restore child branch `{}` to pre-rebase OID `{original_branch_oid}` during sibling-conflict deferral: {}",
+                        pr_row.branch,
+                        reset_out.stderr.trim()
+                    ),
+                });
+            }
+            // Also restore the originally checked-out branch if a different branch (e.g. `main`) was checked out!
+            // Recheck ownership immediately before this second Git mutation so Human Takeover
+            // occurring during `git reset` NEVER gets followed by an automated branch switch!
+            if let Some(ref orig_br) = original_checked_out_branch
+                && orig_br != &pr_row.branch
+            {
+                if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+                    == ChildWorktreeOwnership::Busy
+                {
+                    return Ok(RestackOutcome::DeferredForTakeover);
+                }
+                let co_out = transport
+                    .exec(
+                        &["git".into(), "checkout".into(), orig_br.clone()],
+                        Some(wt),
+                        GIT_CMD_TIMEOUT,
+                    )
+                    .await?;
+                if co_out.exit_code != 0 {
+                    return Err(EngineError::GitFailed {
+                        repo: pr_row.repo_slug.clone(),
+                        message: format!(
+                            "failed to restore original checkout `{orig_br}` during sibling-conflict deferral: {}",
+                            co_out.stderr.trim()
+                        ),
+                    });
+                }
+            }
+            pr_row.restack_state = RestackState::Pending;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        ChildWorktreeOwnership::Free => {}
+    }
+
+    // Rebase succeeded! Capture exact rebased target base OID & persist BOTH `pre_push_remote_sha`,
+    // `pending_push_head_sha`, AND pinned `(new_base_branch, pinned_base_oid)` in ONE SQLite tx (P0 #3)!
+    let pinned_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
     let new_local_head = git_rev_parse(transport, wt, "HEAD").await?;
     pr_row.pre_push_remote_sha = Some(pre_push_remote.clone());
     pr_row.pending_push_head_sha = Some(new_local_head.clone());
     pr_row.restack_state = RestackState::RebasedPendingPush;
     pr_row.updated_at_ms = now_ms;
-    persist_pr(store, &pr_row)?;
+    persist_restack_checkpoint_with_target_base(
+        store,
+        &pr_row,
+        new_base_branch,
+        &pinned_base_oid,
+        now_ms,
+    )?;
 
-    // Per-operation takeover check immediately before `git push`:
-    if is_takeover_active(store, run_id, change_id)? {
+    // Per-operation ownership check immediately before `git push`:
+    if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+        != ChildWorktreeOwnership::Free
+    {
         return Ok(RestackOutcome::DeferredForTakeover);
     }
     git_push_exact_sha_with_lease(
@@ -613,8 +778,10 @@ pub async fn restack_change_repo_pr(
     pr_row.updated_at_ms = now_ms;
     persist_pr(store, &pr_row)?;
 
-    // Per-operation takeover check immediately before `pr.retarget_base`:
-    if is_takeover_active(store, run_id, change_id)? {
+    // Per-operation ownership check immediately before `pr.retarget_base`:
+    if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+        != ChildWorktreeOwnership::Free
+    {
         return Ok(RestackOutcome::DeferredForTakeover);
     }
     if let Some(pr_num) = pr_row.pr_number {
@@ -628,15 +795,21 @@ pub async fn restack_change_repo_pr(
             .await?;
     }
 
-    let new_base_oid = git_rev_parse(transport, wt, new_base_ref).await?;
     pr_row.base_branch = new_base_branch.to_string();
-    pr_row.branch_point_sha = Some(new_base_oid);
+    pr_row.branch_point_sha = Some(pinned_base_oid.clone());
     pr_row.pre_push_remote_sha = None;
     pr_row.pending_push_head_sha = None;
     pr_row.restack_state = RestackState::Idle;
     pr_row.updated_at_ms = now_ms;
-    // P0 #2: Atomically mark PR `Idle` AND immediate descendants `Pending` in ONE transaction!
-    complete_pr_and_mark_children_pending(store, &pr_row, now_ms)?;
+    let requeued = complete_pr_and_mark_children_pending(
+        store,
+        &pr_row,
+        Some((new_base_branch, &pinned_base_oid)),
+        now_ms,
+    )?;
+    if requeued {
+        return Ok(RestackOutcome::DeferredForTakeover);
+    }
 
     Ok(RestackOutcome::Completed {
         new_head_sha: new_local_head,
@@ -681,25 +854,187 @@ fn load_restack_context(
     Ok((change, pr, wt))
 }
 
-fn is_takeover_active(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildWorktreeOwnership {
+    Free,
+    SiblingConflictDetectOnly,
+    Busy,
+}
+
+fn attempt_belongs_to_sibling_conflict_chain(
+    attempts: &[StageAttempt],
+    start: &StageAttempt,
+    other_repo_id: &str,
+) -> bool {
+    let mut cur = Some(start);
+    let mut steps = 0usize;
+    while let Some(a) = cur {
+        if let Some(reason) = a.transition_reason.as_deref()
+            && let Some(bound_repo) = reason.strip_prefix("restack_conflict:")
+        {
+            return bound_repo != other_repo_id;
+        }
+        cur = a
+            .parent_attempt_id
+            .as_deref()
+            .and_then(|pid| attempts.iter().find(|x| x.id == pid));
+        steps += 1;
+        if steps > 32 {
+            break;
+        }
+    }
+    false
+}
+
+/// Guard before EVERY git mutation / push / retarget in `restack_change_repo_pr` (Track 2C Pass 2 P0 #2 & P0 #3).
+fn classify_child_worktree_ownership(
     store: &Mutex<FactoryStore>,
     run_id: &str,
     change_id: &str,
-) -> EngineResult<bool> {
+    repo_id: &str,
+) -> EngineResult<ChildWorktreeOwnership> {
     let s = store
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
-    let run_paused = s
+    let run_blocked = s
         .list_runs()?
         .into_iter()
         .find(|r| r.id == run_id)
-        .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
-    let ch_paused = s
+        .is_some_and(|r| {
+            matches!(
+                r.status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            )
+        });
+    if run_blocked {
+        return Ok(ChildWorktreeOwnership::Busy);
+    }
+    let ch_opt = s
         .list_changes(Some(run_id), None)?
         .into_iter()
-        .find(|c| c.id == change_id)
-        .is_some_and(|c| c.status == ChangeStatus::PausedForTakeover);
-    Ok(run_paused || ch_paused)
+        .find(|c| c.id == change_id);
+    if let Some(ref ch) = ch_opt
+        && matches!(
+            ch.status,
+            ChangeStatus::PausedForTakeover
+                | ChangeStatus::NeedsIntervention
+                | ChangeStatus::Merged
+                | ChangeStatus::Superseded
+                | ChangeStatus::Cancelled
+        )
+    {
+        return Ok(ChildWorktreeOwnership::Busy);
+    }
+    let run_attempts = s.list_stage_attempts(Some(run_id))?;
+    let any_attempt_takeover = run_attempts.iter().any(|a| {
+        a.status == StageAttemptStatus::PausedForTakeover
+            && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+    });
+    if any_attempt_takeover {
+        return Ok(ChildWorktreeOwnership::Busy);
+    }
+
+    let active_non_wait: Vec<&StageAttempt> = run_attempts
+        .iter()
+        .filter(|a| {
+            a.change_id.as_deref() == Some(change_id)
+                && a.stage_kind != StageKind::Wait
+                && matches!(
+                    a.status,
+                    StageAttemptStatus::Queued
+                        | StageAttemptStatus::Running
+                        | StageAttemptStatus::WaitingForHuman
+                        | StageAttemptStatus::PausedForTakeover
+                )
+        })
+        .collect();
+    let pending_change_gates: Vec<GateRecord> = s
+        .list_gates(true)?
+        .into_iter()
+        .filter(|g| {
+            g.run_id == run_id
+                && g.status == GateStatus::Pending
+                && run_attempts
+                    .iter()
+                    .any(|a| a.id == g.attempt_id && a.change_id.as_deref() == Some(change_id))
+        })
+        .collect();
+
+    if active_non_wait.is_empty() && pending_change_gates.is_empty() {
+        return Ok(ChildWorktreeOwnership::Free);
+    }
+
+    let sibling_in_conflict = s.list_change_repo_prs(Some(change_id))?.iter().any(|p| {
+        p.run_id == run_id && p.repo_id != repo_id && p.restack_state == RestackState::Conflict
+    });
+    if sibling_in_conflict {
+        let all_att_sibling = active_non_wait
+            .iter()
+            .all(|a| attempt_belongs_to_sibling_conflict_chain(&run_attempts, a, repo_id));
+        let all_gates_sibling = pending_change_gates.iter().all(|g| {
+            run_attempts
+                .iter()
+                .find(|a| a.id == g.attempt_id)
+                .is_some_and(|a| {
+                    attempt_belongs_to_sibling_conflict_chain(&run_attempts, a, repo_id)
+                })
+        });
+        if all_att_sibling && all_gates_sibling {
+            return Ok(ChildWorktreeOwnership::SiblingConflictDetectOnly);
+        }
+    }
+
+    Ok(ChildWorktreeOwnership::Busy)
+}
+
+fn persist_restack_checkpoint_with_target_base(
+    store: &Mutex<FactoryStore>,
+    pr: &ChangeRepoPr,
+    target_base_branch: &str,
+    target_base_sha: &str,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    s.persist_restack_checkpoint_atomic(pr, target_base_branch, target_base_sha, now_ms)?;
+    Ok(())
+}
+
+fn load_pinned_restack_target_base(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    change_id: &str,
+    repo_id: &str,
+) -> EngineResult<Option<(String, String)>> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let key = format!("control/restack_target_base/{repo_id}");
+    let Some(entry) = s
+        .list_task_memory_entries(run_id, Some(change_id))?
+        .into_iter()
+        .find(|e| e.mem_key == key)
+    else {
+        return Ok(None);
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&entry.content).unwrap_or(serde_json::Value::Null);
+    // Validate exact raw strings WITHOUT trimming so surrounding whitespace is strictly rejected!
+    let branch = parsed
+        .get("base_branch")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && factory_domain::is_valid_git_ref_name(s));
+    let sha = parsed
+        .get("base_sha")
+        .and_then(|v| v.as_str())
+        .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(branch.zip(sha).map(|(b, h)| (b.to_string(), h.to_string())))
 }
 
 fn persist_pr(store: &Mutex<FactoryStore>, pr: &ChangeRepoPr) -> EngineResult<()> {
@@ -735,13 +1070,50 @@ fn escalate_change_and_run(
 fn complete_pr_and_mark_children_pending(
     store: &Mutex<FactoryStore>,
     pr: &ChangeRepoPr,
+    pinned_target: Option<(&str, &str)>,
     now_ms: i64,
-) -> EngineResult<()> {
+) -> EngineResult<bool> {
     let s = store
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
-    let _ = s.complete_restack_and_mark_children_pending_atomic(pr, now_ms)?;
-    Ok(())
+    let require_verify = match s.list_runs()?.into_iter().find(|r| r.id == pr.run_id) {
+        Some(run) => match crate::workflow_v2::parse_and_validate_workflow_v2(&run.workflow_yaml) {
+            Ok(wf) => wf.delivery.stacked.verify_after_restack,
+            Err(err) => {
+                // Fail closed on empty or invalid pinned workflow rather than silently treating
+                // validation failure as `verify_after_restack = false`!
+                let reason = format!(
+                    "restack completion cannot evaluate `verify_after_restack` for change `{}`: pinned workflow invalid ({err})",
+                    pr.change_id
+                );
+                if let Some(mut ch) = s
+                    .list_changes(Some(&pr.run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == pr.change_id)
+                {
+                    ch.status = ChangeStatus::NeedsIntervention;
+                    ch.updated_at_ms = now_ms;
+                    s.upsert_change(&ch)?;
+                }
+                s.update_run_status(&pr.run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                s.record_intervention_reason(&pr.run_id, None, &reason, now_ms)?;
+                return Err(err);
+            }
+        },
+        None => {
+            return Err(EngineError::NotFound {
+                entity: "run",
+                id: pr.run_id.clone(),
+            });
+        }
+    };
+    let (_marked, requeued) = s.complete_restack_and_mark_children_pending_atomic(
+        pr,
+        pinned_target,
+        require_verify,
+        now_ms,
+    )?;
+    Ok(requeued)
 }
 
 #[allow(clippy::too_many_arguments)]
