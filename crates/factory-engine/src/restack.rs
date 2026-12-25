@@ -380,18 +380,18 @@ pub async fn restack_change_repo_pr(
         {
             return Ok(RestackOutcome::DeferredForTakeover);
         }
-        // Track 2C Pass 2 P0 #3: Load the EXACT crash-atomic `(base_branch, base_sha)` pinned before push!
-        // NEVER infer a missing pin from a potentially newer ref, and NEVER retarget pre-squash
-        // commits onto `main` if the parent transitioned open -> merged mid-checkpoint!
+        // Track 2C Pass 2 P0 #3 & Pass 3 P1 #4: Load the EXACT crash-atomic `(base_branch, base_sha)`
+        // pinned before push! If an already-pushed checkpoint lacks a trustworthy target pin, fail
+        // closed into `NeedsIntervention` while preserving recovery evidence (NEVER silently rebase
+        // using a stale `branch_point_sha`!).
         let Some((pinned_branch, pinned_base_oid)) =
             load_pinned_restack_target_base(store, run_id, change_id, repo_id)?
         else {
-            pr_row.pre_push_remote_sha = None;
-            pr_row.pending_push_head_sha = None;
-            pr_row.restack_state = RestackState::Pending;
-            pr_row.updated_at_ms = now_ms;
-            persist_pr(store, &pr_row)?;
-            return Ok(RestackOutcome::DeferredForTakeover);
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Err(EngineError::InvalidState(format!(
+                "PushedPendingRetarget checkpoint for `{}` lacks durable target-base pin — escalated to NeedsIntervention",
+                pr_row.id
+            )));
         };
         if pinned_branch != new_base_branch {
             pr_row.base_branch = pinned_branch.clone();
@@ -512,6 +512,10 @@ pub async fn restack_change_repo_pr(
         return Ok(RestackOutcome::DeferredForTakeover);
     }
 
+    // Capture exact original local HEAD BEFORE mutating `git rebase` so SiblingConflictDetectOnly
+    // rollback can restore the exact pre-rebase local HEAD cleanly (Pass 3 P0 #2)!
+    let original_local_head = git_rev_parse(transport, wt, "HEAD").await?;
+
     let rebase_out = transport
         .exec(
             &[
@@ -631,17 +635,43 @@ pub async fn restack_change_repo_pr(
         });
     }
 
-    // Track 2C Pass 2 P0 #2: If we entered ONLY under `SiblingConflictDetectOnly` (sibling Repo A's
-    // conflict pipeline is active on this Change), NEVER push/retarget a clean restack of Repo B
-    // mid-pipeline! Reset Repo B's local branch cleanly back to `pre_push_remote` and defer!
-    if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
-        != ChildWorktreeOwnership::Free
-    {
-        let _ = run_git_raw_bytes(transport, wt, &["reset", "--hard", &pre_push_remote]).await;
-        pr_row.restack_state = RestackState::Pending;
-        pr_row.updated_at_ms = now_ms;
-        persist_pr(store, &pr_row)?;
-        return Ok(RestackOutcome::DeferredForTakeover);
+    // Track 2C Pass 3 P0 #2: Distinguish `Busy` (Human Takeover / active non-conflict work)
+    // from `SiblingConflictDetectOnly`!
+    // - Under `Busy`: ZERO further Git mutations (Human Agency Always Wins — never run `git reset`!).
+    // - Under `SiblingConflictDetectOnly`: explicitly restore `original_local_head` (failing closed
+    //   if rollback fails!) and defer with `RestackState::Pending` until sibling Repo A completes!
+    match classify_child_worktree_ownership(store, run_id, change_id, repo_id)? {
+        ChildWorktreeOwnership::Busy => {
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        ChildWorktreeOwnership::SiblingConflictDetectOnly => {
+            let reset_out = transport
+                .exec(
+                    &[
+                        "git".into(),
+                        "reset".into(),
+                        "--hard".into(),
+                        original_local_head.clone(),
+                    ],
+                    Some(wt),
+                    GIT_CMD_TIMEOUT,
+                )
+                .await?;
+            if reset_out.exit_code != 0 {
+                return Err(EngineError::GitFailed {
+                    repo: pr_row.repo_slug.clone(),
+                    message: format!(
+                        "failed to restore pre-rebase HEAD `{original_local_head}` during sibling-conflict deferral: {}",
+                        reset_out.stderr.trim()
+                    ),
+                });
+            }
+            pr_row.restack_state = RestackState::Pending;
+            pr_row.updated_at_ms = now_ms;
+            persist_pr(store, &pr_row)?;
+            return Ok(RestackOutcome::DeferredForTakeover);
+        }
+        ChildWorktreeOwnership::Free => {}
     }
 
     // Rebase succeeded! Capture exact rebased target base OID & persist BOTH `pre_push_remote_sha`,

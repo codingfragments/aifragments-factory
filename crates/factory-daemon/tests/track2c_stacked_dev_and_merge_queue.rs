@@ -1743,15 +1743,18 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         let saved_pr2 = store.get_change_repo_pr("pr-2-requeue").unwrap().unwrap();
         assert_eq!(saved_pr2.restack_state, RestackState::Pending);
 
+        // Pass 3 P2 #5: Isolate `parent_merged_since_rebase` strictly (keep `pr2.base_branch`
+        // equal to `pinned_branch == "factory/change-1"` so `branch_changed` is FALSE and ONLY
+        // parent transitioning to `Merged` triggers the requeue!).
         let mut pr1_merged = store.get_change_repo_pr("pr-1").unwrap().unwrap();
         pr1_merged.state = ChangePrState::Merged;
         store.upsert_change_repo_pr(&pr1_merged).unwrap();
-        let mut pr2_try_main = saved_pr2.clone();
-        pr2_try_main.base_branch = "main".into();
-        pr2_try_main.restack_state = RestackState::Idle;
+        let mut pr2_same_branch = saved_pr2.clone();
+        pr2_same_branch.base_branch = "factory/change-1".into();
+        pr2_same_branch.restack_state = RestackState::Idle;
         let (_m2, requeued_on_merge) = store
             .complete_restack_and_mark_children_pending_atomic(
-                &pr2_try_main,
+                &pr2_same_branch,
                 Some(("factory/change-1", "newer-sha-999")),
                 true,
                 1_700_000_001_750,
@@ -1759,7 +1762,7 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
             .unwrap();
         assert!(
             requeued_on_merge,
-            "Pass 2 P0 #3: parent open -> Merged mid-checkpoint MUST requeue squash-safe rebase onto main"
+            "Pass 3 P2 #5: parent open -> Merged mid-checkpoint MUST requeue even when child base_branch == pinned_branch"
         );
         let saved_pr2_m = store.get_change_repo_pr("pr-2-requeue").unwrap().unwrap();
         assert_eq!(saved_pr2_m.restack_state, RestackState::Pending);
@@ -1791,6 +1794,280 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         assert!(
             !updated_run.auto_merge_when_green,
             "P1 #9: enqueue delivery override MUST synchronize runs.auto_merge_when_green"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn track2c_pass3_sensor_child_remediation_pauses_head_and_missing_pin_fails_closed() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-track2c-pass3-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (bare, local, _) = init_repo_with_bare_origin(&tmp);
+    git(&local, &["checkout", "-b", "factory/change-1"]);
+    std::fs::write(local.join("p3.txt"), "one\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "pr 1"]);
+    let sha1 = git(&local, &["rev-parse", "HEAD"]);
+    git(&local, &["push", "-u", "origin", "factory/change-1"]);
+    git(&local, &["checkout", "main"]);
+
+    let plugin = Arc::new(MockStackPlugin::new(bare));
+    plugin.set_pr(
+        1,
+        MockPrEntry {
+            head_sha: sha1.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::Approved,
+            checks_green: true,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: true,
+        },
+    );
+    let (state, _app) = build_test_app(&tmp, Some(plugin.clone()));
+    let (run_id, plan_id, _ch1_id, ch2_id, _ws) = seed_stacked_fixture(
+        &state,
+        &tmp,
+        &local,
+        FEATURE_SDLC_V2_YAML.to_string(),
+        BranchStrategy::Stacked,
+        &sha1,
+        "factory/change-1",
+        true,
+    );
+
+    // 1. Pass 3 P1 #3: Child Change 2 has an active sensor-triggered `sensor:review_comment`
+    //    remediation attempt while Head PR #1 is Approved + Green -> Auto-Merge MUST pause!
+    {
+        let store = state.store.lock().unwrap();
+        let persona_id = store.list_personas().unwrap()[0].id.clone();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-child-remed".into(),
+                run_id: run_id.clone(),
+                change_id: Some(ch2_id.clone()),
+                stage_id: "implement".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Implement,
+                stage_label: Some("Implement".into()),
+                attempt_no: 2,
+                persona_id: Some(persona_id),
+                harness_id: None,
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::Running,
+                mux_handle: None,
+                last_event_offset: 0,
+                verdict: None,
+                outcome_transition: None,
+                transition_reason: Some("sensor:review_comment".into()),
+                intervention_reason: None,
+                parent_attempt_id: None,
+                started_at_ms: 1_700_000_001_000,
+                ended_at_ms: None,
+            })
+            .unwrap();
+    }
+    let merged = state
+        .engine
+        .reconcile_auto_merge_stack_for_run(&state.store, &run_id, 1_700_000_002_000)
+        .await
+        .unwrap();
+    assert!(
+        !merged,
+        "Pass 3 P1 #3: active `sensor:review_comment` remediation on child MUST pause auto-merge on parent"
+    );
+    assert_eq!(plugin.get_pr(1).merge_calls, 0);
+
+    // 2. Pass 3 P1 #4: `PushedPendingRetarget` checkpoint missing `control/restack_target_base/<repo>`
+    //    MUST fail closed into `NeedsIntervention` (NEVER silently rebasing with stale branch_point_sha)!
+    {
+        let store = state.store.lock().unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.restack_state = RestackState::PushedPendingRetarget;
+        pr1.branch_point_sha = Some("stale-old-bp".into());
+        store.upsert_change_repo_pr(&pr1).unwrap();
+    }
+    let rec_err = factory_engine::restack_change_repo_pr(
+        &state.store,
+        state.transport.as_ref(),
+        plugin.as_ref(),
+        &run_id,
+        "chg-2c-1",
+        "repo-2c",
+        "main",
+        "origin/main",
+        None,
+        1_700_000_003_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rec_err.to_string().contains("NeedsIntervention"),
+        "Pass 3 P1 #4: missing target pin on PushedPendingRetarget MUST escalate to NeedsIntervention; got {rec_err}"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(run.status, RunStatus::NeedsIntervention);
+        let pr1_after = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        assert_eq!(
+            pr1_after.restack_state,
+            RestackState::PushedPendingRetarget,
+            "recovery checkpoint MUST be preserved on NeedsIntervention escalation"
+        );
+    }
+
+    // 3. Pass 3 P0 #1: On an all-remote two-repo Change (A & B), an A-only `push_pr`
+    //    `pr-result.json` MUST NOT erase sibling B's `control/post_restack_verify` obligation!
+    {
+        let store = state.store.lock().unwrap();
+        let persona_id = store.list_personas().unwrap()[0].id.clone();
+        store
+            .update_run_status(&run_id, RunStatus::Running, None, 1_700_000_004_000)
+            .unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-2c-b".into(),
+                project_id: "proj-2c".into(),
+                slug: "web".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: local.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "frontend".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::Auto,
+            })
+            .unwrap();
+        let mut ch1 = store
+            .list_changes(Some(&run_id), Some(&plan_id))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "chg-2c-1")
+            .unwrap();
+        ch1.status = ChangeStatus::Running;
+        ch1.target_repos = vec!["repo-2c".into(), "repo-2c-b".into()];
+        store.upsert_change(&ch1).unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.restack_state = RestackState::Idle;
+        store.upsert_change_repo_pr(&pr1).unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-1-b".into(),
+                run_id: run_id.clone(),
+                plan_id: plan_id.clone(),
+                change_id: "chg-2c-1".into(),
+                repo_id: "repo-2c-b".into(),
+                repo_slug: "web".into(),
+                branch: "factory/change-1".into(),
+                base_branch: "main".into(),
+                merge_order: 1,
+                pr_number: Some(2),
+                pr_url: None,
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
+                expected_head_sha: Some("sha-b-1".into()),
+                remote_head_sha: Some("sha-b-1".into()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                delivery_mode: DeliveryMode::RemotePr,
+                updated_at_ms: 1_700_000_004_000,
+            })
+            .unwrap();
+        // Seed outstanding `control/post_restack_verify` covering both A and B
+        store
+            .upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-prv-ab".into(),
+                run_id: run_id.clone(),
+                change_id: Some("chg-2c-1".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "control/post_restack_verify".into(),
+                content: serde_json::json!({
+                    "attempt_id": null,
+                    "expected_heads": { "repo-2c": sha1, "repo-2c-b": "sha-b-1" }
+                })
+                .to_string(),
+                content_sha256: "prv-ab".into(),
+                revision: 1,
+                updated_at_ms: 1_700_000_004_000,
+            })
+            .unwrap();
+        // Record a completed `push_pr` attempt with ONLY repo A (`repo-2c`) in `pr-result.json`!
+        let push_att = StageAttempt {
+            id: "att-push-a-only".into(),
+            run_id: run_id.clone(),
+            change_id: Some("chg-2c-1".into()),
+            stage_id: "push_pr".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: Some("Push PR".into()),
+            attempt_no: 2,
+            persona_id: Some(persona_id),
+            harness_id: None,
+            node_id: Some(NodeId::local()),
+            status: StageAttemptStatus::Succeeded,
+            mux_handle: None,
+            last_event_offset: 0,
+            verdict: Some(StageVerdict::Pass),
+            outcome_transition: Some("pass".into()),
+            transition_reason: Some("pass".into()),
+            intervention_reason: None,
+            parent_attempt_id: None,
+            started_at_ms: 1_700_000_004_100,
+            ended_at_ms: Some(1_700_000_004_200),
+        };
+        store.upsert_stage_attempt(&push_att).unwrap();
+        let arts_dir = tmp
+            .join("cfg/work/stages")
+            .join(&push_att.id)
+            .join("artifacts");
+        std::fs::create_dir_all(&arts_dir).unwrap();
+        std::fs::write(
+            arts_dir.join("pr-result.json"),
+            serde_json::json!([{
+                "repo_id": "repo-2c",
+                "branch": "factory/change-1",
+                "base_branch": "main",
+                "pr_number": 1,
+                "head_sha": sha1
+            }])
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let _ = state
+        .engine
+        .advance_after_stage_completion(&state.store, &run_id, "att-push-a-only", None, None, None)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        assert!(
+            store
+                .has_pending_post_restack_verify(&run_id, "chg-2c-1")
+                .unwrap(),
+            "Pass 3 P0 #1: A-only push_pr publication MUST preserve sibling B's control/post_restack_verify obligation!"
         );
     }
 

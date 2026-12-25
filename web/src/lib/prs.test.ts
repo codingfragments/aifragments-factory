@@ -353,6 +353,34 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		const q2 = buildStackMergeQueues(snap2).find((q) => q.runId === runId2)!;
 		expect(q2.rows.map((r) => r.pr.id)).toEqual(['pr-c1-a', 'pr-c1-b', 'pr-c2-a']);
 		expect(q2.nextMergeableRow?.pr.id).toBe('pr-c1-b');
+
+		// Pass 3 P1 #3: An active `sensor:review_comment` remediation attempt on a child Change
+		// MUST pause the entire stack queue even when head PR `pr-c1-b` is approved & green!
+		snap2.stage_attempts.push({
+			id: 'att-sensor-remed',
+			run_id: runId2,
+			change_id: 'ch-gw-v2-web',
+			stage_id: 'implement',
+			stage_kind: 'harness',
+			board_column: 'implement',
+			stage_label: 'Implement',
+			attempt_no: 2,
+			persona_id: 'dev',
+			harness_id: 'pi-plain',
+			node_id: 'local',
+			status: 'running',
+			mux_handle: null,
+			last_event_offset: 0,
+			verdict: null,
+			outcome_transition: null,
+			transition_reason: 'sensor:review_comment',
+			parent_attempt_id: null,
+			started_at_ms: 1_700_000_000_000,
+			ended_at_ms: null
+		});
+		const q2Paused = buildStackMergeQueues(snap2).find((q) => q.runId === runId2)!;
+		expect(q2Paused.nextMergeableRow).toBeNull();
+		expect(q2Paused.pauseReason).toContain('review feedback');
 	});
 
 	it('evaluates mid-run Stack Next Change Now eligibility accurately (Track 2C)', () => {

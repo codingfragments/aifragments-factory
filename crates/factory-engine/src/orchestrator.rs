@@ -7240,10 +7240,10 @@ impl FactoryEngine {
                         StageAttemptStatus::Queued
                             | StageAttemptStatus::Running
                             | StageAttemptStatus::WaitingForHuman
-                    ) && matches!(
-                        a.transition_reason.as_deref(),
-                        Some("review_comment" | "changes_requested" | "ci_failed")
-                    )
+                    ) && a.transition_reason.as_deref().is_some_and(|raw| {
+                        let norm = raw.strip_prefix("sensor:").unwrap_or(raw);
+                        matches!(norm, "review_comment" | "changes_requested" | "ci_failed")
+                    })
                 });
                 if has_active_review_or_ci_remediation {
                     return Ok(None);
@@ -11073,14 +11073,6 @@ impl FactoryEngine {
                         cleared_conflict_repos.insert(repo.id.clone());
                     }
 
-                    // Track 2C Pass 2 P0 #2: Only clear `control/post_restack_verify` on a full
-                    // non-conflict-bound replacement publication (NEVER letting Repo A's
-                    // conflict-bound `push_pr` clear an unverified obligation for sibling Repo B!).
-                    if required_conflict_clear_repo.is_none() {
-                        keys_to_delete
-                            .push((Some(cid.clone()), "control/post_restack_verify".into()));
-                    }
-
                     // Track 2C (`restack_timing: eager`): when an open parent PR repushes a new
                     // head SHA (e.g. after addressing PR review comments on PR #2!), immediately
                     // mark same-repo stacked child PRs (`PR #3`) `RestackState::Pending` so they
@@ -11262,6 +11254,37 @@ impl FactoryEngine {
                             "mixed-repo push_pr pr-result.json omitted required remote repo(s): {:?}",
                             missing
                         )));
+                    }
+                }
+
+                // Track 2C Pass 3 P0 #1: Clear `control/post_restack_verify` ONLY after verifying
+                // complete replacement coverage across ALL unmerged active-plan repos AND every
+                // repo referenced by the outstanding verification obligation (never letting an
+                // A-only publication erase sibling B's unverified obligation)!
+                if required_conflict_clear_repo.is_none()
+                    && let Some(verify_entry) = all_tm
+                        .iter()
+                        .find(|e| e.mem_key == "control/post_restack_verify")
+                {
+                    let obligated_repos: Vec<String> =
+                        serde_json::from_str::<serde_json::Value>(&verify_entry.content)
+                            .ok()
+                            .and_then(|v| v.get("expected_heads")?.as_object().cloned())
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                    let all_unmerged_existing_covered = existing_prs
+                        .iter()
+                        .filter(|p| p.state != ChangePrState::Merged)
+                        .all(|p| seen_remote_repo_ids.contains(&p.repo_id));
+                    let all_obligated_covered = obligated_repos.iter().all(|rid| {
+                        seen_remote_repo_ids.contains(rid)
+                            || existing_prs
+                                .iter()
+                                .any(|p| p.repo_id == *rid && p.state == ChangePrState::Merged)
+                    });
+                    if all_unmerged_existing_covered && all_obligated_covered {
+                        keys_to_delete
+                            .push((Some(cid.clone()), "control/post_restack_verify".into()));
                     }
                 }
 

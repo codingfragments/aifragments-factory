@@ -587,16 +587,23 @@ export function buildStackMergeQueues(
 						r.pr.state === 'changes_requested' ||
 						(r.pr.checks_summary?.failed ?? 0) > 0)
 			) ||
-			snapshot.stage_attempts.some(
-				(a) =>
-					a.run_id === runId &&
-					(a.status === 'queued' ||
-						a.status === 'running' ||
-						a.status === 'waiting_for_human') &&
-					(a.transition_reason === 'review_comment' ||
-						a.transition_reason === 'changes_requested' ||
-						a.transition_reason === 'ci_failed')
-			);
+			snapshot.stage_attempts.some((a) => {
+				if (
+					a.run_id !== runId ||
+					(a.status !== 'queued' &&
+						a.status !== 'running' &&
+						a.status !== 'waiting_for_human')
+				) {
+					return false;
+				}
+				const raw = a.transition_reason ?? '';
+				const norm = raw.startsWith('sensor:') ? raw.slice('sensor:'.length) : raw;
+				return (
+					norm === 'review_comment' ||
+					norm === 'changes_requested' ||
+					norm === 'ci_failed'
+				);
+			});
 		const isStacked =
 			ordered.length > 1 || ordered.some((r) => r.parentPrId !== null || r.stackDepth > 0);
 		// Track 2C P1 #5 & #6: Strict queue-head-only ordering + earlier-unmerged-Change guard!
