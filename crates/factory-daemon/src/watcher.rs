@@ -436,6 +436,13 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
         {
             ids.insert(rid);
         }
+        // Track 2C P0 #2: Always recover crash-interrupted durable `control/post_restack_verify` obligations!
+        for rid in store
+            .list_runs_with_post_restack_verify()
+            .map_err(|e| e.to_string())?
+        {
+            ids.insert(rid);
+        }
         ids.into_iter().collect()
     };
 

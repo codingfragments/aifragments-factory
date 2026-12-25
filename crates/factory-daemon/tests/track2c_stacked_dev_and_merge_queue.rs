@@ -18,6 +18,7 @@ use factory_plugins::{
     PrRetargetBaseRequest, PrSensorPlugin,
 };
 use factory_store::FactoryStore;
+use factory_store::auth::{AuthStore, TokenScope};
 use factory_transport::LocalTransport;
 use tower::ServiceExt;
 
@@ -93,6 +94,8 @@ struct MockPrEntry {
     review_status: PrReviewStatus,
     merge_calls: u32,
     retarget_calls: Vec<String>,
+    extra_events: Vec<ExternalEvent>,
+    emit_approved_and_green_event: bool,
 }
 
 struct MockStackPlugin {
@@ -134,8 +137,10 @@ impl PrSensorPlugin for MockStackPlugin {
             review_status: PrReviewStatus::Approved,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         });
-        let events = if entry.state == ChangePrState::Merged {
+        let mut events = if entry.state == ChangePrState::Merged {
             vec![ExternalEvent::PrMerged {
                 change_id: req.change_id.clone(),
                 repo_id: req.repo_id.clone(),
@@ -149,6 +154,18 @@ impl PrSensorPlugin for MockStackPlugin {
         } else {
             vec![]
         };
+        if entry.emit_approved_and_green_event && entry.state != ChangePrState::Merged {
+            events.push(ExternalEvent::PrApprovedAndGreen {
+                change_id: req.change_id.clone(),
+                repo_id: req.repo_id.clone(),
+                pr_number: req.pr_number,
+                external_event_id: format!("approved:{}:{}", req.pr_number, entry.head_sha),
+                head_sha: entry.head_sha.clone(),
+                base_branch: entry.base_branch.clone(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+            });
+        }
+        events.extend(entry.extra_events.clone());
         Ok(PrPollResponse {
             events,
             next_cursor_json: "{}".into(),
@@ -571,6 +588,8 @@ async fn track2c_promote_run_to_stacked_upgrades_plan_dispatches_change2_and_blo
             review_status: PrReviewStatus::Approved,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         },
     );
     let (state, app) = build_test_app(&tmp, Some(plugin));
@@ -693,6 +712,8 @@ async fn track2c_auto_merge_stack_enforces_opt_in_parent_order_and_pause_guards(
             review_status: PrReviewStatus::Approved,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         },
     );
     plugin.set_pr(
@@ -706,6 +727,8 @@ async fn track2c_auto_merge_stack_enforces_opt_in_parent_order_and_pause_guards(
             review_status: PrReviewStatus::Approved,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         },
     );
 
@@ -941,6 +964,8 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
             review_status: PrReviewStatus::None,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         },
     );
     plugin.set_pr(
@@ -954,6 +979,8 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
             review_status: PrReviewStatus::None,
             merge_calls: 0,
             retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
         },
     );
 
@@ -1084,5 +1111,580 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
         post_verify.is_some(),
         "verify_after_restack=true MUST automatically launch local test_review after a Git-clean restack; attempts={attempts:?}"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn track2c_watcher_auto_merge_blocks_on_new_review_comment_and_owns_approved_and_green() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-track2c-watcher-am-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (bare, local, _base_sha) = init_repo_with_bare_origin(&tmp);
+
+    git(&local, &["checkout", "-b", "factory/change-1"]);
+    std::fs::write(local.join("f1.txt"), "one\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "pr 1"]);
+    let pr1_sha = git(&local, &["rev-parse", "HEAD"]);
+    git(&local, &["push", "-u", "origin", "factory/change-1"]);
+    git(&local, &["checkout", "main"]);
+
+    let plugin = Arc::new(MockStackPlugin::new(bare));
+    // P0 #1: PR has green CI + Approved status, PLUS a brand-new PrReviewComment event!
+    plugin.set_pr(
+        1,
+        MockPrEntry {
+            head_sha: pr1_sha.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::Approved,
+            checks_green: true,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: vec![ExternalEvent::PrReviewComment {
+                change_id: "chg-2c-1".into(),
+                repo_id: "repo-2c".into(),
+                pr_number: 1,
+                external_event_id: "comment-9001".into(),
+                head_sha: pr1_sha.clone(),
+                author: "reviewer".into(),
+                body: "Please rename this helper before merging".into(),
+                path: Some("f1.txt".into()),
+                line: Some(1),
+                ts_ms: 1_700_000_000_999,
+            }],
+            emit_approved_and_green_event: true,
+        },
+    );
+
+    let (state, _app) = build_test_app(&tmp, Some(plugin.clone()));
+    let (run_id, _plan_id, ch1_id, _ch2_id, _ws) = seed_stacked_fixture(
+        &state,
+        &tmp,
+        &local,
+        FEATURE_SDLC_V2_YAML.to_string(),
+        BranchStrategy::Stacked,
+        &pr1_sha,
+        "factory/change-1",
+        true,
+    );
+
+    // 1. Run full watcher reconciliation: new PrReviewComment MUST win over approval & produce ZERO merge calls!
+    let _ = factory_daemon::watcher::reconcile_external_waits_and_restacks(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        plugin.get_pr(1).merge_calls,
+        0,
+        "P0 #1: auto-merge MUST NEVER merge a PR that received a new review comment!"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let attempts = store.list_stage_attempts(Some(&run_id)).unwrap();
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a.change_id.as_deref() == Some(ch1_id.as_str())
+                    && a.stage_id == "implement"),
+            "review comment should route Change 1 back to implement; attempts={attempts:?}"
+        );
+    }
+
+    // 2. P1 #5: On a clean approved+green PR emitting `PrApprovedAndGreen` with `auto_merge_when_green = true`,
+    //    the watcher MUST NOT divert the wait into a `merge` human-confirm gate — it MUST auto-merge PR #1!
+    let tmp2 = std::env::temp_dir().join(format!(
+        "factory-track2c-watcher-am-green-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (bare2, local2, _) = init_repo_with_bare_origin(&tmp2);
+    git(&local2, &["checkout", "-b", "factory/change-1"]);
+    std::fs::write(local2.join("g1.txt"), "green\n").unwrap();
+    git(&local2, &["add", "."]);
+    git(&local2, &["commit", "-m", "pr 1 green"]);
+    let pr1_green_sha = git(&local2, &["rev-parse", "HEAD"]);
+    git(&local2, &["push", "-u", "origin", "factory/change-1"]);
+    git(&local2, &["checkout", "main"]);
+
+    let plugin2 = Arc::new(MockStackPlugin::new(bare2));
+    plugin2.set_pr(
+        1,
+        MockPrEntry {
+            head_sha: pr1_green_sha.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::Approved,
+            checks_green: true,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: true,
+        },
+    );
+    let (state2, _app2) = build_test_app(&tmp2, Some(plugin2.clone()));
+    let (_run2, _plan2, _ch1_2, _ch2_2, _ws2) = seed_stacked_fixture(
+        &state2,
+        &tmp2,
+        &local2,
+        FEATURE_SDLC_V2_YAML.to_string(),
+        BranchStrategy::Stacked,
+        &pr1_green_sha,
+        "factory/change-1",
+        true,
+    );
+
+    let _ = factory_daemon::watcher::reconcile_external_waits_and_restacks(&state2)
+        .await
+        .unwrap();
+    assert_eq!(
+        plugin2.get_pr(1).merge_calls,
+        1,
+        "P1 #5: watcher with auto_merge_when_green=true MUST auto-merge on PrApprovedAndGreen instead of opening a merge confirm gate!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[tokio::test]
+async fn track2c_auto_merge_never_skips_blocked_queue_head_on_multirepo_change() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-track2c-multirepo-head-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (bare, local, _) = init_repo_with_bare_origin(&tmp);
+    git(&local, &["checkout", "-b", "factory/change-1"]);
+    std::fs::write(local.join("a.txt"), "a\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "pr a"]);
+    let sha_a = git(&local, &["rev-parse", "HEAD"]);
+    git(&local, &["push", "-u", "origin", "factory/change-1"]);
+    git(&local, &["checkout", "main"]);
+
+    let plugin = Arc::new(MockStackPlugin::new(bare));
+    // Repo A (merge_order 0): FAILING CI!
+    plugin.set_pr(
+        1,
+        MockPrEntry {
+            head_sha: sha_a.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::ChecksFailed,
+            checks_green: false,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
+        },
+    );
+    // Repo B (merge_order 1): GREEN & APPROVED!
+    plugin.set_pr(
+        2,
+        MockPrEntry {
+            head_sha: sha_a.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::Approved,
+            checks_green: true,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: true,
+        },
+    );
+
+    let (state, _app) = build_test_app(&tmp, Some(plugin.clone()));
+    let (run_id, plan_id, ch1_id, _ch2_id, _ws) = seed_stacked_fixture(
+        &state,
+        &tmp,
+        &local,
+        FEATURE_SDLC_V2_YAML.to_string(),
+        BranchStrategy::Stacked,
+        &sha_a,
+        "factory/change-1",
+        true,
+    );
+
+    {
+        let store = state.store.lock().unwrap();
+        // Add second repo `repo-2c-b` to the same Change 1 with merge_order = 1, mark PR #1 failing!
+        store
+            .upsert_repository(&Repository {
+                id: "repo-2c-b".into(),
+                project_id: "proj-2c".into(),
+                slug: "web".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: local.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "frontend".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::Auto,
+            })
+            .unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.state = ChangePrState::ChecksFailed;
+        pr1.checks_summary = Some(PrChecksSummary {
+            passed: 0,
+            failed: 1,
+            pending: 0,
+            total: 1,
+        });
+        store.upsert_change_repo_pr(&pr1).unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-1b".into(),
+                run_id: run_id.clone(),
+                plan_id: plan_id.clone(),
+                change_id: ch1_id.clone(),
+                repo_id: "repo-2c-b".into(),
+                repo_slug: "web".into(),
+                branch: "factory/change-1".into(),
+                base_branch: "main".into(),
+                merge_order: 1,
+                pr_number: Some(2),
+                pr_url: Some("https://github.com/test/web/pull/2".into()),
+                pr_title: Some("PR #2 (web)".into()),
+                checks_summary: Some(PrChecksSummary {
+                    passed: 2,
+                    failed: 0,
+                    pending: 0,
+                    total: 2,
+                }),
+                last_polled_at_ms: Some(1_700_000_000_100),
+                last_poll_error: None,
+                expected_head_sha: Some(sha_a.clone()),
+                remote_head_sha: Some(sha_a.clone()),
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::Idle,
+                merge_commit_sha: None,
+                state: ChangePrState::Approved,
+                cursor_json: "{}".into(),
+                delivery_mode: DeliveryMode::RemotePr,
+                updated_at_ms: 1_700_000_000_100,
+            })
+            .unwrap();
+    }
+
+    // P1 #6: Auto-merge MUST pause on blocked head PR #1 and NEVER skip ahead to merge PR #2!
+    let merged = state
+        .engine
+        .reconcile_auto_merge_stack_for_run(&state.store, &run_id, 1_700_000_005_000)
+        .await
+        .unwrap();
+    assert!(!merged);
+    assert_eq!(plugin.get_pr(1).merge_calls, 0);
+    assert_eq!(plugin.get_pr(2).merge_calls, 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_and_repush_checkpoint()
+ {
+    // 1. P1 #8: Verify `resolve_transition_target_from_key` NEVER overrides explicit `backtrack_implement`
+    //    AND enforces `pr_review_wait`'s own `max_cycles` cap!
+    let wf = parse_and_validate_workflow_v2(FEATURE_SDLC_V2_YAML).unwrap();
+    let target_pass = factory_engine::resolve_transition_target_from_key(
+        &wf,
+        &[],
+        "test_review",
+        Some("ch-1"),
+        None,
+        Some(StageVerdict::Pass),
+        Some("post_restack_verify"),
+    )
+    .unwrap();
+    assert_eq!(
+        target_pass,
+        factory_engine::V2TransitionTarget::Stage("pr_review_wait".into())
+    );
+
+    let target_explicit_backtrack = factory_engine::resolve_transition_target_from_key(
+        &wf,
+        &[],
+        "test_review",
+        Some("ch-1"),
+        Some("backtrack_implement"),
+        Some(StageVerdict::Pass),
+        Some("post_restack_verify"),
+    )
+    .unwrap();
+    assert_eq!(
+        target_explicit_backtrack,
+        factory_engine::V2TransitionTarget::Stage("implement".into()),
+        "P1 #8: explicit outcome_transition=backtrack_implement MUST NOT be overridden by post_restack_verify shortcut!"
+    );
+
+    // Exhaust `pr_review_wait` cap -> shortcut MUST honor `pr_review_wait` cap and escalate!
+    let wait_stage = factory_engine::find_stage_v2(&wf, "pr_review_wait", true).unwrap();
+    let wait_cap = wait_stage.max_cycles.unwrap_or(5);
+    let exhausted_waits: Vec<StageAttempt> = (0..wait_cap)
+        .map(|i| StageAttempt {
+            id: format!("att-w-{i}"),
+            run_id: "run-1".into(),
+            change_id: Some("ch-1".into()),
+            stage_id: "pr_review_wait".into(),
+            stage_kind: StageKind::Wait,
+            board_column: SemanticBoardColumn::PrAndMerge,
+            stage_label: None,
+            attempt_no: i + 1,
+            persona_id: None,
+            harness_id: None,
+            node_id: Some(NodeId::local()),
+            status: StageAttemptStatus::Succeeded,
+            mux_handle: None,
+            last_event_offset: 0,
+            verdict: None,
+            outcome_transition: None,
+            transition_reason: None,
+            intervention_reason: None,
+            parent_attempt_id: None,
+            started_at_ms: 1000,
+            ended_at_ms: Some(1001),
+        })
+        .collect();
+    let target_capped = factory_engine::resolve_transition_target_from_key(
+        &wf,
+        &exhausted_waits,
+        "test_review",
+        Some("ch-1"),
+        None,
+        Some(StageVerdict::Pass),
+        Some("post_restack_verify"),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            target_capped,
+            factory_engine::V2TransitionTarget::NeedsIntervention { .. }
+        ),
+        "P1 #8: post_restack_verify shortcut MUST enforce pr_review_wait cap; got {target_capped:?}"
+    );
+
+    // 2. P0 #2, P1 #7, P1 #9 & Scoped-Token Isolation against a live Store + Router!
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-track2c-invariants-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (bare, local, _) = init_repo_with_bare_origin(&tmp);
+    git(&local, &["checkout", "-b", "factory/change-1"]);
+    std::fs::write(local.join("inv.txt"), "v1\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "v1"]);
+    let sha1 = git(&local, &["rev-parse", "HEAD"]);
+    git(&local, &["push", "-u", "origin", "factory/change-1"]);
+    git(&local, &["checkout", "main"]);
+
+    let plugin = Arc::new(MockStackPlugin::new(bare));
+    plugin.set_pr(
+        1,
+        MockPrEntry {
+            head_sha: sha1.clone(),
+            base_branch: "main".into(),
+            branch: "factory/change-1".into(),
+            state: ChangePrState::Approved,
+            checks_green: true,
+            review_status: PrReviewStatus::Approved,
+            merge_calls: 0,
+            retarget_calls: Vec::new(),
+            extra_events: Vec::new(),
+            emit_approved_and_green_event: false,
+        },
+    );
+    let (state, app) = build_test_app(&tmp, Some(plugin));
+    let (run_id, plan_id, ch1_id, ch2_id, ws) = seed_stacked_fixture(
+        &state,
+        &tmp,
+        &local,
+        FEATURE_SDLC_V2_YAML.to_string(),
+        BranchStrategy::Stacked,
+        &sha1,
+        "factory/change-1",
+        true,
+    );
+
+    // 2a. Scoped bearer token MUST receive 403 Forbidden on BOTH new Track 2C mutation endpoints!
+    let auth_store = AuthStore::open(tmp.join("auth.db")).unwrap();
+    let scoped_secret = auth_store
+        .create_token(
+            "intake-only",
+            &[TokenScope::IntakeWrite, TokenScope::Read],
+            1_700_000_000_000,
+        )
+        .unwrap()
+        .plaintext_token;
+    *state.auth_store.lock().unwrap() = Some(auth_store);
+    for (method, path, body) in [
+        ("POST", format!("/api/runs/{run_id}/stack-next"), None),
+        (
+            "PUT",
+            format!("/api/runs/{run_id}/auto-merge"),
+            Some(serde_json::json!({ "enabled": false })),
+        ),
+    ] {
+        let mut req_b = Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("authorization", format!("Bearer {scoped_secret}"));
+        let payload = if let Some(b) = body {
+            req_b = req_b.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&b).unwrap())
+        } else {
+            Body::empty()
+        };
+        let resp = app
+            .clone()
+            .oneshot(req_b.body(payload).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "scoped token MUST be rejected on {method} {path}"
+        );
+    }
+
+    // 2b. P0 #2: Durable `control/post_restack_verify` blocks `active_merge_pr`, survives crash
+    //     discovery (`list_runs_with_post_restack_verify`), and invalidates stale passes if head changes!
+    {
+        let store = state.store.lock().unwrap();
+        let pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        let (_marked, requeued) = store
+            .complete_restack_and_mark_children_pending_atomic(
+                &pr1,
+                Some("base-sha"),
+                true,
+                1_700_000_001_000,
+            )
+            .unwrap();
+        assert!(!requeued);
+        assert!(
+            store
+                .has_pending_post_restack_verify(&run_id, &ch1_id)
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_runs_with_post_restack_verify()
+                .unwrap()
+                .contains(&run_id)
+        );
+    }
+    let merge_err = state
+        .engine
+        .active_merge_pr(&state.store, "pr-1", &sha1, None, 1_700_000_001_500)
+        .await
+        .unwrap_err();
+    assert!(
+        merge_err.to_string().contains("post-restack verification"),
+        "P0 #2: active_merge_pr MUST block while control/post_restack_verify is pending; got {merge_err}"
+    );
+
+    // Stale pass invalidation: if PR #1's head SHA changed while `att-verify-1` was running,
+    // `clear_post_restack_verify_if_attempt_matches_atomic` MUST return false and preserve the obligation!
+    {
+        let store = state.store.lock().unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.expected_head_sha = Some("newer-sha-999".into());
+        store.upsert_change_repo_pr(&pr1).unwrap();
+        let cleared = store
+            .clear_post_restack_verify_if_attempt_matches_atomic(
+                &run_id,
+                &ch1_id,
+                "att-verify-stale",
+                1_700_000_001_600,
+            )
+            .unwrap();
+        assert!(!cleared);
+        assert!(
+            store
+                .has_pending_post_restack_verify(&run_id, &ch1_id)
+                .unwrap()
+        );
+
+        // 2c. P1 #7: If parent PR #1's head moved past child PR #2's pinned target base during
+        //     checkpoint recovery, `complete_restack_and_mark_children_pending_atomic` MUST requeue
+        //     child PR #2 as `RestackState::Pending` instead of marking it `Idle`!
+        let pr2 = ChangeRepoPr {
+            id: "pr-2-requeue".into(),
+            run_id: run_id.clone(),
+            plan_id: plan_id.clone(),
+            change_id: ch2_id.clone(),
+            repo_id: "repo-2c".into(),
+            repo_slug: "app".into(),
+            branch: "factory/change-2".into(),
+            base_branch: "factory/change-1".into(),
+            merge_order: 1,
+            pr_number: Some(2),
+            pr_url: None,
+            pr_title: None,
+            checks_summary: None,
+            last_polled_at_ms: None,
+            last_poll_error: None,
+            expected_head_sha: Some("child-sha-1".into()),
+            remote_head_sha: Some("child-sha-1".into()),
+            pre_push_remote_sha: None,
+            pending_push_head_sha: None,
+            parent_change_id: Some(ch1_id.clone()),
+            branch_point_sha: Some("old-parent-sha".into()),
+            restack_state: RestackState::Idle,
+            merge_commit_sha: None,
+            state: ChangePrState::Open,
+            cursor_json: "{}".into(),
+            delivery_mode: DeliveryMode::RemotePr,
+            updated_at_ms: 1_700_000_001_700,
+        };
+        let (_m, requeued) = store
+            .complete_restack_and_mark_children_pending_atomic(
+                &pr2,
+                Some("old-parent-sha"),
+                true,
+                1_700_000_001_700,
+            )
+            .unwrap();
+        assert!(
+            requeued,
+            "P1 #7: parent moving past pinned target base MUST requeue child as RestackState::Pending"
+        );
+        let saved_pr2 = store.get_change_repo_pr("pr-2-requeue").unwrap().unwrap();
+        assert_eq!(saved_pr2.restack_state, RestackState::Pending);
+
+        // 2d. P1 #9: `apply_enqueue_workspace_transition_atomic` MUST synchronize `runs.auto_merge_when_green`!
+        store
+            .apply_enqueue_workspace_transition_atomic(
+                &run_id,
+                "req-2c",
+                "Stacked Change Feature",
+                &["repo-2c".into()],
+                &ws,
+                true,
+                None,
+                None,
+                None,
+                Some(false),
+                BranchStrategy::Stacked,
+                1_700_000_001_800,
+            )
+            .unwrap();
+        let updated_run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert!(
+            !updated_run.auto_merge_when_green,
+            "P1 #9: enqueue delivery override MUST synchronize runs.auto_merge_when_green"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -1775,6 +1775,8 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
                 .unwrap();
             c2.status = ChangeStatus::WaitingForExternal;
             s.upsert_change(&c2).unwrap();
+            s.update_run_status(run_id, RunStatus::WaitingForExternal, None, 28)
+                .unwrap();
         }
     }
 

@@ -539,29 +539,35 @@ export function buildStackMergeQueues(
 		const run = runById.get(runId);
 		const first = ordered[0];
 		const hasConflict = ordered.some((r) => r.pr.restack_state === 'conflict');
+		const hasPendingGate = pendingGatesByRun.has(runId);
 		const isStacked =
 			ordered.length > 1 || ordered.some((r) => r.parentPrId !== null || r.stackDepth > 0);
-		const nextMergeableRow =
+		// Track 2C P1 #6: Strict queue-head-only ordering — NEVER skip past a blocked head PR
+		// (or any plan-wide conflict/gate/takeover/intervention blocker) to offer a downstream PR!
+		const headOpen =
 			ordered.find(
-				(r) =>
-					r.pr.state !== 'merged' &&
-					r.pr.state !== 'closed_without_merge' &&
-					r.canActiveMerge
+				(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
 			) ?? null;
 
 		let pauseReason: string | null = null;
+		let planWideBlocked = false;
 		if (run?.status === 'paused_for_takeover') {
 			pauseReason = 'Paused for Human Takeover';
+			planWideBlocked = true;
 		} else if (hasConflict) {
 			pauseReason = 'Paused on restack merge conflict';
-		} else if (pendingGatesByRun.has(runId)) {
+			planWideBlocked = true;
+		} else if (hasPendingGate) {
 			pauseReason = 'Waiting on pending human gate';
+			planWideBlocked = true;
 		} else if (run?.status === 'needs_intervention' || run?.status === 'paused') {
 			pauseReason = 'Run requires operator intervention';
-		} else if (!nextMergeableRow) {
-			const headOpen = ordered.find(
-				(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
-			);
+			planWideBlocked = true;
+		}
+
+		const nextMergeableRow =
+			!planWideBlocked && headOpen && headOpen.canActiveMerge ? headOpen : null;
+		if (!pauseReason && !nextMergeableRow) {
 			pauseReason = headOpen?.activeMergeBlockedReason ?? 'Waiting for head PR checks/review';
 		}
 

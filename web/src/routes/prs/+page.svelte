@@ -291,7 +291,7 @@
 										</span>
 									{/if}
 								</div>
-								{#if q.pauseReason && !nextRow}
+								{#if q.pauseReason}
 									<p class="text-[11px] text-ctp-status-yellow">
 										{q.autoMergeEnabled ? 'Auto-Merge paused: ' : ''}{q.pauseReason}
 									</p>

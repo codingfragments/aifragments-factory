@@ -279,12 +279,23 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		expect(stack!.nextMergeableRow?.pr.id).toBe('pr-gw-sdk');
 		expect(stack!.autoMergeEnabled).toBe(false);
 
-		// Conflict pauses the stack queue cleanly
+		// Conflict pauses the stack queue cleanly AND blocks Merge Next across the entire stack (P1 #6)!
 		const webPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-web-sdk')!;
 		webPr.restack_state = 'conflict';
 		const paused = buildStackMergeQueues(snap).find((q) => q.runId === 'run-atlas-stacked-v2')!;
 		expect(paused.hasConflict).toBe(true);
+		expect(paused.nextMergeableRow).toBeNull();
 		expect(paused.pauseReason).toContain('conflict');
+		webPr.restack_state = 'idle';
+
+		// Blocked head PR MUST NOT be skipped to offer a downstream child PR (P1 #6)!
+		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		sdkPr.state = 'checks_failed';
+		const blockedHead = buildStackMergeQueues(snap).find(
+			(q) => q.runId === 'run-atlas-stacked-v2'
+		)!;
+		expect(blockedHead.nextMergeableRow).toBeNull();
+		expect(blockedHead.pauseReason).toBeTruthy();
 	});
 
 	it('evaluates mid-run Stack Next Change Now eligibility accurately (Track 2C)', () => {
