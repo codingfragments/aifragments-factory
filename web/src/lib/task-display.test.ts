@@ -10,6 +10,7 @@ function makeRun(overrides: Partial<Run> = {}): Run {
 		workflow_yaml: 'version: 2',
 		workflow_params: {},
 		pinned_delivery_modes: {},
+		auto_merge_when_green: false,
 		harness_id: 'pi-plain',
 		node_id: 'local',
 		node_group_id: null,

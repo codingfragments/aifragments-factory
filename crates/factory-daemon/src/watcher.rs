@@ -497,6 +497,19 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 ts_ms: now_ms,
             });
         }
+        // Track 2C: Opt-in Auto-Merge Stack When Green (strictly parent->child, head-SHA pinned,
+        // max 1 PR per tick per Run, immediately paused on conflict/review/CI/takeover).
+        if let Ok(true) = state
+            .engine
+            .reconcile_auto_merge_stack_for_run(&state.store, &run_id, now_ms)
+            .await
+        {
+            total += 1;
+            state.broadcast(DaemonSseEvent::StateUpdated {
+                reason: "stack_auto_merged".into(),
+                ts_ms: now_ms,
+            });
+        }
         if let Ok(n) = state
             .engine
             .reconcile_pending_v2_control_actions_for_run(&state.store, &run_id, now_ms)
@@ -1896,6 +1909,7 @@ mod tests {
                     requirement_id: req_id.into(),
                     workflow_id: "default-sdlc-v1".into(),
                     workflow_yaml: "id: default-sdlc-v1\nstages: []\n".into(),
+                    auto_merge_when_green: false,
                     harness_id: DEFAULT_HARNESS_ID.into(),
                     node_id: NodeId::local(),
                     node_group_id: None,

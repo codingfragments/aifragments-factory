@@ -676,6 +676,12 @@ mod tests {
             .expect("export EffectiveRepoDeliveryInfo");
         ResolveEffectiveDeliveryResponse::export_all_to(&out_dir)
             .expect("export ResolveEffectiveDeliveryResponse");
+        PromoteRunToStackedResponse::export_all_to(&out_dir)
+            .expect("export PromoteRunToStackedResponse");
+        UpdateRunAutoMergeRequest::export_all_to(&out_dir)
+            .expect("export UpdateRunAutoMergeRequest");
+        UpdateRunAutoMergeResponse::export_all_to(&out_dir)
+            .expect("export UpdateRunAutoMergeResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -896,6 +902,9 @@ mod tests {
             "WorkflowPresetSpec",
             "EffectiveRepoDeliveryInfo",
             "ResolveEffectiveDeliveryResponse",
+            "PromoteRunToStackedResponse",
+            "UpdateRunAutoMergeRequest",
+            "UpdateRunAutoMergeResponse",
             "WorkflowCatalogResponse",
             "PatchRequirementRequest",
             "PersonaActionResponse",

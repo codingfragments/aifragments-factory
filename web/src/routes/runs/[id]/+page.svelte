@@ -15,6 +15,7 @@
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
+	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { formatFriendlyStageName } from '$lib/task-display';
 	import {
@@ -200,6 +201,32 @@
 	let commentDraft = $state('');
 	let savingComment = $state(false);
 	let closingRun = $state(false);
+	let promotingStacked = $state(false);
+	let togglingAutoMerge = $state(false);
+
+	const stackPromo = $derived(
+		run ? canPromoteRunToStacked(missionStore.snapshot, run.id) : { eligible: false, queuedCount: 0 }
+	);
+
+	async function handlePromoteStacked() {
+		if (!run || promotingStacked || !missionStore.canMutate) return;
+		promotingStacked = true;
+		try {
+			await missionStore.promoteRunToStacked(run.id);
+		} finally {
+			promotingStacked = false;
+		}
+	}
+
+	async function handleToggleRunAutoMerge() {
+		if (!run || togglingAutoMerge || !missionStore.canMutate) return;
+		togglingAutoMerge = true;
+		try {
+			await missionStore.updateRunAutoMerge(run.id, !run.auto_merge_when_green);
+		} finally {
+			togglingAutoMerge = false;
+		}
+	}
 
 	let selectedMulti = $state<Record<string, string[]>>({});
 	let customText = $state<Record<string, string>>({});
@@ -670,6 +697,32 @@
 							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/20 hover:bg-ctp-lavender/30 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
 						>
 							Switch Rex to Agent ↗
+						</button>
+					{/if}
+					{#if stackPromo.eligible && missionStore.canMutate}
+						<button
+							type="button"
+							disabled={promotingStacked}
+							onclick={() => void handlePromoteStacked()}
+							title="Upgrade active Plan to stacked delivery mid-run and start the next queued Change on top of the parked PR right now"
+							class="rounded-md border border-ctp-teal/60 bg-ctp-teal/18 hover:bg-ctp-teal/28 px-3 py-1.5 text-xs font-semibold text-ctp-teal cursor-pointer disabled:opacity-50"
+						>
+							{promotingStacked
+								? 'Stacking…'
+								: `Stack Next Change Now (${stackPromo.queuedCount} queued)`}
+						</button>
+					{/if}
+					{#if !runIsFinal && missionStore.canMutate && activePlanPrs.some((p) => p.delivery_mode === 'remote_pr')}
+						<button
+							type="button"
+							disabled={togglingAutoMerge}
+							onclick={() => void handleToggleRunAutoMerge()}
+							title="Opt-in parent→child auto-merge when CI & approval policy pass. Pauses immediately on conflict, review comment, CI failure, or Human Takeover."
+							class="rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 {run.auto_merge_when_green
+								? 'border-ctp-green/60 bg-ctp-green/15 text-ctp-status-green font-semibold'
+								: 'border-ctp-surface1 bg-ctp-surface0 hover:bg-ctp-surface1 text-ctp-subtext1'}"
+						>
+							{run.auto_merge_when_green ? 'Auto-Merge Stack: ON' : 'Auto-Merge Stack: OFF'}
 						</button>
 					{/if}
 					{#if latestAttempt?.status === 'paused_for_takeover'}

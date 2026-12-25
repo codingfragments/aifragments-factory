@@ -44,6 +44,7 @@ import type {
 	PatchRequirementRequest,
 	PollPrRequest,
 	PollPrResponse,
+	PromoteRunToStackedResponse,
 	Project,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
@@ -56,6 +57,7 @@ import type {
 	SteerMode,
 	UpdateProjectRequest,
 	UpdateRepositorySettingsRequest,
+	UpdateRunAutoMergeResponse,
 	WorkflowSpecV2
 } from './generated';
 
@@ -1022,6 +1024,87 @@ export class FactoryMissionStore {
 			const error = err instanceof Error ? err.message : String(err);
 			if (gen === this.modeGeneration) {
 				this.showNotice('error', 'Failed to poll PRs', error);
+			}
+			return { ok: false, error };
+		}
+	}
+
+	/** Track 2C: Mid-run `"Stack Next Change Now"` promotion (`POST /api/runs/{id}/stack-next`). */
+	async promoteRunToStacked(
+		runId: string
+	): Promise<{ ok: true; response: PromoteRunToStackedResponse } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Mid-run stack promotion requires a live daemon connection.'
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const response = await factoryApi.promoteRunToStacked(runId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before promotion completed.' };
+			}
+			await this.refreshState();
+			this.showNotice('success', 'Stacked next Change', response.message);
+			return { ok: true, response };
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen === this.modeGeneration) {
+				this.showNotice('error', 'Failed to promote run to stacked', error);
+			}
+			return { ok: false, error };
+		}
+	}
+
+	/** Track 2C: Opt-in `"Auto-Merge Stack When Green"` toggle (`PUT /api/runs/{id}/auto-merge`). */
+	async updateRunAutoMerge(
+		runId: string,
+		enabled: boolean
+	): Promise<{ ok: true; response: UpdateRunAutoMergeResponse } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			const run = this.snapshot.runs.find((r) => r.id === runId);
+			if (!run) return { ok: false, error: `Run ${runId} not found.` };
+			run.auto_merge_when_green = enabled;
+			this.showNotice(
+				'info',
+				enabled
+					? 'Demo Auto-Merge Stack enabled (preview only)'
+					: 'Demo Auto-Merge Stack disabled'
+			);
+			return {
+				ok: true,
+				response: {
+					ok: true,
+					run,
+					message: enabled ? 'Demo Auto-Merge enabled.' : 'Demo Auto-Merge disabled.'
+				}
+			};
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const response = await factoryApi.updateRunAutoMerge(
+				runId,
+				{ enabled },
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) {
+				return { ok: false, error: 'Connection mode changed before update completed.' };
+			}
+			await this.refreshState();
+			this.showNotice(
+				'success',
+				enabled ? 'Auto-Merge Stack enabled' : 'Auto-Merge Stack disabled',
+				response.message
+			);
+			return { ok: true, response };
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			if (gen === this.modeGeneration) {
+				this.showNotice('error', 'Failed to update Auto-Merge setting', error);
 			}
 			return { ok: false, error };
 		}

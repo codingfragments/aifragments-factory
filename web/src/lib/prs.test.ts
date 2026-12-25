@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildPrRegistryRows,
+	buildStackMergeQueues,
+	canPromoteRunToStacked,
 	countOpenActivePlanPrs,
 	countPrBuckets,
 	filterPrRows,
@@ -249,5 +251,61 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		expect(rows.find((r) => r.pr.id === 'pr-gw-sdk')!.activeMergeBlockedReason).toContain(
 			'Human Takeover'
 		);
+	});
+
+	it('builds ordered Stack Merge Queues and surfaces head-of-stack Merge Next + pause reasons (Track 2C)', () => {
+		const snap = createStaticDemoSnapshot();
+		snap.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge', 'pr.retarget_base'],
+			status: 'active',
+			message: '/plugins/factory-plugin-github.mjs'
+		});
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		sdkChange.status = 'waiting_for_external';
+		snap.stage_attempts = snap.stage_attempts.filter(
+			(a) => !(a.change_id === 'ch-gw-v2-sdk' && a.stage_kind !== 'wait')
+		);
+		snap.gates = snap.gates.filter((g) => g.run_id !== 'run-atlas-stacked-v2');
+		const queues = buildStackMergeQueues(snap);
+		const stack = queues.find((q) => q.runId === 'run-atlas-stacked-v2');
+		expect(stack).toBeDefined();
+		expect(stack!.isStacked).toBe(true);
+		const ids = stack!.rows.map((r) => r.pr.id);
+		expect(ids.indexOf('pr-gw-sdk')).toBeLessThan(ids.indexOf('pr-gw-web-sdk'));
+		expect(stack!.nextMergeableRow?.pr.id).toBe('pr-gw-sdk');
+		expect(stack!.autoMergeEnabled).toBe(false);
+
+		// Conflict pauses the stack queue cleanly
+		const webPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-web-sdk')!;
+		webPr.restack_state = 'conflict';
+		const paused = buildStackMergeQueues(snap).find((q) => q.runId === 'run-atlas-stacked-v2')!;
+		expect(paused.hasConflict).toBe(true);
+		expect(paused.pauseReason).toContain('conflict');
+	});
+
+	it('evaluates mid-run Stack Next Change Now eligibility accurately (Track 2C)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		snap.gates = snap.gates.filter((g) => g.run_id !== runId);
+		const sdkChange = snap.changes.find((c) => c.id === 'ch-gw-v2-sdk')!;
+		sdkChange.status = 'waiting_for_external';
+		const webChange = snap.changes.find((c) => c.id === 'ch-gw-v2-web')!;
+		webChange.status = 'queued';
+		expect(canPromoteRunToStacked(snap, runId)).toEqual({ eligible: true, queuedCount: 1 });
+
+		// Human Takeover blocks promotion immediately
+		const run = snap.runs.find((r) => r.id === runId)!;
+		run.status = 'paused_for_takeover';
+		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
+		run.status = 'waiting_for_external';
+
+		// Restack conflict blocks promotion immediately
+		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		sdkPr.restack_state = 'conflict';
+		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
 	});
 });

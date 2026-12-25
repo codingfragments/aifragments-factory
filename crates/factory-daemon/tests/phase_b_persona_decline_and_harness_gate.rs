@@ -854,6 +854,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             requirement_id: "req-dag-replenish".into(),
             workflow_id: dag_wf.id.clone(),
             workflow_yaml: dag_wf_yaml,
+            auto_merge_when_green: false,
             harness_id: "pi-decline-impl".into(),
             node_id: NodeId::local(),
             node_group_id: None,

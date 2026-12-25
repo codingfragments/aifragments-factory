@@ -3,6 +3,7 @@
 	import CopyPill from '$lib/components/CopyPill.svelte';
 	import {
 		buildPrRegistryRows,
+		buildStackMergeQueues,
 		countPrBuckets,
 		filterPrRows,
 		groupPrRowsByProject,
@@ -14,12 +15,14 @@
 	import type { ChangePrState, MergeMode } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 
+	let viewMode = $state<'registry' | 'queue'>('registry');
 	let projectId = $state('all');
 	let bucket = $state<PrStatusBucket>('all');
 	let query = $state('');
 	let includeSuperseded = $state(false);
+	let togglingAutoMergeRuns = $state<Set<string>>(new Set());
 
-	// Honor initial / deep-linked `/prs?project=<id>` navigation from Hub → Projects
+	// Honor initial / deep-linked `/prs?project=<id>&view=queue` navigation from Hub → Projects
 	let lastUrlProject = $state<string | null>(null);
 	$effect(() => {
 		const raw = page.url.searchParams.get('project')?.trim() || null;
@@ -28,6 +31,9 @@
 			if (raw) {
 				projectId = raw;
 			}
+		}
+		if (page.url.searchParams.get('view') === 'queue') {
+			viewMode = 'queue';
 		}
 	});
 
@@ -44,6 +50,7 @@
 		missionStore.staticMode || isPrPluginActiveInSnapshot(missionStore.snapshot)
 	);
 	const allRows = $derived(buildPrRegistryRows(missionStore.snapshot));
+	const stackQueues = $derived(buildStackMergeQueues(missionStore.snapshot, projectId));
 	const bucketCounts = $derived(
 		countPrBuckets(allRows, { projectId, query, includeSuperseded })
 	);
@@ -51,6 +58,20 @@
 		filterPrRows(allRows, { projectId, bucket, query, includeSuperseded })
 	);
 	const projectGroups = $derived(groupPrRowsByProject(visibleRows));
+
+	async function handleToggleAutoMerge(runId: string, nextEnabled: boolean) {
+		if (!missionStore.canMutate || togglingAutoMergeRuns.has(runId)) return;
+		const next = new Set(togglingAutoMergeRuns);
+		next.add(runId);
+		togglingAutoMergeRuns = next;
+		try {
+			await missionStore.updateRunAutoMerge(runId, nextEnabled);
+		} finally {
+			const done = new Set(togglingAutoMergeRuns);
+			done.delete(runId);
+			togglingAutoMergeRuns = done;
+		}
+	}
 
 	// SSE-safe guard: automatically invalidate an open merge confirmation if the PR becomes
 	// ineligible OR its expected head / base branch changes (P1 #8)!
@@ -204,6 +225,229 @@
 		</div>
 	{/if}
 
+	<!-- View Mode Switcher (Track 2C: All PRs vs Ordered Stack Merge Queue) -->
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div class="inline-flex rounded-lg border border-ctp-surface1 bg-ctp-mantle p-0.5 text-xs" role="tablist" aria-label="PR Registry view">
+			<button
+				type="button"
+				role="tab"
+				aria-selected={viewMode === 'registry'}
+				onclick={() => (viewMode = 'registry')}
+				class="rounded-md px-3 py-1 font-medium transition cursor-pointer {viewMode === 'registry'
+					? 'bg-ctp-lavender/20 text-ctp-lavender'
+					: 'text-ctp-subtext1 hover:text-ctp-text'}"
+			>
+				All PRs
+				<span class="ml-1 font-mono text-[10px] opacity-80">{allRows.length}</span>
+			</button>
+			<button
+				type="button"
+				role="tab"
+				aria-selected={viewMode === 'queue'}
+				onclick={() => (viewMode = 'queue')}
+				class="rounded-md px-3 py-1 font-medium transition cursor-pointer {viewMode === 'queue'
+					? 'bg-ctp-lavender/20 text-ctp-lavender'
+					: 'text-ctp-subtext1 hover:text-ctp-text'}"
+			>
+				Stack Merge Queue
+				<span class="ml-1 font-mono text-[10px] opacity-80">{stackQueues.length}</span>
+			</button>
+		</div>
+	</div>
+
+	{#if viewMode === 'queue'}
+		<!-- Track 2C: Ordered Parent→Child Stack Merge Queue / Inbox -->
+		{#if stackQueues.length === 0}
+			<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext0">
+				<div class="font-medium text-ctp-text">No active open remote PR stacks in the merge queue.</div>
+				<p class="text-[11px] text-ctp-overlay1">
+					Open pull requests from active Plans appear here in strict parent → child merge order with 1-click Merge Next and opt-in Auto-Merge Stack.
+				</p>
+			</div>
+		{:else}
+			<div class="space-y-4">
+				{#each stackQueues as q (q.runId)}
+					{@const togglingAuto = togglingAutoMergeRuns.has(q.runId)}
+					{@const nextRow = q.nextMergeableRow}
+					<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden">
+						<header class="flex flex-wrap items-center justify-between gap-3 border-b border-ctp-surface0 bg-ctp-base/60 px-4 py-3">
+							<div class="min-w-0 space-y-0.5">
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="font-mono text-[10px] uppercase tracking-wider text-ctp-overlay1">
+										{q.projectName}
+									</span>
+									<a
+										href="/runs/{q.runId}"
+										class="text-sm font-semibold text-ctp-text hover:text-ctp-lavender truncate"
+									>
+										{q.runTitle}
+									</a>
+									<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-[10px] text-ctp-subtext1">
+										plan v{q.planVersion} · {q.mergedCount}/{q.totalCount} merged
+									</span>
+									{#if q.isStacked}
+										<span class="rounded border border-ctp-teal/40 bg-ctp-teal/15 px-1.5 py-0.2 font-mono text-[10px] text-ctp-teal">
+											stacked
+										</span>
+									{/if}
+								</div>
+								{#if q.pauseReason && !nextRow}
+									<p class="text-[11px] text-ctp-status-yellow">
+										{q.autoMergeEnabled ? 'Auto-Merge paused: ' : ''}{q.pauseReason}
+									</p>
+								{/if}
+							</div>
+
+							<div class="flex flex-wrap items-center gap-2 text-xs">
+								<label
+									class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] cursor-pointer select-none {q.autoMergeEnabled
+										? 'border-ctp-green/50 bg-ctp-green/12 text-ctp-status-green font-semibold'
+										: 'border-ctp-surface1 bg-ctp-base text-ctp-subtext1'}"
+									title="Opt-in parent→child auto-merge when CI & approval policy pass. Pauses immediately on conflict, review comment, CI failure, or Human Takeover."
+								>
+									<input
+										type="checkbox"
+										checked={q.autoMergeEnabled}
+										disabled={!missionStore.canMutate || !prPluginActive || togglingAuto}
+										onchange={() => void handleToggleAutoMerge(q.runId, !q.autoMergeEnabled)}
+										class="accent-ctp-green"
+									/>
+									<span>{q.autoMergeEnabled ? 'Auto-Merge ON' : 'Auto-Merge Stack'}</span>
+								</label>
+
+								{#if nextRow && nextRow.mergeHeadSha}
+									<button
+										type="button"
+										disabled={!missionStore.canMutate || !prPluginActive || mergingPrIds.has(nextRow.pr.id)}
+										onclick={() => {
+											confirmingMerge = {
+												prId: nextRow.pr.id,
+												expectedHeadSha: nextRow.mergeHeadSha!,
+												baseBranch: nextRow.pr.base_branch
+											};
+											mergeModeOverride = '';
+										}}
+										class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+									>
+										{mergingPrIds.has(nextRow.pr.id)
+											? 'Merging…'
+											: `Merge Next (#${nextRow.pr.pr_number ?? '?'})`}
+									</button>
+								{/if}
+							</div>
+						</header>
+
+						{#if nextRow && confirmingMerge?.prId === nextRow.pr.id}
+							<div class="border-b border-ctp-lavender/40 bg-ctp-lavender/10 px-4 py-3 space-y-2 text-xs">
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<div>
+										<strong class="text-ctp-text">
+											Confirm Merge Next: PR #{nextRow.pr.pr_number} ({nextRow.pr.repo_slug})
+										</strong>
+										<span class="ml-2 font-mono text-[11px] text-ctp-subtext1">
+											{nextRow.pr.branch} → {nextRow.pr.base_branch} @ {confirmingMerge.expectedHeadSha.slice(0, 8)}
+										</span>
+									</div>
+									<div class="flex items-center gap-2">
+										<select
+											bind:value={mergeModeOverride}
+											aria-label="Merge strategy override"
+											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
+										>
+											<option value="">Workflow default</option>
+											<option value="squash">Squash</option>
+											<option value="merge">Merge commit</option>
+											<option value="rebase">Rebase</option>
+										</select>
+										<button
+											type="button"
+											disabled={mergingPrIds.has(nextRow.pr.id)}
+											onclick={() => confirmingMerge && void handleConfirmMerge(confirmingMerge)}
+											class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+										>
+											Confirm Merge
+										</button>
+										<button
+											type="button"
+											onclick={() => {
+												confirmingMerge = null;
+												mergeModeOverride = '';
+											}}
+											class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+										>
+											Cancel
+										</button>
+									</div>
+								</div>
+								{#if mergeErrorByPr[nextRow.pr.id]}
+									<p class="text-[11px] text-ctp-status-red">{mergeErrorByPr[nextRow.pr.id]}</p>
+								{/if}
+							</div>
+						{/if}
+
+						<ol class="divide-y divide-ctp-surface0/70">
+							{#each q.rows as row, idx (row.pr.id)}
+								{@const isNext = nextRow?.pr.id === row.pr.id}
+								{@const safeExternalUrl =
+									row.pr.pr_url && row.pr.pr_url.startsWith('https://') ? row.pr.pr_url : null}
+								<li
+									class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs {isNext
+										? 'bg-ctp-green/5'
+										: ''}"
+									style={row.stackDepth > 0
+										? `padding-left: ${16 + Math.min(row.stackDepth, 4) * 20}px`
+										: undefined}
+								>
+									<div class="flex flex-wrap items-center gap-2 min-w-0">
+										<span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-ctp-surface1 bg-ctp-base font-mono text-[10px] text-ctp-subtext1">
+											{idx + 1}
+										</span>
+										<span class="font-mono text-[11px] text-ctp-lavender font-semibold">
+											{row.pr.repo_slug}#{row.pr.pr_number ?? '?'}
+										</span>
+										{#if safeExternalUrl}
+											<a
+												href={safeExternalUrl}
+												target="_blank"
+												rel="noopener noreferrer"
+												class="font-medium text-ctp-text hover:text-ctp-lavender truncate max-w-[340px]"
+											>
+												{row.pr.pr_title || row.changeTitle} ↗
+											</a>
+										{:else}
+											<span class="font-medium text-ctp-text truncate max-w-[340px]">
+												{row.pr.pr_title || row.changeTitle}
+											</span>
+										{/if}
+										<span class="font-mono text-[10px] text-ctp-overlay1">
+											{row.pr.branch} → {row.pr.base_branch}
+										</span>
+									</div>
+									<div class="flex flex-wrap items-center gap-1.5">
+										{#if isNext}
+											<span class="rounded border border-ctp-green/50 bg-ctp-green/15 px-1.5 py-0.2 font-mono text-[10px] text-ctp-status-green font-semibold">
+												head · ready
+											</span>
+										{/if}
+										<span
+											class="rounded border px-1.5 py-0.2 font-mono text-[10px] {prStateBadgeClass(row.pr.state)}"
+										>
+											{formatPrState(row.pr.state)}
+										</span>
+										{#if row.pr.restack_state !== 'idle'}
+											<span class="rounded border border-ctp-yellow/50 bg-ctp-yellow/15 px-1.5 py-0.2 font-mono text-[10px] text-ctp-status-yellow">
+												restack: {row.pr.restack_state}
+											</span>
+										{/if}
+									</div>
+								</li>
+							{/each}
+						</ol>
+					</section>
+				{/each}
+			</div>
+		{/if}
+	{:else}
 	<!-- Filter Bar -->
 	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3.5 space-y-3">
 		<div class="flex flex-wrap items-center justify-between gap-2">
@@ -533,5 +777,6 @@
 				</section>
 			{/each}
 		</div>
+	{/if}
 	{/if}
 </div>

@@ -1770,6 +1770,274 @@ impl FactoryStore {
     /// Atomically consume a completed parent attempt AND open a `StageKind::Human` attempt +
     /// `HumanStageDecision` gate (plus optional durable `control/pending_action/schedule_loop`
     /// intent when entering a ChangeLoop-scoped Human stage frees a Change harness slot — P0 #4 & P1 #3).
+    /// Atomically promote an active `Plan` from `rebase_on_main` to `stacked` mid-run
+    /// (`POST /api/runs/{id}/stack-next` — Track 2C / Locked Decision #8):
+    /// 1. Validates Run is advanceable & NOT `PausedForTakeover | NeedsIntervention | Paused`.
+    /// 2. Validates Active `Plan` exists with zero pending human gates, zero `PausedForTakeover`
+    ///    Changes/Attempts, zero `RestackState::Conflict` PRs, >= 1 Change parked in
+    ///    `WaitingForExternal` with verified `expected_head_sha`, and >= 1 `Queued` successor Change.
+    /// 3. Persists `branch_strategy: stacked` into `active_plan.delivery_override_json` (preserving
+    ///    any existing `execution` / `max_concurrent_changes`), promotes all `Queued` Changes to
+    ///    `BranchStrategy::Stacked`, records an audit `RunComment`, and writes durable
+    ///    `control/pending_action/schedule_loop` in ONE `BEGIN IMMEDIATE` transaction!
+    pub fn promote_active_plan_to_stacked_atomic(
+        &self,
+        run_id: &str,
+        now_ms: i64,
+    ) -> StoreResult<(String, Vec<String>)> {
+        self.with_write_tx(|tx| {
+            let (run_status_s, req_id): (String, String) = tx
+                .query_row(
+                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let run_status: RunStatus = decode_enum("runs.status", &run_status_s)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot promote run `{run_id}` to stacked while status is `{run_status:?}`"
+                )));
+            }
+            let has_pending_gate = self
+                .list_gates(true)?
+                .iter()
+                .any(|g| g.run_id == run_id && g.status == GateStatus::Pending);
+            if has_pending_gate {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while a human gate is pending".into(),
+                ));
+            }
+            let any_paused_att = self
+                .list_stage_attempts(Some(run_id))?
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover);
+            if any_paused_att {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while Human Takeover is active".into(),
+                ));
+            }
+
+            let mut active_plan = self.get_active_plan(run_id)?.ok_or_else(|| {
+                StoreError::TransitionConflict(format!("run `{run_id}` has no active Plan"))
+            })?;
+            let changes = self.list_changes(Some(run_id), Some(&active_plan.id))?;
+            if changes
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while a Change is PausedForTakeover".into(),
+                ));
+            }
+            let all_prs = self.list_change_repo_prs(None)?;
+            let plan_prs: Vec<&ChangeRepoPr> = all_prs
+                .iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == active_plan.id)
+                .collect();
+            if plan_prs
+                .iter()
+                .any(|p| p.restack_state == RestackState::Conflict)
+            {
+                return Err(StoreError::TransitionConflict(
+                    "cannot promote run to stacked while an active PR has a restack conflict".into(),
+                ));
+            }
+
+            let has_waiting_predecessor = changes.iter().any(|c| {
+                c.status == ChangeStatus::WaitingForExternal
+                    && !c.target_repos.is_empty()
+                    && c.target_repos.iter().all(|rid| {
+                        plan_prs.iter().any(|p| {
+                            p.change_id == c.id
+                                && p.repo_id == *rid
+                                && p.expected_head_sha
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
+            });
+            if !has_waiting_predecessor {
+                return Err(StoreError::TransitionConflict(
+                    "Stack Next Change Now requires a predecessor Change parked in PR review wait with a verified head SHA".into(),
+                ));
+            }
+
+            let queued_changes: Vec<Change> = changes
+                .into_iter()
+                .filter(|c| c.status == ChangeStatus::Queued)
+                .collect();
+            if queued_changes.is_empty() {
+                return Err(StoreError::TransitionConflict(
+                    "no Queued successor Changes remain in the active Plan to stack".into(),
+                ));
+            }
+
+            // Merge `branch_strategy: "stacked"` into `delivery_override_json` while preserving any
+            // existing `execution` / `max_concurrent_changes` fields!
+            let mut ov_obj = active_plan
+                .delivery_override_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            ov_obj.insert(
+                "branch_strategy".into(),
+                serde_json::Value::String("stacked".into()),
+            );
+            active_plan.delivery_override_json =
+                Some(serde_json::Value::Object(ov_obj).to_string());
+            self.upsert_plan(&active_plan)?;
+
+            let mut promoted_ids = Vec::with_capacity(queued_changes.len());
+            for mut ch in queued_changes {
+                ch.branch_strategy = BranchStrategy::Stacked;
+                ch.updated_at_ms = now_ms;
+                promoted_ids.push(ch.id.clone());
+                self.upsert_change(&ch)?;
+            }
+
+            // Durable audit trail in `run_comments`!
+            self.insert_run_comment(&RunComment {
+                id: format!("rc-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                requirement_id: req_id,
+                stage_id: Some("pr_review_wait".into()),
+                attempt_id: None,
+                body: format!(
+                    "Operator promoted active Plan v{} to stacked delivery mid-run (Stack Next Change Now; {} queued Change(s) promoted).",
+                    active_plan.version,
+                    promoted_ids.len()
+                ),
+                created_at_ms: now_ms,
+            })?;
+
+            // Durable crash-safe `schedule_loop` intent!
+            let intent_content = serde_json::json!({ "kind": "schedule_loop" }).to_string();
+            self.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-stack-{}", uuid::Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                change_id: None,
+                scope_kind: TaskMemoryScopeKind::Initiative,
+                mem_key: "control/pending_action/schedule_loop".into(),
+                content: intent_content,
+                content_sha256: format!("stack-promote-{run_id}-{now_ms}"),
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+
+            Ok((active_plan.id, promoted_ids))
+        })
+    }
+
+    /// Atomically retire a Change's stale `WaitingForExternal` wait after a Git-clean restack
+    /// and enqueue a local `test_review` verification attempt (`verify_after_restack` — Track 2C).
+    /// Returns `Ok(true)` if enqueued, or `Ok(false)` if the Run/Change is paused, non-waiting,
+    /// or no longer on the active Plan.
+    pub fn enqueue_post_restack_verify_attempt_atomic(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        next_attempt: &StageAttempt,
+        now_ms: i64,
+    ) -> StoreResult<bool> {
+        self.with_write_tx(|tx| {
+            let run_status_s: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(rs) = run_status_s else {
+                return Ok(false);
+            };
+            let run_status: RunStatus = decode_enum("runs.status", &rs)?;
+            if matches!(
+                run_status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Ok(false);
+            }
+            let active_plan_id = self.get_active_plan(run_id)?.map(|p| p.id);
+            let Some(mut ch) = self
+                .list_changes(Some(run_id), None)?
+                .into_iter()
+                .find(|c| c.id == change_id)
+            else {
+                return Ok(false);
+            };
+            if active_plan_id.as_deref() != Some(ch.plan_id.as_str())
+                || ch.status != ChangeStatus::WaitingForExternal
+            {
+                return Ok(false);
+            }
+            let attempts = self.list_stage_attempts(Some(run_id))?;
+            if attempts.iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
+            }) {
+                return Ok(false);
+            }
+
+            // Retire any active pending `ExternalWait` belonging to `change_id` cleanly!
+            let pending_waits = self.list_external_waits(Some(run_id), true)?;
+            for w in pending_waits {
+                let owned_by_change = attempts.iter().any(|a| {
+                    a.id == w.attempt_id
+                        && a.stage_kind == StageKind::Wait
+                        && a.change_id.as_deref() == Some(change_id)
+                });
+                if owned_by_change {
+                    tx.execute(
+                        "UPDATE external_waits
+                         SET status = 'resolved', resolved_at_ms = COALESCE(resolved_at_ms, ?1),
+                             consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![now_ms, w.id, run_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = 'succeeded', consumed_at_ms = COALESCE(consumed_at_ms, ?1),
+                             ended_at_ms = COALESCE(ended_at_ms, ?1)
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![now_ms, w.attempt_id, run_id],
+                    )?;
+                }
+            }
+
+            self.upsert_stage_attempt(next_attempt)?;
+            ch.status = ChangeStatus::Running;
+            ch.current_stage = Some(next_attempt.stage_id.clone());
+            ch.updated_at_ms = now_ms;
+            self.upsert_change(&ch)?;
+            let all_changes = self.list_changes(Some(run_id), Some(&ch.plan_id))?;
+            let agg_s = encode_enum(&aggregate_run_status_from_changes(&all_changes))?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![agg_s, now_ms, run_id],
+            )?;
+            Ok(true)
+        })
+    }
+
     /// Atomically persist all locally-delivered `ChangeRepoPr` rows, verify Run/Plan/Change/Takeover
     /// & gate/attempt invariants, consume the triggering attempt or resolved human gate, mark
     /// `Change::Merged`, and either finalize a flat singleton (`runs` + `requirements` -> `completed`)

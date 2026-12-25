@@ -1187,3 +1187,31 @@ pub struct ResolveEffectiveDeliveryResponse {
     pub pr_plugin_active: bool,
     pub repositories: Vec<EffectiveRepoDeliveryInfo>,
 }
+
+// ---- Track 2C: Mid-Run Stack Promotion & Opt-In Auto-Merge Stack When Green ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PromoteRunToStackedResponse {
+    pub ok: bool,
+    pub run_id: String,
+    pub plan_id: String,
+    pub promoted_change_ids: Vec<String>,
+    #[serde(default)]
+    pub dispatched_change_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateRunAutoMergeRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateRunAutoMergeResponse {
+    pub ok: bool,
+    pub run: Run,
+    pub message: String,
+}

@@ -513,6 +513,7 @@ impl FactoryEngine {
             workflow_yaml,
             workflow_params: Default::default(),
             pinned_delivery_modes: Default::default(),
+            auto_merge_when_green: false,
             harness_id: resolved_run_harness_id.clone(),
             node_id: selected_node_id.clone(),
             node_group_id: input
@@ -2455,6 +2456,7 @@ impl FactoryEngine {
             workflow_yaml,
             workflow_params: resolved_workflow_params,
             pinned_delivery_modes,
+            auto_merge_when_green: workflow.delivery.auto_merge_when_green,
             harness_id: resolved_run_harness_id.clone(),
             node_id: selected_node_id.clone(),
             node_group_id: input
@@ -3224,7 +3226,22 @@ impl FactoryEngine {
             }
             V2TransitionTarget::Stage(next_stage_id) => {
                 let in_change = completed_attempt.change_id.is_some();
-                let next_stage = find_stage_v2(&workflow, &next_stage_id, in_change)?;
+                // Track 2C (`verify_after_restack`): when a local post-restack `test_review` PASSES,
+                // `restack_change_repo_pr` already force-pushed the exact verified commit SHA —
+                // return directly to `pr_review_wait` (skipping redundant `pr_signoff` / `push_pr`!).
+                // If `test_review` returned `BacktrackImplement`, `next_stage_id` is `implement` and
+                // runs the normal `implement -> test_review -> push_pr` fix cycle!
+                let effective_next_id = if in_change
+                    && completed_attempt.stage_id == "test_review"
+                    && completed_attempt.verdict == Some(StageVerdict::Pass)
+                    && completed_attempt.transition_reason.as_deref() == Some("post_restack_verify")
+                    && find_stage_v2(&workflow, "pr_review_wait", true).is_ok()
+                {
+                    "pr_review_wait".to_string()
+                } else {
+                    next_stage_id
+                };
+                let next_stage = find_stage_v2(&workflow, &effective_next_id, in_change)?;
                 let reason = completed_attempt
                     .outcome_transition
                     .as_deref()
@@ -6670,6 +6687,11 @@ impl FactoryEngine {
             {
                 Ok(RestackOutcome::Completed { new_head_sha }) => {
                     recovered += 1;
+                    // Track 2C (`verify_after_restack`): trigger local `test_review` on the
+                    // cleanly rebased child Change if enabled on this workflow!
+                    let _ = self
+                        .maybe_enqueue_post_restack_verify(store, run_id, &pr.change_id, now_ms)
+                        .await;
                     // Descendants were ALREADY atomically marked `Pending` inside `restack_change_repo_pr`!
                     recovered += self
                         .cascade_restack_descendants(
@@ -6771,6 +6793,14 @@ impl FactoryEngine {
             {
                 Ok(RestackOutcome::Completed { new_head_sha }) => {
                     restacked += 1;
+                    let _ = self
+                        .maybe_enqueue_post_restack_verify(
+                            store,
+                            run_id,
+                            &child_pr.change_id,
+                            now_ms,
+                        )
+                        .await;
                     // Grandchildren ALREADY marked `Pending` atomically inside `restack_change_repo_pr`!
                     restacked += self
                         .cascade_restack_descendants(
@@ -6793,6 +6823,329 @@ impl FactoryEngine {
             }
         }
         Ok(restacked)
+    }
+
+    /// Track 2C: If `workflow.delivery.stacked.verify_after_restack` is enabled, atomically retire
+    /// `change_id`'s stale `ExternalWait` and launch local `test_review` (`post_restack_verify`) so
+    /// semantic breakages from parent PR changes are caught even without remote CI!
+    async fn maybe_enqueue_post_restack_verify(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        change_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<bool> {
+        let maybe_att = with_store(store, |s| {
+            let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == run_id) else {
+                return Ok(None);
+            };
+            if &run.node_id != self.transport.node_id() {
+                return Ok(None);
+            }
+            let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml) else {
+                return Ok(None);
+            };
+            if !wf.delivery.stacked.verify_after_restack {
+                return Ok(None);
+            }
+            // Wait until ALL active-plan PRs for `change_id` are `RestackState::Idle` so multi-repo
+            // child Changes never launch `test_review` while a sibling repo is still rebasing or conflicted!
+            let Some(active_plan) = s.get_active_plan(run_id)? else {
+                return Ok(None);
+            };
+            let ch_prs: Vec<ChangeRepoPr> = s
+                .list_change_repo_prs(Some(change_id))?
+                .into_iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == active_plan.id)
+                .collect();
+            if ch_prs.is_empty() || ch_prs.iter().any(|p| p.restack_state != RestackState::Idle) {
+                return Ok(None);
+            }
+            let Ok(verify_stage) = find_stage_v2(&wf, "test_review", true) else {
+                return Ok(None);
+            };
+            if verify_stage.kind != StageKind::Harness {
+                return Ok(None);
+            }
+            let Ok(persona) =
+                resolve_persona_strict(s, verify_stage.persona.as_deref().unwrap_or_default())
+            else {
+                return Ok(None);
+            };
+            let prior = s.list_stage_attempts(Some(run_id))?;
+            let next_no = prior
+                .iter()
+                .filter(|a| {
+                    a.stage_id == verify_stage.id && a.change_id.as_deref() == Some(change_id)
+                })
+                .map(|a| a.attempt_no)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let att = StageAttempt {
+                id: format!("att-{}", Uuid::new_v4().simple()),
+                run_id: run_id.to_string(),
+                change_id: Some(change_id.to_string()),
+                stage_id: verify_stage.id.clone(),
+                stage_kind: StageKind::Harness,
+                board_column: verify_stage.board_column,
+                stage_label: Some("Post-Restack Test & Review".into()),
+                attempt_no: next_no,
+                parent_attempt_id: prior
+                    .iter()
+                    .rev()
+                    .find(|a| a.change_id.as_deref() == Some(change_id))
+                    .map(|a| a.id.clone()),
+                transition_reason: Some("post_restack_verify".into()),
+                node_id: Some(run.node_id),
+                harness_id: None,
+                persona_id: Some(persona.id),
+                mux_handle: None,
+                last_event_offset: 0,
+                status: StageAttemptStatus::Queued,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            if s.enqueue_post_restack_verify_attempt_atomic(run_id, change_id, &att, now_ms)? {
+                Ok(Some(att.id))
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(att_id) = maybe_att {
+            let _ = self.launch_queued_v2_attempt(store, run_id, &att_id).await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Track 2C (Locked Decision #8): Mid-run `"Stack Next Change Now"` promotion.
+    /// Invoked strictly under `state.run_lock(run_id)`!
+    pub async fn promote_run_to_stacked_now(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<PromoteRunToStackedResponse> {
+        let run = with_store(store, |s| {
+            s.list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })
+        })?;
+        self.assert_run_pinned_to_transport(&run)?;
+
+        let (plan_id, promoted_change_ids) = with_store(store, |s| {
+            Ok(s.promote_active_plan_to_stacked_atomic(run_id, now_ms)?)
+        })?;
+
+        // Immediately schedule & dispatch the newly eligible stacked Change N+1!
+        let _ = self
+            .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
+            .await?;
+
+        let dispatched_change_id = with_store(store, |s| {
+            Ok(s.list_changes(Some(run_id), Some(&plan_id))?
+                .into_iter()
+                .find(|c| promoted_change_ids.contains(&c.id) && c.status != ChangeStatus::Queued)
+                .map(|c| c.id))
+        })?;
+
+        let message = match &dispatched_change_id {
+            Some(cid) => format!(
+                "Promoted {} queued Change(s) to stacked delivery and dispatched `{cid}`.",
+                promoted_change_ids.len()
+            ),
+            None => format!(
+                "Promoted {} queued Change(s) to stacked delivery (queued for next admission slot).",
+                promoted_change_ids.len()
+            ),
+        };
+
+        Ok(PromoteRunToStackedResponse {
+            ok: true,
+            run_id: run_id.to_string(),
+            plan_id,
+            promoted_change_ids,
+            dispatched_change_id,
+            message,
+        })
+    }
+
+    /// Track 2C (Locked Decision #9): Opt-in `"Auto-Merge Stack When Green"`.
+    /// Invoked strictly under `state.run_lock(run_id)`!
+    ///
+    /// Strictly merges AT MOST ONE head-of-stack remote PR per call via our hardened
+    /// `active_merge_pr` (parent->child order, head-SHA pinned, live CI + `RepoApprovalPolicy`
+    /// verified, immediately pausing on any conflict, review comment, CI failure, or takeover!).
+    pub async fn reconcile_auto_merge_stack_for_run(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<bool> {
+        if self.pr_plugin.is_none() {
+            return Ok(false);
+        }
+        let candidate: Option<(String, String)> = with_store(store, |s| {
+            let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == run_id) else {
+                return Ok(None);
+            };
+            if !run.auto_merge_when_green || &run.node_id != self.transport.node_id() {
+                return Ok(None);
+            }
+            if matches!(
+                run.status,
+                RunStatus::PausedForTakeover
+                    | RunStatus::NeedsIntervention
+                    | RunStatus::Paused
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled
+            ) {
+                return Ok(None);
+            }
+            // Pause immediately on any pending human gate!
+            if s.list_gates(true)?
+                .iter()
+                .any(|g| g.run_id == run_id && g.status == GateStatus::Pending)
+            {
+                return Ok(None);
+            }
+            let Some(active_plan) = s.get_active_plan(run_id)? else {
+                return Ok(None);
+            };
+            let changes = s.list_changes(Some(run_id), Some(&active_plan.id))?;
+            if changes
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Ok(None);
+            }
+            let attempts = s.list_stage_attempts(Some(run_id))?;
+            if attempts
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+            {
+                return Ok(None);
+            }
+            let all_prs = s.list_change_repo_prs(None)?;
+            let plan_prs: Vec<&ChangeRepoPr> = all_prs
+                .iter()
+                .filter(|p| p.run_id == run_id && p.plan_id == active_plan.id)
+                .collect();
+            // Pause entire stack immediately on ANY restack conflict!
+            if plan_prs
+                .iter()
+                .any(|p| p.restack_state == RestackState::Conflict)
+            {
+                return Ok(None);
+            }
+
+            let pending_waits = s.list_external_waits(Some(run_id), true)?;
+            let repos = s.list_repositories()?;
+
+            // Scan Changes in creation/plan order for the earliest head-of-stack eligible remote PR!
+            let mut waiting_changes: Vec<&Change> = changes
+                .iter()
+                .filter(|c| c.status == ChangeStatus::WaitingForExternal)
+                .collect();
+            waiting_changes.sort_by_key(|c| c.created_at_ms);
+
+            for ch in waiting_changes {
+                let has_live_wait = pending_waits.iter().any(|w| {
+                    w.status == ExternalWaitStatus::Pending
+                        && w.consumed_at_ms.is_none()
+                        && attempts.iter().any(|a| {
+                            a.id == w.attempt_id
+                                && a.stage_kind == StageKind::Wait
+                                && a.status == StageAttemptStatus::WaitingForExternal
+                                && a.change_id.as_deref() == Some(ch.id.as_str())
+                        })
+                        && s.is_attempt_current_and_unconsumed(run_id, &w.attempt_id)
+                            .unwrap_or(false)
+                });
+                if !has_live_wait {
+                    continue;
+                }
+                let mut ch_prs: Vec<&ChangeRepoPr> = plan_prs
+                    .iter()
+                    .copied()
+                    .filter(|p| p.change_id == ch.id)
+                    .collect();
+                ch_prs.sort_by_key(|p| p.merge_order);
+                for pr in ch_prs {
+                    if pr.delivery_mode != DeliveryMode::RemotePr
+                        || pr.pr_number.is_none()
+                        || pr.restack_state != RestackState::Idle
+                        || matches!(
+                            pr.state,
+                            ChangePrState::Merged
+                                | ChangePrState::ClosedWithoutMerge
+                                | ChangePrState::ChecksFailed
+                                | ChangePrState::ChangesRequested
+                                | ChangePrState::Draft
+                        )
+                        || pr
+                            .checks_summary
+                            .as_ref()
+                            .is_some_and(|cs| cs.failed > 0 || cs.pending > 0)
+                    {
+                        continue;
+                    }
+                    let Some(expected_sha) = pr
+                        .expected_head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if let Some(ref pid) = pr.parent_change_id {
+                        let parent_merged = plan_prs.iter().any(|pp| {
+                            pp.change_id == *pid
+                                && pp.repo_id == pr.repo_id
+                                && pp.state == ChangePrState::Merged
+                        });
+                        if !parent_merged {
+                            continue;
+                        }
+                    }
+                    let default_branch = repos
+                        .iter()
+                        .find(|r| r.id == pr.repo_id)
+                        .map(|r| r.default_branch.as_str())
+                        .unwrap_or("main");
+                    if pr.base_branch != default_branch {
+                        continue;
+                    }
+                    return Ok(Some((pr.id.clone(), expected_sha.to_string())));
+                }
+            }
+            Ok(None)
+        })?;
+
+        let Some((pr_id, expected_sha)) = candidate else {
+            return Ok(false);
+        };
+
+        // Delegate 100% to hardened `active_merge_pr` (live poll, CI, RepoApprovalPolicy, takeover reload,
+        // SHA pin, durable wait consumption, and child restack)! Non-ready PRs (pending CI / review)
+        // cleanly return `InvalidState` and wait for the next poll without erroring the watcher.
+        match self
+            .active_merge_pr(store, &pr_id, &expected_sha, None, now_ms)
+            .await
+        {
+            Ok(resp) => Ok(resp.ok),
+            Err(EngineError::InvalidState(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6868,6 +7221,14 @@ impl FactoryEngine {
                 {
                     Ok(RestackOutcome::Completed { new_head_sha }) => {
                         cascaded += 1;
+                        let _ = self
+                            .maybe_enqueue_post_restack_verify(
+                                store,
+                                run_id,
+                                &child.change_id,
+                                now_ms,
+                            )
+                            .await;
                         queue.push_back((child.change_id, child.branch, new_head_sha));
                     }
                     Ok(RestackOutcome::ConflictDetected { .. }) => {
@@ -8176,12 +8537,14 @@ impl FactoryEngine {
         {
             plan_to_activate.delivery_override_json = serde_json::to_string(ov).ok();
         }
+        let live_delivery_override =
+            crate::plan_v2::extract_plan_delivery_override(&plan_to_activate);
         let (effective_delivery, effective_exec_mode, effective_plan_cap) =
             crate::plan_v2::apply_plan_delivery_override(
                 &workflow.delivery,
                 exec_mode,
                 loop_stage.max_concurrent_changes,
-                parsed.delivery_override.as_ref(),
+                live_delivery_override.as_ref(),
             );
 
         let mut changes = existing_changes;
@@ -8500,12 +8863,36 @@ impl FactoryEngine {
         // divergent mixed parents (e.g. Parent A on `factory/int` + Parent B merged into `main`)
         // fail closed instead of silently losing Parent B's work!
         for repo in &target_repo_objs {
-            let all_same_repo_parents: Vec<&Change> = change
+            let mut all_same_repo_parents: Vec<&Change> = change
                 .depends_on
                 .iter()
                 .filter_map(|dep| plan_changes.iter().find(|c| c.slug == *dep || c.id == *dep))
                 .filter(|p| p.target_repos.iter().any(|rid| rid == &repo.id))
                 .collect();
+
+            // Track 2C: In Sequential stacked Plans where `plan.yaml` omits explicit `depends_on`,
+            // treat the most recent earlier Change parked in `WaitingForExternal` with a verified PR
+            // touching `repo.id` as the implicit stacked parent so Change N+1 branches cleanly off
+            // Change N's head SHA (never interfering with independent parallel `DependencyDag` siblings!).
+            if all_same_repo_parents.is_empty()
+                && change.branch_strategy == BranchStrategy::Stacked
+                && let Some(cur_pos) = plan_changes.iter().position(|c| c.id == change.id)
+                && let Some(implicit_parent) = plan_changes[..cur_pos].iter().rev().find(|p| {
+                    p.target_repos.iter().any(|rid| rid == &repo.id)
+                        && p.status == ChangeStatus::WaitingForExternal
+                        && plan_prs.iter().any(|pr| {
+                            pr.plan_id == change.plan_id
+                                && pr.change_id == p.id
+                                && pr.repo_id == repo.id
+                                && pr
+                                    .expected_head_sha
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        })
+                })
+            {
+                all_same_repo_parents.push(implicit_parent);
+            }
 
             let needs_non_default_override = all_same_repo_parents.iter().any(|p| {
                 (change.branch_strategy == BranchStrategy::Stacked
@@ -10391,6 +10778,18 @@ impl FactoryEngine {
                         mark_children_pending_for_repos.push(repo.id.clone());
                         keys_to_delete.push((Some(cid.clone()), conflict_key));
                         cleared_conflict_repos.insert(repo.id.clone());
+                    }
+
+                    // Track 2C (`restack_timing: eager`): when an open parent PR repushes a new
+                    // head SHA (e.g. after addressing PR review comments on PR #2!), immediately
+                    // mark same-repo stacked child PRs (`PR #3`) `RestackState::Pending` so they
+                    // rebase onto PR #2's new commits without waiting for PR #2 to merge!
+                    if workflow.delivery.stacked.restack_timing == RestackTiming::Eager
+                        && let Some(prev) = existing_pr
+                        && prev.expected_head_sha.as_deref() != Some(entry.head_sha.as_str())
+                        && !mark_children_pending_for_repos.contains(&repo.id)
+                    {
+                        mark_children_pending_for_repos.push(repo.id.clone());
                     }
 
                     // P0 #4 & P1 #5: Late child/grandchild publication reconciliation!

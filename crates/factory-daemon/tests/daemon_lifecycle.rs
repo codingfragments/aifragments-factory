@@ -251,6 +251,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             requirement_id: "req1".into(),
             workflow_id: "default-sdlc-v1".into(),
             workflow_yaml: DEFAULT_WORKFLOW_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: None,

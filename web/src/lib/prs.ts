@@ -447,3 +447,215 @@ export function isConfirmingMergeStillValid(
 		row.pr.base_branch === confirming.baseBranch
 	);
 }
+
+// ---- Track 2C: Stack Merge Queue / Inbox & Mid-Run Stack Promotion ----
+
+export interface StackMergeQueueGroup {
+	runId: string;
+	runTitle: string;
+	runStatus: RunStatus;
+	projectId: string;
+	projectName: string;
+	planVersion: number;
+	autoMergeEnabled: boolean;
+	isStacked: boolean;
+	hasConflict: boolean;
+	pauseReason: string | null;
+	openCount: number;
+	mergedCount: number;
+	totalCount: number;
+	/** Ordered parent→child active-Plan remote PR rows for this Run. */
+	rows: PrRegistryRow[];
+	/** Earliest head-of-stack PR currently eligible for 1-click `Merge Next`. */
+	nextMergeableRow: PrRegistryRow | null;
+}
+
+/**
+ * Group active-Plan remote PRs by Run into ordered parent→child Stack Merge Queues (Track 2C).
+ * Surfaces the earliest eligible head-of-stack PR (`nextMergeableRow`) for 1-click Merge Next
+ * and reports why an auto-merge stack is currently paused (conflict, takeover, gate, CI, or review).
+ */
+export function buildStackMergeQueues(
+	snapshot: FactorySnapshot,
+	projectId = 'all'
+): StackMergeQueueGroup[] {
+	const allRows = buildPrRegistryRows(snapshot).filter(
+		(r) =>
+			r.isActivePlan &&
+			r.pr.delivery_mode === 'remote_pr' &&
+			(projectId === 'all' || r.projectId === projectId)
+	);
+	const byRun = new Map<string, PrRegistryRow[]>();
+	for (const r of allRows) {
+		const list = byRun.get(r.pr.run_id) ?? [];
+		list.push(r);
+		byRun.set(r.pr.run_id, list);
+	}
+
+	const runById = new Map(snapshot.runs.map((r) => [r.id, r]));
+	const pendingGatesByRun = new Set(
+		snapshot.gates.filter((g) => g.status === 'pending').map((g) => g.run_id)
+	);
+
+	const queues: StackMergeQueueGroup[] = [];
+	for (const [runId, rawRows] of byRun) {
+		const openCount = rawRows.filter(
+			(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
+		).length;
+		if (openCount === 0) continue;
+
+		// Topologically order parent→child within this Run
+		const byId = new Map(rawRows.map((r) => [r.pr.id, r]));
+		const kids = new Map<string, PrRegistryRow[]>();
+		const roots: PrRegistryRow[] = [];
+		const cmp = (a: PrRegistryRow, b: PrRegistryRow) =>
+			a.pr.merge_order - b.pr.merge_order ||
+			a.stackDepth - b.stackDepth ||
+			(a.pr.repo_slug < b.pr.repo_slug ? -1 : a.pr.repo_slug > b.pr.repo_slug ? 1 : 0);
+
+		for (const r of rawRows) {
+			if (r.parentPrId && byId.has(r.parentPrId)) {
+				const arr = kids.get(r.parentPrId) ?? [];
+				arr.push(r);
+				kids.set(r.parentPrId, arr);
+			} else {
+				roots.push(r);
+			}
+		}
+		roots.sort(cmp);
+		const ordered: PrRegistryRow[] = [];
+		const seen = new Set<string>();
+		const walk = (n: PrRegistryRow) => {
+			if (seen.has(n.pr.id)) return;
+			seen.add(n.pr.id);
+			ordered.push(n);
+			for (const c of (kids.get(n.pr.id) ?? []).sort(cmp)) walk(c);
+		};
+		for (const rt of roots) walk(rt);
+		for (const r of rawRows) {
+			if (!seen.has(r.pr.id)) ordered.push(r);
+		}
+
+		const run = runById.get(runId);
+		const first = ordered[0];
+		const hasConflict = ordered.some((r) => r.pr.restack_state === 'conflict');
+		const isStacked =
+			ordered.length > 1 || ordered.some((r) => r.parentPrId !== null || r.stackDepth > 0);
+		const nextMergeableRow =
+			ordered.find(
+				(r) =>
+					r.pr.state !== 'merged' &&
+					r.pr.state !== 'closed_without_merge' &&
+					r.canActiveMerge
+			) ?? null;
+
+		let pauseReason: string | null = null;
+		if (run?.status === 'paused_for_takeover') {
+			pauseReason = 'Paused for Human Takeover';
+		} else if (hasConflict) {
+			pauseReason = 'Paused on restack merge conflict';
+		} else if (pendingGatesByRun.has(runId)) {
+			pauseReason = 'Waiting on pending human gate';
+		} else if (run?.status === 'needs_intervention' || run?.status === 'paused') {
+			pauseReason = 'Run requires operator intervention';
+		} else if (!nextMergeableRow) {
+			const headOpen = ordered.find(
+				(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
+			);
+			pauseReason = headOpen?.activeMergeBlockedReason ?? 'Waiting for head PR checks/review';
+		}
+
+		queues.push({
+			runId,
+			runTitle: first.runTitle,
+			runStatus: first.runStatus,
+			projectId: first.projectId,
+			projectName: first.projectName,
+			planVersion: first.planVersion,
+			autoMergeEnabled: run?.auto_merge_when_green ?? false,
+			isStacked,
+			hasConflict,
+			pauseReason,
+			openCount,
+			mergedCount: ordered.filter((r) => r.pr.state === 'merged').length,
+			totalCount: ordered.length,
+			rows: ordered,
+			nextMergeableRow
+		});
+	}
+
+	// Prioritize stacks with a mergeable head PR first, then multi-PR stacks, then project/title
+	queues.sort((a, b) => {
+		const aReady = a.nextMergeableRow ? 0 : 1;
+		const bReady = b.nextMergeableRow ? 0 : 1;
+		if (aReady !== bReady) return aReady - bReady;
+		if (a.isStacked !== b.isStacked) return a.isStacked ? -1 : 1;
+		return a.runTitle.localeCompare(b.runTitle);
+	});
+	return queues;
+}
+
+/**
+ * Exact client mirror of `promote_active_plan_to_stacked_atomic` eligibility (Track 2C):
+ * returns `true` when the Run is parked in `pr_review_wait` with a verified head SHA and has at
+ * least one `queued` successor Change ready to stack right now.
+ */
+export function canPromoteRunToStacked(
+	snapshot: FactorySnapshot,
+	runId: string
+): { eligible: boolean; queuedCount: number } {
+	const run = snapshot.runs.find((r) => r.id === runId);
+	if (!run) return { eligible: false, queuedCount: 0 };
+	if (
+		run.status === 'paused_for_takeover' ||
+		run.status === 'needs_intervention' ||
+		run.status === 'paused' ||
+		run.status === 'completed' ||
+		run.status === 'failed' ||
+		run.status === 'cancelled'
+	) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	if (snapshot.gates.some((g) => g.run_id === runId && g.status === 'pending')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	if (
+		snapshot.stage_attempts.some(
+			(a) => a.run_id === runId && a.status === 'paused_for_takeover'
+		)
+	) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const activePlan = (snapshot.plans ?? []).find(
+		(p) => p.run_id === runId && p.status === 'active'
+	);
+	if (!activePlan) return { eligible: false, queuedCount: 0 };
+
+	const planChanges = (snapshot.changes ?? []).filter(
+		(c) => c.run_id === runId && c.plan_id === activePlan.id
+	);
+	if (planChanges.some((c) => c.status === 'paused_for_takeover')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const planPrs = (snapshot.change_repo_prs ?? []).filter(
+		(p) => p.run_id === runId && p.plan_id === activePlan.id
+	);
+	if (planPrs.some((p) => p.restack_state === 'conflict')) {
+		return { eligible: false, queuedCount: 0 };
+	}
+	const hasWaitingPredecessor = planChanges.some(
+		(c) =>
+			c.status === 'waiting_for_external' &&
+			c.target_repos.length > 0 &&
+			c.target_repos.every((rid) =>
+				planPrs.some(
+					(p) =>
+						p.change_id === c.id &&
+						p.repo_id === rid &&
+						Boolean(p.expected_head_sha?.trim())
+				)
+			)
+	);
+	const queuedCount = planChanges.filter((c) => c.status === 'queued').length;
+	return { eligible: hasWaitingPredecessor && queuedCount > 0, queuedCount };
+}

@@ -873,6 +873,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             requirement_id: "req-deleted-ng".into(),
             workflow_id: "bugfix-fast-v2".into(),
             workflow_yaml: factory_engine::BUGFIX_FAST_V2_YAML.into(),
+            auto_merge_when_green: false,
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: Some("group-vanished-concurrently".into()),
