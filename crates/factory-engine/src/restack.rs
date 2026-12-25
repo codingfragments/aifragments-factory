@@ -1077,32 +1077,35 @@ fn complete_pr_and_mark_children_pending(
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
     let require_verify = match s.list_runs()?.into_iter().find(|r| r.id == pr.run_id) {
-        Some(run) if !run.workflow_yaml.trim().is_empty() => {
-            match crate::workflow_v2::parse_and_validate_workflow_v2(&run.workflow_yaml) {
-                Ok(wf) => wf.delivery.stacked.verify_after_restack,
-                Err(err) => {
-                    // Fail closed on invalid pinned workflow rather than silently treating
-                    // validation failure as `verify_after_restack = false`!
-                    let reason = format!(
-                        "restack completion cannot evaluate `verify_after_restack` for change `{}`: pinned workflow invalid ({err})",
-                        pr.change_id
-                    );
-                    if let Some(mut ch) = s
-                        .list_changes(Some(&pr.run_id), None)?
-                        .into_iter()
-                        .find(|c| c.id == pr.change_id)
-                    {
-                        ch.status = ChangeStatus::NeedsIntervention;
-                        ch.updated_at_ms = now_ms;
-                        s.upsert_change(&ch)?;
-                    }
-                    s.update_run_status(&pr.run_id, RunStatus::NeedsIntervention, None, now_ms)?;
-                    s.record_intervention_reason(&pr.run_id, None, &reason, now_ms)?;
-                    return Err(err);
+        Some(run) => match crate::workflow_v2::parse_and_validate_workflow_v2(&run.workflow_yaml) {
+            Ok(wf) => wf.delivery.stacked.verify_after_restack,
+            Err(err) => {
+                // Fail closed on empty or invalid pinned workflow rather than silently treating
+                // validation failure as `verify_after_restack = false`!
+                let reason = format!(
+                    "restack completion cannot evaluate `verify_after_restack` for change `{}`: pinned workflow invalid ({err})",
+                    pr.change_id
+                );
+                if let Some(mut ch) = s
+                    .list_changes(Some(&pr.run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == pr.change_id)
+                {
+                    ch.status = ChangeStatus::NeedsIntervention;
+                    ch.updated_at_ms = now_ms;
+                    s.upsert_change(&ch)?;
                 }
+                s.update_run_status(&pr.run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                s.record_intervention_reason(&pr.run_id, None, &reason, now_ms)?;
+                return Err(err);
             }
+        },
+        None => {
+            return Err(EngineError::NotFound {
+                entity: "run",
+                id: pr.run_id.clone(),
+            });
         }
-        _ => false,
     };
     let (_marked, requeued) = s.complete_restack_and_mark_children_pending_atomic(
         pr,

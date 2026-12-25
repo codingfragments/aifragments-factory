@@ -2046,6 +2046,74 @@ stages:
         );
     }
 
+    // Pass 6 P1: Empty/whitespace-only pinned workflow during restack completion MUST ALSO
+    // fail closed into `NeedsIntervention` while preserving the `PushedPendingRetarget` checkpoint!
+    {
+        let store = state.store.lock().unwrap();
+        let mut r = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        r.workflow_yaml = "   \n  ".into();
+        r.status = RunStatus::WaitingForExternal;
+        store.upsert_run(&r).unwrap();
+        let mut ch1_w = store
+            .list_changes(Some(&run_id), Some(&plan_id))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "chg-2c-1")
+            .unwrap();
+        ch1_w.status = ChangeStatus::WaitingForExternal;
+        store.upsert_change(&ch1_w).unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.restack_state = RestackState::PushedPendingRetarget;
+        store
+            .persist_restack_checkpoint_atomic(&pr1, "main", &sha1, 1_700_000_003_700)
+            .unwrap();
+    }
+    let empty_wf_err = factory_engine::restack_change_repo_pr(
+        &state.store,
+        state.transport.as_ref(),
+        plugin.as_ref(),
+        &run_id,
+        "chg-2c-1",
+        "repo-2c",
+        "main",
+        "origin/main",
+        None,
+        1_700_000_003_750,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !empty_wf_err.to_string().is_empty(),
+        "empty workflow_yaml on restack completion MUST return Err"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let r = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(r.status, RunStatus::NeedsIntervention);
+        assert_eq!(
+            store
+                .get_change_repo_pr("pr-1")
+                .unwrap()
+                .unwrap()
+                .restack_state,
+            RestackState::PushedPendingRetarget,
+            "checkpoint MUST be preserved when restack completion fails on empty workflow_yaml"
+        );
+        let mut r_restore = r;
+        r_restore.workflow_yaml = FEATURE_SDLC_V2_YAML.to_string();
+        store.upsert_run(&r_restore).unwrap();
+    }
+
     // 2c. Pass 4 P0: Sibling-conflict detect-only rollback when `main` is initially checked out
     //     MUST restore `factory/change-2` to its exact pre-rebase OID (NEVER resetting it to `main`!)
     //     AND restore the `main` checkout!
