@@ -6978,8 +6978,30 @@ impl FactoryEngine {
             if &run.node_id != self.transport.node_id() {
                 return Ok(None);
             }
-            let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml) else {
-                return Ok(None);
+            let escalate_unresolvable = |reason: String| -> EngineResult<Option<String>> {
+                if let Some(mut ch) = s
+                    .list_changes(Some(run_id), None)?
+                    .into_iter()
+                    .find(|c| c.id == change_id)
+                {
+                    ch.status = ChangeStatus::NeedsIntervention;
+                    ch.updated_at_ms = now_ms;
+                    s.upsert_change(&ch)?;
+                }
+                s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                s.record_intervention_reason(run_id, None, &reason, now_ms)?;
+                Ok(None)
+            };
+            let wf = match parse_and_validate_workflow_v2(&run.workflow_yaml) {
+                Ok(wf) => wf,
+                Err(err) => {
+                    if s.has_pending_post_restack_verify(run_id, change_id)? {
+                        return escalate_unresolvable(format!(
+                            "post-restack verification cannot run for change `{change_id}`: pinned workflow invalid ({err})"
+                        ));
+                    }
+                    return Ok(None);
+                }
             };
             if !wf.delivery.stacked.verify_after_restack {
                 return Ok(None);
@@ -6997,20 +7019,6 @@ impl FactoryEngine {
             if ch_prs.is_empty() || ch_prs.iter().any(|p| p.restack_state != RestackState::Idle) {
                 return Ok(None);
             }
-            let escalate_unresolvable = |reason: String| -> EngineResult<Option<String>> {
-                if let Some(mut ch) = s
-                    .list_changes(Some(run_id), Some(&active_plan.id))?
-                    .into_iter()
-                    .find(|c| c.id == change_id)
-                {
-                    ch.status = ChangeStatus::NeedsIntervention;
-                    ch.updated_at_ms = now_ms;
-                    s.upsert_change(&ch)?;
-                }
-                s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
-                s.record_intervention_reason(run_id, None, &reason, now_ms)?;
-                Ok(None)
-            };
             let verify_stage = match find_stage_v2(&wf, "test_review", true) {
                 Ok(st) if st.kind == StageKind::Harness => st,
                 _ => {

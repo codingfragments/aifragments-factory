@@ -507,7 +507,7 @@ pub async fn restack_change_repo_pr(
     // mutating `git rebase`, then recheck ownership immediately before rebase!
     let branch_ref = format!("refs/heads/{}", pr_row.branch);
     let original_branch_oid = git_rev_parse(transport, wt, &branch_ref).await?;
-    let original_checked_out_branch: Option<String> = transport
+    let symref_out = transport
         .exec(
             &[
                 "git".into(),
@@ -519,11 +519,29 @@ pub async fn restack_change_repo_pr(
             Some(wt),
             GIT_CMD_TIMEOUT,
         )
-        .await
-        .ok()
-        .filter(|o| o.exit_code == 0)
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .await?;
+    let original_checked_out_branch: Option<String> = if symref_out.exit_code == 0 {
+        let br = symref_out.stdout.trim();
+        if br.is_empty() {
+            return Err(EngineError::GitFailed {
+                repo: pr_row.repo_slug.clone(),
+                message: "git symbolic-ref returned exit 0 with empty branch name".into(),
+            });
+        }
+        Some(br.to_string())
+    } else if symref_out.exit_code == 1 && symref_out.stderr.trim().is_empty() {
+        // Expected detached HEAD (`symbolic-ref -q` exits 1 with empty stderr).
+        None
+    } else {
+        return Err(EngineError::GitFailed {
+            repo: pr_row.repo_slug.clone(),
+            message: format!(
+                "failed to determine checked-out branch before rebase (exit {}): {}",
+                symref_out.exit_code,
+                symref_out.stderr.trim()
+            ),
+        });
+    };
 
     // Re-check ownership right AFTER async lookups, immediately before mutating `git rebase`!
     if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
@@ -688,9 +706,16 @@ pub async fn restack_change_repo_pr(
                 });
             }
             // Also restore the originally checked-out branch if a different branch (e.g. `main`) was checked out!
+            // Recheck ownership immediately before this second Git mutation so Human Takeover
+            // occurring during `git reset` NEVER gets followed by an automated branch switch!
             if let Some(ref orig_br) = original_checked_out_branch
                 && orig_br != &pr_row.branch
             {
+                if classify_child_worktree_ownership(store, run_id, change_id, repo_id)?
+                    == ChildWorktreeOwnership::Busy
+                {
+                    return Ok(RestackOutcome::DeferredForTakeover);
+                }
                 let co_out = transport
                     .exec(
                         &["git".into(), "checkout".into(), orig_br.clone()],
@@ -1000,15 +1025,14 @@ fn load_pinned_restack_target_base(
     };
     let parsed: serde_json::Value =
         serde_json::from_str(&entry.content).unwrap_or(serde_json::Value::Null);
+    // Validate exact raw strings WITHOUT trimming so surrounding whitespace is strictly rejected!
     let branch = parsed
         .get("base_branch")
         .and_then(|v| v.as_str())
-        .map(str::trim)
         .filter(|s| !s.is_empty() && factory_domain::is_valid_git_ref_name(s));
     let sha = parsed
         .get("base_sha")
         .and_then(|v| v.as_str())
-        .map(str::trim)
         .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
     Ok(branch.zip(sha).map(|(b, h)| (b.to_string(), h.to_string())))
 }
@@ -1052,12 +1076,34 @@ fn complete_pr_and_mark_children_pending(
     let s = store
         .lock()
         .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
-    let require_verify = s
-        .list_runs()?
-        .into_iter()
-        .find(|r| r.id == pr.run_id)
-        .and_then(|r| crate::workflow_v2::parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
-        .is_some_and(|wf| wf.delivery.stacked.verify_after_restack);
+    let require_verify = match s.list_runs()?.into_iter().find(|r| r.id == pr.run_id) {
+        Some(run) if !run.workflow_yaml.trim().is_empty() => {
+            match crate::workflow_v2::parse_and_validate_workflow_v2(&run.workflow_yaml) {
+                Ok(wf) => wf.delivery.stacked.verify_after_restack,
+                Err(err) => {
+                    // Fail closed on invalid pinned workflow rather than silently treating
+                    // validation failure as `verify_after_restack = false`!
+                    let reason = format!(
+                        "restack completion cannot evaluate `verify_after_restack` for change `{}`: pinned workflow invalid ({err})",
+                        pr.change_id
+                    );
+                    if let Some(mut ch) = s
+                        .list_changes(Some(&pr.run_id), None)?
+                        .into_iter()
+                        .find(|c| c.id == pr.change_id)
+                    {
+                        ch.status = ChangeStatus::NeedsIntervention;
+                        ch.updated_at_ms = now_ms;
+                        s.upsert_change(&ch)?;
+                    }
+                    s.update_run_status(&pr.run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                    s.record_intervention_reason(&pr.run_id, None, &reason, now_ms)?;
+                    return Err(err);
+                }
+            }
+        }
+        _ => false,
+    };
     let (_marked, requeued) = s.complete_restack_and_mark_children_pending_atomic(
         pr,
         pinned_target,

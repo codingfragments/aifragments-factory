@@ -1932,16 +1932,22 @@ async fn track2c_pass3_sensor_child_remediation_pauses_head_and_missing_pin_fail
         );
     }
 
-    // 2b. Pass 4 P1 #2: Custom workflow with `verify_after_restack: true` and NO `test_review`
-    //     harness stage MUST be rejected cleanly by `parse_and_validate_workflow_v2`!
-    let bad_verify_wf = r#"
+    // 2b. Pass 4 P1 #2 & Pass 5 P1 #2: Custom workflow with `verify_after_restack: true` and NO
+    //     `test_review` harness stage MUST be rejected cleanly by the new validation rule (while
+    //     the EXACT SAME fixture with `verify_after_restack: false` validates Ok!), AND an existing
+    //     Run with an invalid pinned workflow + pending `control/post_restack_verify` MUST escalate
+    //     to `NeedsIntervention` at runtime instead of stalling silently!
+    let custom_wf_template = |verify_flag: bool| {
+        format!(
+            r#"
 id: custom-no-test-review
 version: 2
-summary: invalid verify_after_restack workflow
+workflow_family: custom-test
+summary: custom workflow without test_review
 delivery:
   branch_strategy: stacked
   stacked:
-    verify_after_restack: true
+    verify_after_restack: {verify_flag}
 stages:
   - id: implement
     kind: harness
@@ -1949,11 +1955,96 @@ stages:
     max_retries: 2
     transitions:
       pass: $completed
-"#;
+"#
+        )
+    };
     assert!(
-        parse_and_validate_workflow_v2(bad_verify_wf).is_err(),
-        "Pass 4 P1 #2: verify_after_restack: true without change-scoped test_review harness MUST fail validation"
+        parse_and_validate_workflow_v2(&custom_wf_template(false)).is_ok(),
+        "control fixture with verify_after_restack: false MUST validate cleanly"
     );
+    let bad_wf_yaml = custom_wf_template(true);
+    let bad_wf_err = parse_and_validate_workflow_v2(&bad_wf_yaml)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_wf_err.contains("verify_after_restack") && bad_wf_err.contains("test_review"),
+        "Pass 5 P1 #2: error MUST specifically name verify_after_restack & test_review; got {bad_wf_err}"
+    );
+    // Runtime invalid pinned workflow escalation check:
+    {
+        let store = state.store.lock().unwrap();
+        let mut r = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        r.workflow_yaml = bad_wf_yaml.clone();
+        r.status = RunStatus::WaitingForExternal;
+        store.upsert_run(&r).unwrap();
+        let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1.restack_state = RestackState::Idle;
+        store.upsert_change_repo_pr(&pr1).unwrap();
+        let mut ch1 = store
+            .list_changes(Some(&run_id), Some(&plan_id))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "chg-2c-1")
+            .unwrap();
+        ch1.status = ChangeStatus::WaitingForExternal;
+        store.upsert_change(&ch1).unwrap();
+        store
+            .upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "tm-prv-inv-wf".into(),
+                run_id: run_id.clone(),
+                change_id: Some("chg-2c-1".into()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: "control/post_restack_verify".into(),
+                content: serde_json::json!({
+                    "attempt_id": null,
+                    "expected_heads": { "repo-2c": sha1 }
+                })
+                .to_string(),
+                content_sha256: "prv-inv-wf".into(),
+                revision: 1,
+                updated_at_ms: 1_700_000_003_500,
+            })
+            .unwrap();
+    }
+    let _ = state
+        .engine
+        .reconcile_post_restack_verifications_for_run(&state.store, &run_id, 1_700_000_003_600)
+        .await
+        .unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let r = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        assert_eq!(
+            r.status,
+            RunStatus::NeedsIntervention,
+            "Pass 5 P1 #1: invalid pinned workflow with pending post_restack_verify MUST escalate to NeedsIntervention"
+        );
+        assert!(
+            store
+                .has_pending_post_restack_verify(&run_id, "chg-2c-1")
+                .unwrap(),
+            "verification obligation MUST be preserved on escalation"
+        );
+        // Restore valid workflow YAML for subsequent assertions in this test
+        let mut r_restore = r;
+        r_restore.workflow_yaml = FEATURE_SDLC_V2_YAML.to_string();
+        store.upsert_run(&r_restore).unwrap();
+        let _ = store.delete_task_memory_entry_by_key(
+            &run_id,
+            Some("chg-2c-1"),
+            "control/post_restack_verify",
+        );
+    }
 
     // 2c. Pass 4 P0: Sibling-conflict detect-only rollback when `main` is initially checked out
     //     MUST restore `factory/change-2` to its exact pre-rebase OID (NEVER resetting it to `main`!)
