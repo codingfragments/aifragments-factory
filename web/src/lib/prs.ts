@@ -471,9 +471,59 @@ export interface StackMergeQueueGroup {
 }
 
 /**
+ * Deterministic Kahn topological ordering over Changes breaking ties by declaration/creation index
+ * (exact TypeScript mirror of `factory_engine::plan_v2::topological_changes_order` — Track 2C Pass 2 P1 #5).
+ */
+function topologicalOrderChanges<T extends { id: string; slug: string; depends_on: string[] }>(
+	changes: T[]
+): T[] {
+	const n = changes.length;
+	const idxBySlug = new Map<string, number>();
+	const idxById = new Map<string, number>();
+	for (let i = 0; i < n; i++) {
+		idxBySlug.set(changes[i].slug, i);
+		idxById.set(changes[i].id, i);
+	}
+	const indeg = new Array<number>(n).fill(0);
+	const adj: number[][] = Array.from({ length: n }, () => []);
+	for (let i = 0; i < n; i++) {
+		const seen = new Set<number>();
+		for (const dep of changes[i].depends_on) {
+			const d = idxBySlug.get(dep) ?? idxById.get(dep);
+			if (d !== undefined && d !== i && !seen.has(d)) {
+				seen.add(d);
+				adj[d].push(i);
+				indeg[i]++;
+			}
+		}
+	}
+	const ready: number[] = [];
+	for (let i = 0; i < n; i++) {
+		if (indeg[i] === 0) ready.push(i);
+	}
+	const out: T[] = [];
+	const visited = new Set<number>();
+	while (ready.length > 0) {
+		ready.sort((a, b) => a - b);
+		const u = ready.shift()!;
+		visited.add(u);
+		out.push(changes[u]);
+		for (const v of adj[u]) {
+			indeg[v]--;
+			if (indeg[v] === 0) ready.push(v);
+		}
+	}
+	for (let i = 0; i < n; i++) {
+		if (!visited.has(i)) out.push(changes[i]);
+	}
+	return out;
+}
+
+/**
  * Group active-Plan remote PRs by Run into ordered parent→child Stack Merge Queues (Track 2C).
- * Surfaces the earliest eligible head-of-stack PR (`nextMergeableRow`) for 1-click Merge Next
- * and reports why an auto-merge stack is currently paused (conflict, takeover, gate, CI, or review).
+ * Mirrors the Rust coordinator's exact Change-level topological ordering (`topologicalOrderChanges`
+ * -> `merge_order` -> `repo_slug` -> `pr.id`), earlier-unmerged-Change guard, and plan-wide
+ * review/CI/conflict/gate/takeover pause semantics!
  */
 export function buildStackMergeQueues(
 	snapshot: FactorySnapshot,
@@ -504,50 +554,66 @@ export function buildStackMergeQueues(
 		).length;
 		if (openCount === 0) continue;
 
-		// Topologically order parent→child within this Run
-		const byId = new Map(rawRows.map((r) => [r.pr.id, r]));
-		const kids = new Map<string, PrRegistryRow[]>();
-		const roots: PrRegistryRow[] = [];
-		const cmp = (a: PrRegistryRow, b: PrRegistryRow) =>
-			a.pr.merge_order - b.pr.merge_order ||
-			a.stackDepth - b.stackDepth ||
-			(a.pr.repo_slug < b.pr.repo_slug ? -1 : a.pr.repo_slug > b.pr.repo_slug ? 1 : 0);
+		// Exact coordinator parity: sort by topological Change order -> merge_order -> repo_slug -> id!
+		const activePlan = (snapshot.plans ?? []).find(
+			(p) => p.run_id === runId && p.status === 'active'
+		);
+		const planChangesRaw = (snapshot.changes ?? [])
+			.filter((c) => c.run_id === runId && (!activePlan || c.plan_id === activePlan.id))
+			.slice()
+			.sort((a, b) => a.created_at_ms - b.created_at_ms || a.id.localeCompare(b.id));
+		const topoChanges = topologicalOrderChanges(planChangesRaw);
+		const changeRank = new Map<string, number>(topoChanges.map((c, idx) => [c.id, idx]));
 
-		for (const r of rawRows) {
-			if (r.parentPrId && byId.has(r.parentPrId)) {
-				const arr = kids.get(r.parentPrId) ?? [];
-				arr.push(r);
-				kids.set(r.parentPrId, arr);
-			} else {
-				roots.push(r);
-			}
-		}
-		roots.sort(cmp);
-		const ordered: PrRegistryRow[] = [];
-		const seen = new Set<string>();
-		const walk = (n: PrRegistryRow) => {
-			if (seen.has(n.pr.id)) return;
-			seen.add(n.pr.id);
-			ordered.push(n);
-			for (const c of (kids.get(n.pr.id) ?? []).sort(cmp)) walk(c);
-		};
-		for (const rt of roots) walk(rt);
-		for (const r of rawRows) {
-			if (!seen.has(r.pr.id)) ordered.push(r);
-		}
+		const ordered = rawRows.slice().sort((a, b) => {
+			const ra = changeRank.get(a.pr.change_id) ?? Number.MAX_SAFE_INTEGER;
+			const rb = changeRank.get(b.pr.change_id) ?? Number.MAX_SAFE_INTEGER;
+			if (ra !== rb) return ra - rb;
+			if (a.pr.merge_order !== b.pr.merge_order) return a.pr.merge_order - b.pr.merge_order;
+			if (a.pr.repo_slug !== b.pr.repo_slug) return a.pr.repo_slug < b.pr.repo_slug ? -1 : 1;
+			return a.pr.id < b.pr.id ? -1 : a.pr.id > b.pr.id ? 1 : 0;
+		});
 
 		const run = runById.get(runId);
 		const first = ordered[0];
 		const hasConflict = ordered.some((r) => r.pr.restack_state === 'conflict');
 		const hasPendingGate = pendingGatesByRun.has(runId);
+		const hasStackReviewOrCiBlocker =
+			ordered.some(
+				(r) =>
+					r.pr.state !== 'merged' &&
+					r.pr.state !== 'closed_without_merge' &&
+					(r.pr.state === 'checks_failed' ||
+						r.pr.state === 'changes_requested' ||
+						(r.pr.checks_summary?.failed ?? 0) > 0)
+			) ||
+			snapshot.stage_attempts.some(
+				(a) =>
+					a.run_id === runId &&
+					(a.status === 'queued' ||
+						a.status === 'running' ||
+						a.status === 'waiting_for_human') &&
+					(a.transition_reason === 'review_comment' ||
+						a.transition_reason === 'changes_requested' ||
+						a.transition_reason === 'ci_failed')
+			);
 		const isStacked =
 			ordered.length > 1 || ordered.some((r) => r.parentPrId !== null || r.stackDepth > 0);
-		// Track 2C P1 #6: Strict queue-head-only ordering — NEVER skip past a blocked head PR
-		// (or any plan-wide conflict/gate/takeover/intervention blocker) to offer a downstream PR!
+		// Track 2C P1 #5 & #6: Strict queue-head-only ordering + earlier-unmerged-Change guard!
 		const headOpen =
 			ordered.find(
 				(r) => r.pr.state !== 'merged' && r.pr.state !== 'closed_without_merge'
 			) ?? null;
+		const headRank = headOpen
+			? (changeRank.get(headOpen.pr.change_id) ?? Number.MAX_SAFE_INTEGER)
+			: Number.MAX_SAFE_INTEGER;
+		const hasEarlierUnmergedChange = topoChanges.some(
+			(c, i) =>
+				i < headRank &&
+				c.status !== 'merged' &&
+				c.status !== 'superseded' &&
+				c.status !== 'cancelled'
+		);
 
 		let pauseReason: string | null = null;
 		let planWideBlocked = false;
@@ -562,6 +628,12 @@ export function buildStackMergeQueues(
 			planWideBlocked = true;
 		} else if (run?.status === 'needs_intervention' || run?.status === 'paused') {
 			pauseReason = 'Run requires operator intervention';
+			planWideBlocked = true;
+		} else if (hasStackReviewOrCiBlocker) {
+			pauseReason = 'Paused: review feedback or failing CI in stack';
+			planWideBlocked = true;
+		} else if (hasEarlierUnmergedChange) {
+			pauseReason = 'Waiting for earlier Change in plan to finish';
 			planWideBlocked = true;
 		}
 

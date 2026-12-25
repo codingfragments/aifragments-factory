@@ -774,12 +774,13 @@ pub fn evaluate_poll_batch_in_store_on_node(
         Some("ci_failed")
     } else if all_required_prs_present
         && transition_declared("approved_and_green")
-        // Track 2C P1 #5: When opt-in `run.auto_merge_when_green` is enabled, the coordinator's
-        // ordered Stack Auto-Merge runner owns the `approved_and_green` transition (never letting
-        // the standard `merge` human-confirm gate consume the wait first!), while higher-priority
-        // events (`PrMerged`, `PrClosedWithoutMerge`, `PrChangesRequested`, `PrReviewComment`,
-        // `PrChecksFailed`) STILL fire immediately above!
+        // Track 2C P1 #5 & Pass 2 P0 #1: Suppress ordinary `approved_and_green -> merge` whenever
+        // EITHER opt-in `run.auto_merge_when_green` is enabled (coordinator owns ordered stack merge)
+        // OR a durable `control/post_restack_verify` obligation is still pending for this Change!
+        // Higher-priority events (`PrMerged`, `PrClosedWithoutMerge`, `PrChangesRequested`,
+        // `PrReviewComment`, `PrChecksFailed`) STILL fire immediately above!
         && !run.auto_merge_when_green
+        && !s.has_pending_post_restack_verify(run_id, change_id)?
     {
         // P1 #7: Require authoritative LIVE base + LIVE head + verified approval/green status AND a
         // matching fresh `PrApprovedAndGreen` event for every unmerged PR (never fall back to stored base)!

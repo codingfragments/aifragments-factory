@@ -296,6 +296,63 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		)!;
 		expect(blockedHead.nextMergeableRow).toBeNull();
 		expect(blockedHead.pauseReason).toBeTruthy();
+		sdkPr.state = 'approved';
+
+		// Pass 2 P1 #5: 2-Change × 2-Repo stack where Change 1 / Repo A is merged and Change 1 / Repo B
+		// is still open MUST order Change 1 / Repo B ahead of Change 2 / Repo A (coordinator parity)!
+		const snap2 = createStaticDemoSnapshot();
+		snap2.plugins.push({
+			id: 'github-pr',
+			name: 'GitHub PR Sensor',
+			version: '0.2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge', 'pr.retarget_base'],
+			status: 'active',
+			message: '/plugins/factory-plugin-github.mjs'
+		});
+		const runId2 = 'run-atlas-stacked-v2';
+		snap2.gates = snap2.gates.filter((g) => g.run_id !== runId2);
+		for (const c of snap2.changes.filter((ch) => ch.run_id === runId2)) {
+			c.status = c.id === 'ch-gw-v2-api' ? 'merged' : 'waiting_for_external';
+		}
+		snap2.stage_attempts = snap2.stage_attempts.filter(
+			(a) => !(a.run_id === runId2 && a.stage_kind !== 'wait')
+		);
+		const sdkTemplate = snap2.change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		// Change 1 (`ch-gw-v2-sdk`) has Repo A merged (`pr-c1-a`) and Repo B open (`pr-c1-b`, merge_order=1).
+		// Change 2 (`ch-gw-v2-web`, depends_on Change 1) has Repo A open (`pr-c2-a`, merge_order=0, parent=`ch-gw-v2-sdk`).
+		snap2.change_repo_prs = [
+			{
+				...sdkTemplate,
+				id: 'pr-c1-a',
+				change_id: 'ch-gw-v2-sdk',
+				repo_slug: 'api',
+				merge_order: 0,
+				parent_change_id: null,
+				state: 'merged'
+			},
+			{
+				...sdkTemplate,
+				id: 'pr-c1-b',
+				change_id: 'ch-gw-v2-sdk',
+				repo_slug: 'sdk',
+				merge_order: 1,
+				parent_change_id: null,
+				state: 'approved'
+			},
+			{
+				...sdkTemplate,
+				id: 'pr-c2-a',
+				change_id: 'ch-gw-v2-web',
+				repo_slug: 'api',
+				merge_order: 0,
+				parent_change_id: 'ch-gw-v2-sdk',
+				state: 'approved'
+			}
+		];
+		const q2 = buildStackMergeQueues(snap2).find((q) => q.runId === runId2)!;
+		expect(q2.rows.map((r) => r.pr.id)).toEqual(['pr-c1-a', 'pr-c1-b', 'pr-c2-a']);
+		expect(q2.nextMergeableRow?.pr.id).toBe('pr-c1-b');
 	});
 
 	it('evaluates mid-run Stack Next Change Now eligibility accurately (Track 2C)', () => {

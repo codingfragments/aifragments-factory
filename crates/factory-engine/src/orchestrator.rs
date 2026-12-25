@@ -4969,6 +4969,17 @@ impl FactoryEngine {
             Ok((change, all_prs, ch_prs, repos_map))
         })?;
 
+        // Track 2C Pass 2 P0 #1: Never allow `execute_ordered_change_merge` to bypass an
+        // outstanding durable `control/post_restack_verify` obligation!
+        let has_verify_obligation = with_store(store, |s| {
+            Ok(s.has_pending_post_restack_verify(run_id, change_id)?)
+        })?;
+        if has_verify_obligation {
+            return Err(EngineError::InvalidState(format!(
+                "cannot execute ordered merge for change `{change_id}` while local post-restack verification is pending"
+            )));
+        }
+
         // P0 #5: Reject empty target_repos OR missing PR coverage for ANY target repo!
         if change.target_repos.is_empty()
             || !change
@@ -6998,6 +7009,34 @@ impl FactoryEngine {
                 return Ok(None);
             };
             let prior = s.list_stage_attempts(Some(run_id))?;
+            // Track 2C Pass 2 P1 #6: Enforce `verify_stage.max_retries` cap in `(run_id, change_id)`
+            // scope! On exhaustion, preserve `control/post_restack_verify` and surface intervention!
+            let existing_count = prior
+                .iter()
+                .filter(|a| {
+                    a.stage_id == verify_stage.id && a.change_id.as_deref() == Some(change_id)
+                })
+                .count() as u32;
+            if let Some(max_allowed) = verify_stage.max_retries
+                && existing_count >= max_allowed
+            {
+                let reason = format!(
+                    "post-restack verification stage `{}` reached its cap ({max_allowed}) for change `{change_id}`",
+                    verify_stage.id
+                );
+                if let Some(mut ch) = s
+                    .list_changes(Some(run_id), Some(&active_plan.id))?
+                    .into_iter()
+                    .find(|c| c.id == change_id)
+                {
+                    ch.status = ChangeStatus::NeedsIntervention;
+                    ch.updated_at_ms = now_ms;
+                    s.upsert_change(&ch)?;
+                }
+                s.update_run_status(run_id, RunStatus::NeedsIntervention, None, now_ms)?;
+                s.record_intervention_reason(run_id, None, &reason, now_ms)?;
+                return Ok(None);
+            }
             let next_no = prior
                 .iter()
                 .filter(|a| {
@@ -7180,6 +7219,33 @@ impl FactoryEngine {
                     .iter()
                     .any(|p| p.restack_state == RestackState::Conflict)
                 {
+                    return Ok(None);
+                }
+                // Track 2C Pass 2 P1 #4: Pause entire stack immediately on ANY failing CI,
+                // requested changes, or active review/CI remediation attempt elsewhere in the stack
+                // (without treating ordinary initial stacked `change_loop_start` work as a blocker!).
+                if plan_prs.iter().any(|p| {
+                    p.state != ChangePrState::Merged
+                        && p.state != ChangePrState::ClosedWithoutMerge
+                        && (matches!(
+                            p.state,
+                            ChangePrState::ChecksFailed | ChangePrState::ChangesRequested
+                        ) || p.checks_summary.as_ref().is_some_and(|cs| cs.failed > 0))
+                }) {
+                    return Ok(None);
+                }
+                let has_active_review_or_ci_remediation = attempts.iter().any(|a| {
+                    matches!(
+                        a.status,
+                        StageAttemptStatus::Queued
+                            | StageAttemptStatus::Running
+                            | StageAttemptStatus::WaitingForHuman
+                    ) && matches!(
+                        a.transition_reason.as_deref(),
+                        Some("review_comment" | "changes_requested" | "ci_failed")
+                    )
+                });
+                if has_active_review_or_ci_remediation {
                     return Ok(None);
                 }
 
@@ -11007,9 +11073,13 @@ impl FactoryEngine {
                         cleared_conflict_repos.insert(repo.id.clone());
                     }
 
-                    // Track 2C P0 #2: Replacement `push_pr` publication (e.g. after `BacktrackImplement`
-                    // -> `implement` -> `test_review` -> `push_pr`) replaces the unverified head cleanly!
-                    keys_to_delete.push((Some(cid.clone()), "control/post_restack_verify".into()));
+                    // Track 2C Pass 2 P0 #2: Only clear `control/post_restack_verify` on a full
+                    // non-conflict-bound replacement publication (NEVER letting Repo A's
+                    // conflict-bound `push_pr` clear an unverified obligation for sibling Repo B!).
+                    if required_conflict_clear_repo.is_none() {
+                        keys_to_delete
+                            .push((Some(cid.clone()), "control/post_restack_verify".into()));
+                    }
 
                     // Track 2C (`restack_timing: eager`): when an open parent PR repushes a new
                     // head SHA (e.g. after addressing PR review comments on PR #2!), immediately

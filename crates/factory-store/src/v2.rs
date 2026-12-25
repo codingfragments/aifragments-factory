@@ -3582,12 +3582,44 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically persist a restack checkpoint (`RebasedPendingPush`) AND its pinned target base
+    /// `(base_branch, base_sha)` inside ONE `BEGIN IMMEDIATE` transaction (Track 2C Pass 2 P0 #3:
+    /// zero crash gap between PR row and target-base metadata!).
+    pub fn persist_restack_checkpoint_atomic(
+        &self,
+        pr: &ChangeRepoPr,
+        target_base_branch: &str,
+        target_base_sha: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        self.with_write_tx(|_tx| {
+            self.upsert_change_repo_pr(pr)?;
+            let payload = serde_json::json!({
+                "base_branch": target_base_branch,
+                "base_sha": target_base_sha,
+            })
+            .to_string();
+            self.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: format!("tm-rtb-{}", uuid::Uuid::new_v4().simple()),
+                run_id: pr.run_id.clone(),
+                change_id: Some(pr.change_id.clone()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: format!("control/restack_target_base/{}", pr.repo_id),
+                content: payload,
+                content_sha256: format!("rtb-{}-{now_ms}", pr.id),
+                revision: 1,
+                updated_at_ms: now_ms,
+            })?;
+            Ok(())
+        })
+    }
+
     /// Atomically finalize a completed child restack (`RestackState::Idle`), mark every immediate
     /// active-Plan descendant on the same `(plan_id, repo_id)` as `RestackState::Pending`, and
-    /// (Track 2C P0 #2 & P1 #7):
-    /// 1. If `pinned_target_base_sha` is supplied and the same-repo parent PR's current
-    ///    `expected_head_sha` advanced past it while this child was mid-checkpoint, keep
-    ///    `restack_state = RestackState::Pending` (NEVER losing a follow-up parent repush!).
+    /// (Track 2C P0 #2, Pass 2 P0 #3 & P1 #7):
+    /// 1. If `pinned_target` (`(base_branch, base_sha)`) no longer matches the parent's current
+    ///    branch/head (parent repush OR open -> `Merged` transition), keep
+    ///    `restack_state = RestackState::Pending` so the next tick runs a fresh squash-safe rebase!
     /// 2. Otherwise, when `require_verify == true`, atomically persist a durable head-bound
     ///    `control/post_restack_verify` obligation in the SAME transaction so a crash can NEVER
     ///    bypass verification or expose an unverified head for merging!
@@ -3596,35 +3628,58 @@ impl FactoryStore {
     pub fn complete_restack_and_mark_children_pending_atomic(
         &self,
         completed_pr: &ChangeRepoPr,
-        pinned_target_base_sha: Option<&str>,
+        pinned_target: Option<(&str, &str)>,
         require_verify: bool,
         now_ms: i64,
     ) -> StoreResult<(usize, bool)> {
         self.with_write_tx(|_tx| {
             let all_prs = self.list_change_repo_prs(None)?;
+            let default_branch = self
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == completed_pr.repo_id)
+                .map(|r| r.default_branch)
+                .unwrap_or_else(|| "main".into());
 
-            // P1 #7: Detect if parent's head advanced while child was pushing/retargeting!
+            // P0 #3 & P1 #7: Detect if parent moved OR transitioned open -> Merged while child
+            // was pushing/retargeting a checkpoint!
             let mut pr_to_save = completed_pr.clone();
             let mut requeued_for_newer_parent = false;
-            if let (Some(parent_cid), Some(pinned_sha)) = (
-                pr_to_save.parent_change_id.as_deref(),
-                pinned_target_base_sha,
-            ) && let Some(parent_pr) = all_prs.iter().find(|p| {
-                p.run_id == pr_to_save.run_id
-                    && p.plan_id == pr_to_save.plan_id
-                    && p.repo_id == pr_to_save.repo_id
-                    && p.change_id == parent_cid
-                    && p.state != ChangePrState::Merged
-            }) && let Some(cur_parent_head) = parent_pr
-                .expected_head_sha
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && cur_parent_head != pinned_sha
-            {
-                pr_to_save.restack_state = RestackState::Pending;
-                pr_to_save.updated_at_ms = now_ms;
-                requeued_for_newer_parent = true;
+            if let Some((pinned_branch, pinned_sha)) = pinned_target {
+                let branch_changed = pinned_branch != pr_to_save.base_branch;
+                let parent_pr_opt = pr_to_save
+                    .parent_change_id
+                    .as_deref()
+                    .and_then(|parent_cid| {
+                        all_prs.iter().find(|p| {
+                            p.run_id == pr_to_save.run_id
+                                && p.plan_id == pr_to_save.plan_id
+                                && p.repo_id == pr_to_save.repo_id
+                                && p.change_id == parent_cid
+                        })
+                    });
+                let parent_merged_since_rebase = parent_pr_opt.is_some_and(|pp| {
+                    pp.state == ChangePrState::Merged && pinned_branch != default_branch
+                });
+                let open_parent_moved = parent_pr_opt.is_some_and(|pp| {
+                    pp.state != ChangePrState::Merged
+                        && pp
+                            .expected_head_sha
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|cur| cur != pinned_sha)
+                });
+
+                if branch_changed || parent_merged_since_rebase || open_parent_moved {
+                    pr_to_save.base_branch = pinned_branch.to_string();
+                    pr_to_save.branch_point_sha = Some(pinned_sha.to_string());
+                    pr_to_save.pre_push_remote_sha = None;
+                    pr_to_save.pending_push_head_sha = None;
+                    pr_to_save.restack_state = RestackState::Pending;
+                    pr_to_save.updated_at_ms = now_ms;
+                    requeued_for_newer_parent = true;
+                }
             }
 
             let mut marked = 0usize;

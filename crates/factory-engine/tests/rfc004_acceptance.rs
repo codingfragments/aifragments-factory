@@ -1694,10 +1694,12 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             .into_iter()
             .next()
             .unwrap();
+        let pinned_base = pr2.branch_point_sha.clone().unwrap();
         pr2.restack_state = RestackState::RebasedPendingPush;
         pr2.pre_push_remote_sha = Some(c2_old_head.clone());
         pr2.pending_push_head_sha = Some(new_c2_head.clone());
-        s.upsert_change_repo_pr(&pr2).unwrap();
+        s.persist_restack_checkpoint_atomic(&pr2, "main", &pinned_base, 25)
+            .unwrap();
     }
     assert_eq!(
         restack_change_repo_pr(

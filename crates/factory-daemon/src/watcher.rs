@@ -488,12 +488,14 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 ts_ms: now_ms,
             });
         }
+        let mut sensor_polled = false;
         if let Ok((n, metadata_updated)) = state
             .engine
             .poll_external_waits_for_run_detailed(&state.store, &run_id, now_ms)
             .await
             && (n > 0 || metadata_updated)
         {
+            sensor_polled = true;
             total += n;
             state.broadcast(DaemonSseEvent::StateUpdated {
                 reason: if n > 0 {
@@ -504,12 +506,43 @@ pub async fn reconcile_external_waits_and_restacks(state: &AppState) -> Result<u
                 ts_ms: now_ms,
             });
         }
-        // Track 2C: Opt-in Auto-Merge Stack When Green (strictly parent->child, head-SHA pinned,
-        // max 1 PR per tick per Run, immediately paused on conflict/review/CI/takeover).
-        if let Ok(true) = state
-            .engine
-            .reconcile_auto_merge_stack_for_run(&state.store, &run_id, now_ms)
-            .await
+        // Track 2C Pass 2 P1 #7: Gate background auto-merge evaluation on EITHER a due sensor
+        // poll (`sensor_polled`) OR a Run configuration update newer than the latest PR poll
+        // (e.g. operator just toggled Auto-Merge ON!) so open unapproved PRs strictly obey the
+        // workflow's configured `poll_interval_secs` instead of hammering the PR plugin every 2s!
+        let run_updated_since_poll = if sensor_polled {
+            true
+        } else {
+            state
+                .store
+                .lock()
+                .ok()
+                .and_then(|store| {
+                    let run = store
+                        .list_runs()
+                        .ok()?
+                        .into_iter()
+                        .find(|r| r.id == run_id)?;
+                    if !run.auto_merge_when_green {
+                        return Some(false);
+                    }
+                    let newest_pr_poll = store
+                        .list_change_repo_prs(None)
+                        .ok()?
+                        .into_iter()
+                        .filter(|p| p.run_id == run_id && p.state != ChangePrState::Merged)
+                        .filter_map(|p| p.last_polled_at_ms)
+                        .max()
+                        .unwrap_or(0);
+                    Some(run.updated_at_ms > newest_pr_poll)
+                })
+                .unwrap_or(false)
+        };
+        if run_updated_since_poll
+            && let Ok(true) = state
+                .engine
+                .reconcile_auto_merge_stack_for_run(&state.store, &run_id, now_ms)
+                .await
         {
             total += 1;
             state.broadcast(DaemonSseEvent::StateUpdated {

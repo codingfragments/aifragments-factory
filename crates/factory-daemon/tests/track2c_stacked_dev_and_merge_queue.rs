@@ -1552,15 +1552,17 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         );
     }
 
-    // 2b. P0 #2: Durable `control/post_restack_verify` blocks `active_merge_pr`, survives crash
-    //     discovery (`list_runs_with_post_restack_verify`), and invalidates stale passes if head changes!
+    // 2b. P0 #2 & Pass 2 P0 #1 / P0 #3 / P2 #8:
+    //     Durable `control/post_restack_verify` blocks BOTH `active_merge_pr` AND `execute_ordered_change_merge`,
+    //     survives crash discovery (`list_runs_with_post_restack_verify`), invalidates stale passes even with a
+    //     matching bound attempt_id when any repo head drifts, and clears cleanly when heads match!
     {
         let store = state.store.lock().unwrap();
         let pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
         let (_marked, requeued) = store
             .complete_restack_and_mark_children_pending_atomic(
                 &pr1,
-                Some("base-sha"),
+                Some(("main", "base-sha")),
                 true,
                 1_700_000_001_000,
             )
@@ -1587,11 +1589,53 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         merge_err.to_string().contains("post-restack verification"),
         "P0 #2: active_merge_pr MUST block while control/post_restack_verify is pending; got {merge_err}"
     );
+    let ord_err = state
+        .engine
+        .execute_ordered_change_merge(&state.store, &run_id, &ch1_id, 1_700_000_001_510)
+        .await
+        .unwrap_err();
+    assert!(
+        ord_err.to_string().contains("post-restack verification"),
+        "Pass 2 P0 #1: execute_ordered_change_merge MUST block while control/post_restack_verify is pending; got {ord_err}"
+    );
 
-    // Stale pass invalidation: if PR #1's head SHA changed while `att-verify-1` was running,
-    // `clear_post_restack_verify_if_attempt_matches_atomic` MUST return false and preserve the obligation!
     {
         let store = state.store.lock().unwrap();
+        let valid_persona_id = store.list_personas().unwrap()[0].id.clone();
+        let bound_att = StageAttempt {
+            id: "att-verify-real-1".into(),
+            run_id: run_id.clone(),
+            change_id: Some(ch1_id.clone()),
+            stage_id: "test_review".into(),
+            stage_kind: StageKind::Harness,
+            board_column: SemanticBoardColumn::Verify,
+            stage_label: Some("Post-Restack Test & Review".into()),
+            attempt_no: 1,
+            persona_id: Some(valid_persona_id),
+            harness_id: None,
+            node_id: Some(NodeId::local()),
+            status: StageAttemptStatus::Queued,
+            mux_handle: None,
+            last_event_offset: 0,
+            verdict: None,
+            outcome_transition: None,
+            transition_reason: Some("post_restack_verify".into()),
+            intervention_reason: None,
+            parent_attempt_id: None,
+            started_at_ms: 1_700_000_001_550,
+            ended_at_ms: None,
+        };
+        assert!(
+            store
+                .enqueue_post_restack_verify_attempt_atomic(
+                    &run_id,
+                    &ch1_id,
+                    &bound_att,
+                    1_700_000_001_550
+                )
+                .unwrap()
+        );
+        // Drift head SHA while THAT SAME bound attempt (`att-verify-real-1`) was running -> MUST NOT clear!
         let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
         pr1.expected_head_sha = Some("newer-sha-999".into());
         store.upsert_change_repo_pr(&pr1).unwrap();
@@ -1599,7 +1643,7 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
             .clear_post_restack_verify_if_attempt_matches_atomic(
                 &run_id,
                 &ch1_id,
-                "att-verify-stale",
+                "att-verify-real-1",
                 1_700_000_001_600,
             )
             .unwrap();
@@ -1610,9 +1654,51 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
                 .unwrap()
         );
 
-        // 2c. P1 #7: If parent PR #1's head moved past child PR #2's pinned target base during
-        //     checkpoint recovery, `complete_restack_and_mark_children_pending_atomic` MUST requeue
-        //     child PR #2 as `RestackState::Pending` instead of marking it `Idle`!
+        // Control case: bind fresh attempt against `newer-sha-999` and clear with matching heads -> clears!
+        let mut ch1_back = store
+            .list_changes(Some(&run_id), Some(&plan_id))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch1_id)
+            .unwrap();
+        ch1_back.status = ChangeStatus::WaitingForExternal;
+        store.upsert_change(&ch1_back).unwrap();
+        let mut done_att1 = bound_att.clone();
+        done_att1.status = StageAttemptStatus::Succeeded;
+        done_att1.ended_at_ms = Some(1_700_000_001_610);
+        store.upsert_stage_attempt(&done_att1).unwrap();
+        let bound_att2 = StageAttempt {
+            id: "att-verify-real-2".into(),
+            attempt_no: 2,
+            ..bound_att
+        };
+        assert!(
+            store
+                .enqueue_post_restack_verify_attempt_atomic(
+                    &run_id,
+                    &ch1_id,
+                    &bound_att2,
+                    1_700_000_001_620
+                )
+                .unwrap()
+        );
+        let cleared_ok = store
+            .clear_post_restack_verify_if_attempt_matches_atomic(
+                &run_id,
+                &ch1_id,
+                "att-verify-real-2",
+                1_700_000_001_650,
+            )
+            .unwrap();
+        assert!(cleared_ok);
+        assert!(
+            !store
+                .has_pending_post_restack_verify(&run_id, &ch1_id)
+                .unwrap()
+        );
+
+        // 2c. P1 #7 & Pass 2 P0 #3: Open parent repush AND parent open -> Merged mid-checkpoint
+        //     BOTH requeue child PR as `RestackState::Pending`!
         let pr2 = ChangeRepoPr {
             id: "pr-2-requeue".into(),
             run_id: run_id.clone(),
@@ -1645,7 +1731,7 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         let (_m, requeued) = store
             .complete_restack_and_mark_children_pending_atomic(
                 &pr2,
-                Some("old-parent-sha"),
+                Some(("factory/change-1", "old-parent-sha")),
                 true,
                 1_700_000_001_700,
             )
@@ -1656,6 +1742,28 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
         );
         let saved_pr2 = store.get_change_repo_pr("pr-2-requeue").unwrap().unwrap();
         assert_eq!(saved_pr2.restack_state, RestackState::Pending);
+
+        let mut pr1_merged = store.get_change_repo_pr("pr-1").unwrap().unwrap();
+        pr1_merged.state = ChangePrState::Merged;
+        store.upsert_change_repo_pr(&pr1_merged).unwrap();
+        let mut pr2_try_main = saved_pr2.clone();
+        pr2_try_main.base_branch = "main".into();
+        pr2_try_main.restack_state = RestackState::Idle;
+        let (_m2, requeued_on_merge) = store
+            .complete_restack_and_mark_children_pending_atomic(
+                &pr2_try_main,
+                Some(("factory/change-1", "newer-sha-999")),
+                true,
+                1_700_000_001_750,
+            )
+            .unwrap();
+        assert!(
+            requeued_on_merge,
+            "Pass 2 P0 #3: parent open -> Merged mid-checkpoint MUST requeue squash-safe rebase onto main"
+        );
+        let saved_pr2_m = store.get_change_repo_pr("pr-2-requeue").unwrap().unwrap();
+        assert_eq!(saved_pr2_m.restack_state, RestackState::Pending);
+        assert_eq!(saved_pr2_m.base_branch, "factory/change-1");
 
         // 2d. P1 #9: `apply_enqueue_workspace_transition_atomic` MUST synchronize `runs.auto_merge_when_green`!
         store
