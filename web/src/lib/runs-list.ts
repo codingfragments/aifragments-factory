@@ -86,6 +86,61 @@ export function extractRunQuickCopyTargets(
 	};
 }
 
+export interface WorktreeInspectCommands {
+	repoSlug: string;
+	branch: string;
+	worktreePath: string;
+	/** Highlighted primary option: detached temp worktree so manual testing NEVER dirties Factory's worktree. */
+	isolatedCheckoutCmd: string;
+	/** Cleanup command for the detached temp worktree. */
+	cleanupIsolatedCmd: string;
+	/** Secondary option: open the Factory-managed worktree directly. */
+	directCdCmd: string;
+	/** Optional secondary option when a remote `git_url` is configured. */
+	remoteCloneCmd: string | null;
+}
+
+function shellSingleQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Build ready-to-copy shell commands (POSIX & fish compatible!) to manually test a Change/Run
+ * during Verify or PR/Merge without dirtying Factory's managed worktree (Item #10).
+ */
+export function buildWorktreeInspectCommands(params: {
+	repoSlug: string;
+	branch: string;
+	worktreePath: string;
+	sourceRepoPath?: string | null;
+	gitUrl?: string | null;
+}): WorktreeInspectCommands {
+	const safeSlug =
+		params.branch
+			.replace(/[^A-Za-z0-9._-]+/g, '-')
+			.replace(/^-+|-+$/g, '')
+			.slice(0, 48) || params.repoSlug.replace(/[^A-Za-z0-9._-]+/g, '-') || 'inspect';
+	const tempDir = `/tmp/inspect-${safeSlug}`;
+	const gitDir = params.sourceRepoPath?.trim() || params.worktreePath;
+	const qGitDir = shellSingleQuote(gitDir);
+	const qTempDir = shellSingleQuote(tempDir);
+	const qBranch = shellSingleQuote(params.branch);
+	const qWt = shellSingleQuote(params.worktreePath);
+	const cleanUrl = params.gitUrl?.trim() || null;
+
+	return {
+		repoSlug: params.repoSlug,
+		branch: params.branch,
+		worktreePath: params.worktreePath,
+		isolatedCheckoutCmd: `git -C ${qGitDir} worktree add --detach ${qTempDir} ${qBranch} && cd ${qTempDir}`,
+		cleanupIsolatedCmd: `git -C ${qGitDir} worktree remove --force ${qTempDir}`,
+		directCdCmd: `cd ${qWt}`,
+		remoteCloneCmd: cleanUrl
+			? `git clone --branch ${qBranch} --single-branch ${shellSingleQuote(cleanUrl)} ${qTempDir} && cd ${qTempDir}`
+			: null
+	};
+}
+
 /**
  * Build enriched, scannable rows for the dedicated `/runs` task list view.
  * Uses the exact same active-Plan PR and attention priority rules as the Board & Attention Inbox.

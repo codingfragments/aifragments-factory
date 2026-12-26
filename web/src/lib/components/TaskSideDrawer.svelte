@@ -19,7 +19,9 @@
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
+	import GateSubmittingBanner from './GateSubmittingBanner.svelte';
 	import MarkdownView from './MarkdownView.svelte';
+	import WorktreeInspectPanel from './WorktreeInspectPanel.svelte';
 	import type {
 		AskQuestion,
 		GateRecord,
@@ -124,6 +126,19 @@
 	);
 	// Match `web/src/lib/board.ts` active-Plan conflict signal 1:1 (never consulting superseded Plans!).
 	const hasConflict = $derived(changePrs.some((p) => p.restack_state === 'conflict'));
+	const drawerInspectWorktrees = $derived.by(() => {
+		if (!run) return [];
+		const activeWts = changes
+			.filter(
+				(c) =>
+					c.status === 'running' ||
+					c.status === 'waiting_for_human' ||
+					c.status === 'waiting_for_external' ||
+					c.status === 'needs_intervention'
+			)
+			.flatMap((c) => c.workspace?.repos ?? []);
+		return activeWts.length > 0 ? activeWts : (run.workspace?.repos ?? []);
+	});
 	const pendingGates = $derived(
 		run
 			? missionStore.snapshot.gates.filter((g) => g.run_id === run.id && g.status === 'pending')
@@ -576,17 +591,9 @@
 				{/if}
 				<a
 					href="/runs/{run.id}"
-					target="_blank"
-					rel="noopener noreferrer"
 					class="inline-flex items-center gap-1 rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 font-semibold text-ctp-action-primary-text"
 				>
-					Open full view ↗
-				</a>
-				<a
-					href="/runs/{run.id}"
-					class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text"
-				>
-					Open here
+					Open full view →
 				</a>
 				{#if focusableAttempt?.mux_handle}
 					<button
@@ -640,6 +647,14 @@
 						<CopyPill label="cwd" value={copyTargets.worktree} compact />
 					{/if}
 				</div>
+			{/if}
+
+			{#if drawerInspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || changePrs.length > 0)}
+				<WorktreeInspectPanel
+					worktrees={drawerInspectWorktrees}
+					repositories={missionStore.snapshot.repositories}
+					compact
+				/>
 			{/if}
 
 			{#if confirmingAbort && !isTerminalRun && !isArchivedRun && missionStore.canMutate}
@@ -860,8 +875,16 @@
 						Waiting On You ({pendingGates.length})
 					</h3>
 					{#each pendingGates as gate (gate.id)}
-						{@const busy = submittingGateIds.has(gate.id)}
+						{@const pendingSub = missionStore.pendingGateSubmissions[gate.id] ?? null}
+						{@const busy = submittingGateIds.has(gate.id) || pendingSub !== null}
 						<div class="rounded-lg border border-ctp-yellow/50 bg-ctp-base p-3 space-y-3">
+							{#if pendingSub}
+								<GateSubmittingBanner
+									label={pendingSub.label}
+									status={pendingSub.status}
+									startedAtMs={pendingSub.startedAtMs}
+								/>
+							{/if}
 							{#if gate.request.type === 'human_stage_decision'}
 								{@const ctx = gateChangeContext(gate)}
 								<div class="space-y-1.5">
@@ -896,11 +919,9 @@
 											This decision requires reviewing Plan concurrency/overlap blockers before approving.{' '}
 											<a
 												href="/runs/{run.id}"
-												target="_blank"
-												rel="noopener noreferrer"
 												class="underline font-semibold"
 											>
-												Open full view ↗
+												Open full view →
 											</a>
 										</div>
 									{/if}

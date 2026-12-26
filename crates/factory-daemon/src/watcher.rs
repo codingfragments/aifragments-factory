@@ -1522,8 +1522,35 @@ fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
-        // P1 #9: Never overwrite a completed/consumed controller diagnosis with unexpected-exit!
-        if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID && attempt.verdict.is_some() {
+        // P1 #9 & Item #12: Never let a completed, already-ended, or superseded attempt's pane
+        // exit overwrite Change/Run status with `unexpected_process_exit` (prevents Retry Stage's
+        // own `kill_block` from clobbering the newly queued retry attempt back to NeedsIntervention!).
+        let fresh_attempts = store
+            .list_stage_attempts(Some(&attempt.run_id))
+            .map_err(|e| e.to_string())?;
+        let fresh_self = fresh_attempts.iter().find(|a| a.id == attempt.id);
+        let already_ended_or_terminal = fresh_self.is_some_and(|a| {
+            a.verdict.is_some()
+                || a.ended_at_ms.is_some()
+                || matches!(
+                    a.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                        | StageAttemptStatus::NeedsIntervention
+                )
+        });
+        let superseded_by_newer = fresh_self.is_some_and(|cur| {
+            fresh_attempts.iter().any(|other| {
+                other.id != cur.id
+                    && other.change_id == cur.change_id
+                    && other.stage_id != CONTROLLER_RECOVER_STAGE_ID
+                    && (other.parent_attempt_id.as_deref() == Some(cur.id.as_str())
+                        || (other.stage_id == cur.stage_id
+                            && other.started_at_ms > cur.started_at_ms))
+            })
+        });
+        if already_ended_or_terminal || superseded_by_newer {
             let _ = store.mark_attempt_process_exited_only(&attempt.id, now_ms);
             return Ok(());
         }

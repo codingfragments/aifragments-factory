@@ -11,13 +11,15 @@
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
 	import CopyPill from '$lib/components/CopyPill.svelte';
+	import GateSubmittingBanner from '$lib/components/GateSubmittingBanner.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
+	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
-	import { formatFriendlyStageName } from '$lib/task-display';
+	import { formatFriendlyStageName, getAttemptTerminalState } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
 		nodeProvidesHarness,
@@ -155,6 +157,24 @@
 			.sort((a, b) => a.started_at_ms - b.started_at_ms)
 	);
 	const latestAttempt = $derived(attempts.length > 0 ? attempts[attempts.length - 1] : undefined);
+	const inspectWorktrees = $derived.by(() => {
+		if (!run) return [];
+		const activePlan = (missionStore.snapshot.plans ?? []).find(
+			(p) => p.run_id === run.id && p.status === 'active'
+		);
+		const activeWts = (missionStore.snapshot.changes ?? [])
+			.filter(
+				(c) =>
+					c.run_id === run.id &&
+					(!activePlan || c.plan_id === activePlan.id) &&
+					(c.status === 'running' ||
+						c.status === 'waiting_for_human' ||
+						c.status === 'waiting_for_external' ||
+						c.status === 'needs_intervention')
+			)
+			.flatMap((c) => c.workspace?.repos ?? []);
+		return activeWts.length > 0 ? activeWts : (run.workspace?.repos ?? []);
+	});
 	const isTerminal = $derived(
 		latestAttempt
 			? latestAttempt.verdict !== null ||
@@ -690,10 +710,13 @@
 				</div>
 
 				<div class="flex flex-wrap items-center gap-2">
-					{#if latestAttempt?.mux_handle}
+					{#if selectedSessionAttempt?.mux_handle ?? latestAttempt?.mux_handle}
+						{@const rexTarget = selectedSessionAttempt?.mux_handle
+							? selectedSessionAttempt
+							: latestAttempt!}
 						<button
 							type="button"
-							onclick={() => void missionStore.focusRex(latestAttempt!.id)}
+							onclick={() => void missionStore.focusRex(rexTarget.id)}
 							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/20 hover:bg-ctp-lavender/30 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
 						>
 							Switch Rex to Agent ↗
@@ -787,6 +810,40 @@
 				</div>
 			</div>
 
+			{#if activePlanPrs.length > 0}
+				<!-- Item #9: Direct Clickable PR Link(s) prominently in the Run full view header -->
+				<div class="flex flex-wrap items-center gap-2 pt-2 border-t border-ctp-surface0/70 text-xs">
+					<span class="font-mono text-[10.5px] uppercase tracking-wider text-ctp-overlay1">
+						Pull Requests:
+					</span>
+					{#each activePlanPrs as pr (pr.id)}
+						{@const safePrUrl = pr.pr_url && pr.pr_url.startsWith('https://') ? pr.pr_url : null}
+						{#if safePrUrl}
+							<a
+								href={safePrUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								class="inline-flex items-center gap-1.5 rounded-md border border-ctp-blue/50 bg-ctp-blue/12 hover:bg-ctp-blue/22 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-ctp-blue"
+							>
+								<span>{pr.repo_slug}{pr.pr_number ? `#${pr.pr_number}` : ''} ↗</span>
+								<span class="text-[10px] font-normal opacity-80">({pr.state.replace(/_/g, ' ')})</span>
+							</a>
+						{:else}
+							<span class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-0.5 font-mono text-[11px] text-ctp-subtext1">
+								<span>{pr.repo_slug} · {pr.branch}</span>
+								<span class="text-[10px] opacity-80">({pr.state.replace(/_/g, ' ')})</span>
+							</span>
+						{/if}
+					{/each}
+					<a
+						href="/prs{project ? `?project=${encodeURIComponent(project.id)}` : ''}"
+						class="ml-auto text-[11px] text-ctp-lavender hover:underline"
+					>
+						Open PR Registry →
+					</a>
+				</div>
+			{/if}
+
 			{#if copyTargets}
 				<div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-ctp-surface0/70">
 					<CopyPill label="run" value={copyTargets.runId} />
@@ -796,6 +853,16 @@
 					{#if copyTargets.worktree}
 						<CopyPill label="worktree" value={copyTargets.worktree} />
 					{/if}
+				</div>
+			{/if}
+
+			<!-- Item #10: Manual Local Test / Worktree Inspection Helper on Verify & PR/Merge -->
+			{#if inspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || activePlanPrs.length > 0)}
+				<div class="pt-2 border-t border-ctp-surface0/70">
+					<WorktreeInspectPanel
+						worktrees={inspectWorktrees}
+						repositories={missionStore.snapshot.repositories}
+					/>
 				</div>
 			{/if}
 		</header>
@@ -1093,6 +1160,7 @@
 					Pending Interactive Gates ({pendingGates.length})
 				</h2>
 				{#each pendingGates as gate (gate.id)}
+					{@const pendingSub = missionStore.pendingGateSubmissions[gate.id] ?? null}
 					<div class="rounded-xl border border-ctp-yellow/50 bg-ctp-mantle p-4 space-y-4">
 						<div class="flex items-center justify-between">
 							<span
@@ -1102,6 +1170,15 @@
 							</span>
 							<span class="text-[11px] font-mono text-ctp-overlay1">{gate.id}</span>
 						</div>
+
+						{#if pendingSub}
+							<GateSubmittingBanner
+								label={pendingSub.label}
+								status={pendingSub.status}
+								startedAtMs={pendingSub.startedAtMs}
+							/>
+						{/if}
+						<fieldset disabled={pendingSub !== null} class="space-y-4 min-w-0 border-0 p-0 m-0 disabled:opacity-60">
 
 						{#if gate.request.type === 'ask'}
 							{@const askQuestions = gate.request.questions}
@@ -1842,6 +1919,7 @@
 								{/if}
 							</div>
 						{/if}
+						</fieldset>
 					</div>
 				{/each}
 			</section>
@@ -1898,7 +1976,18 @@
 			</div>
 
 			{#if historyView === 'dag'}
-				<TaskHistoryDag snapshot={missionStore.snapshot} {runId} />
+				<TaskHistoryDag
+					snapshot={missionStore.snapshot}
+					{runId}
+					selectedAttemptId={selectedSessionAttempt?.id ?? null}
+					onSelectAttempt={(id) => {
+						selectedSessionAttemptId = id;
+					}}
+					onOpenTerminal={(id) => {
+						selectedSessionAttemptId = id;
+						terminalPopupOpen = true;
+					}}
+				/>
 			{/if}
 		</div>
 
@@ -1942,18 +2031,17 @@
 				</div>
 
 				{#if selectedSessionAttempt}
-					{@const isSelectedLive =
-						selectedSessionAttempt.status === 'running' ||
-						selectedSessionAttempt.status === 'waiting_for_human' ||
-						selectedSessionAttempt.status === 'paused_for_takeover'}
-					<button
-						type="button"
-						onclick={() => (terminalPopupOpen = true)}
-						class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer"
-					>
-						<span class="font-mono text-ctp-green">&gt;_</span>
-						{isSelectedLive ? 'Open Live Terminal ⤢' : 'View Terminal Output ⤢'}
-					</button>
+					{@const termState = getAttemptTerminalState(selectedSessionAttempt)}
+					{#if termState !== 'hidden'}
+						<button
+							type="button"
+							onclick={() => (terminalPopupOpen = true)}
+							class="inline-flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-mantle hover:bg-ctp-surface0 px-3 py-1.5 text-xs font-medium text-ctp-text cursor-pointer"
+						>
+							<span class="font-mono text-ctp-green">&gt;_</span>
+							{termState === 'live' ? 'Open Live Terminal ⤢' : 'View Terminal Output ⤢'}
+						</button>
+					{/if}
 				{/if}
 			</div>
 

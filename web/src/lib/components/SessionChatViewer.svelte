@@ -43,6 +43,39 @@
 	let errorMsg = $state<string | null>(null);
 	let reqSeq = 0;
 
+	// Item #1: Persist explicit user expand/collapse state across 3s polls and SSE refreshes!
+	// Reset ONLY when `attemptId` actually changes — NEVER on same-attempt refreshes!
+	let expandedEntryIds = $state<Set<string>>(new Set());
+	let collapsedErrorIds = $state<Set<string>>(new Set());
+	let timelineEl: HTMLDivElement | undefined = $state();
+	let lastTranscriptFingerprint = '';
+
+	function computeTranscriptFingerprint(res: StageSessionTranscriptResponse): string {
+		const last = res.entries[res.entries.length - 1];
+		return `${res.attempt_id}:${res.source}:${res.truncated}:${res.entries.length}:${res.loaded_skills.join(',')}:${last?.id ?? ''}:${last?.body.length ?? 0}`;
+	}
+
+	function isEntryExpanded(entry: { id: string; is_error: boolean }): boolean {
+		if (entry.is_error) {
+			return !collapsedErrorIds.has(entry.id);
+		}
+		return expandedEntryIds.has(entry.id);
+	}
+
+	function handleEntryToggle(entry: { id: string; is_error: boolean }, open: boolean) {
+		if (entry.is_error) {
+			const next = new Set(collapsedErrorIds);
+			if (open) next.delete(entry.id);
+			else next.add(entry.id);
+			collapsedErrorIds = next;
+		} else {
+			const next = new Set(expandedEntryIds);
+			if (open) next.add(entry.id);
+			else next.delete(entry.id);
+			expandedEntryIds = next;
+		}
+	}
+
 	let activeInFlight: { id: string; promise: Promise<void> } | null = null;
 	// Non-reactive loaded attempt tracker so `loadTranscript()` NEVER creates an accidental reactive
 	// dependency on `transcript` inside the polling `$effect` (prevents tight re-fetch loops — Track 1A P1 #1)!
@@ -82,8 +115,19 @@
 			try {
 				const res = await factoryApi.getStageSessionTranscript(targetId);
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
-				transcript = res;
-				loadedTranscriptAttemptId = targetId;
+				const fp = computeTranscriptFingerprint(res);
+				// Item #1: Skip reactive assignment & DOM churn when transcript bytes are identical!
+				if (fp !== lastTranscriptFingerprint || loadedTranscriptAttemptId !== targetId) {
+					const savedScrollTop = timelineEl?.scrollTop ?? null;
+					transcript = res;
+					lastTranscriptFingerprint = fp;
+					loadedTranscriptAttemptId = targetId;
+					if (savedScrollTop !== null && timelineEl) {
+						queueMicrotask(() => {
+							if (timelineEl) timelineEl.scrollTop = savedScrollTop;
+						});
+					}
+				}
 			} catch (err) {
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
 				errorMsg = err instanceof Error ? err.message : String(err);
@@ -98,16 +142,20 @@
 		return promise;
 	}
 
-	// Track last loaded attemptId so same-ID SSE updates NEVER flash or wipe the transcript (`fb-80ecbfd3`)!
+	// Track last loaded attemptId so same-ID SSE updates NEVER flash or wipe the transcript or
+	// user expand/collapse state (`fb-80ecbfd3`, Item #1)!
 	let prevAttemptId: string | null = null;
 	$effect(() => {
 		const id = attemptId;
 		if (id !== prevAttemptId) {
 			prevAttemptId = id;
 			loadedTranscriptAttemptId = null;
+			lastTranscriptFingerprint = '';
 			transcript = null;
 			errorMsg = null;
 			activeInFlight = null;
+			expandedEntryIds = new Set();
+			collapsedErrorIds = new Set();
 		}
 	});
 
@@ -295,7 +343,7 @@
 	</div>
 
 	<!-- Chat Timeline -->
-	<div class="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
+	<div bind:this={timelineEl} class="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
 		{#if !attempt}
 			<p class="text-ctp-overlay1 italic">Select a stage attempt to inspect its session history.</p>
 		{:else if errorMsg}
@@ -336,7 +384,11 @@
 					</div>
 
 					{#if entry.kind === 'thinking' || entry.kind === 'tool'}
-						<details open={entry.is_error}>
+						<details
+							open={isEntryExpanded(entry)}
+							ontoggle={(e) =>
+								handleEntryToggle(entry, (e.currentTarget as HTMLDetailsElement).open)}
+						>
 							<summary class="cursor-pointer text-[11px] text-ctp-subtext0 select-none line-clamp-1">
 								{entry.body.split('\n')[0].slice(0, 140)}
 							</summary>

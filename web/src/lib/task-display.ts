@@ -41,6 +41,37 @@ const FRIENDLY_STAGE_NAMES: Record<string, string> = {
 	'factory-controller-recover': 'Controller Recovery'
 };
 
+export type AttemptTerminalState = 'live' | 'archive' | 'hidden';
+
+/**
+ * Strict availability rule for the Terminal / Live Terminal button (Item #6):
+ * - `'hidden'` for non-harness stages (`human`, `wait`, `change_loop`) and unstarted `queued` harness attempts.
+ * - `'live'` ONLY for `harness` stages with a live `mux_handle` in `running | paused_for_takeover`.
+ * - `'archive'` for harness stages that have started/finished (or exited with output history).
+ */
+export function getAttemptTerminalState(
+	attempt: StageAttempt | null | undefined
+): AttemptTerminalState {
+	if (!attempt || attempt.stage_kind !== 'harness') {
+		return 'hidden';
+	}
+	if (
+		attempt.mux_handle !== null &&
+		(attempt.status === 'running' || attempt.status === 'paused_for_takeover')
+	) {
+		return 'live';
+	}
+	if (
+		attempt.status === 'queued' &&
+		attempt.mux_handle === null &&
+		attempt.ended_at_ms === null &&
+		attempt.last_event_offset === 0
+	) {
+		return 'hidden';
+	}
+	return 'archive';
+}
+
 export function formatFriendlyStageName(stageId: string, stageLabel?: string | null): string {
 	const cleanedLabel = stageLabel?.trim();
 	if (cleanedLabel && cleanedLabel !== stageId) {

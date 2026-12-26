@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { Change, GateRecord, Plan, ResolvedPersona, Run, StageAttempt } from '$lib/generated';
-import { buildTaskDisplaySummary, formatFriendlyStageName } from './task-display';
+import {
+	buildTaskDisplaySummary,
+	formatFriendlyStageName,
+	getAttemptTerminalState
+} from './task-display';
 
 function makeRun(overrides: Partial<Run> = {}): Run {
 	return {
@@ -244,5 +248,56 @@ describe('task-display human-friendly summaries (PR 1)', () => {
 		});
 		expect(gateLessWaiting.headline).toBe('Waiting for your input in Architecture Discussion');
 		expect(gateLessWaiting.attentionBadge).toEqual({ label: 'Waiting on You', tone: 'yellow' });
+	});
+
+	it('enforces strict Terminal button availability by stage kind and execution state (Item #6)', () => {
+		expect(getAttemptTerminalState(null)).toBe('hidden');
+		expect(
+			getAttemptTerminalState(
+				makeAttempt({ stage_kind: 'human', status: 'waiting_for_human', mux_handle: null })
+			)
+		).toBe('hidden');
+		expect(
+			getAttemptTerminalState(
+				makeAttempt({ stage_kind: 'wait', status: 'waiting_for_external', mux_handle: null })
+			)
+		).toBe('hidden');
+		expect(
+			getAttemptTerminalState(
+				makeAttempt({
+					stage_kind: 'harness',
+					status: 'queued',
+					mux_handle: null,
+					ended_at_ms: null,
+					last_event_offset: 0
+				})
+			)
+		).toBe('hidden');
+		expect(
+			getAttemptTerminalState(
+				makeAttempt({
+					stage_kind: 'harness',
+					status: 'running',
+					mux_handle: {
+						node_id: 'local',
+						mux_kind: 'rex',
+						session_id: 's1',
+						window_id: 'w1',
+						block_id: 'b1',
+						session_label: 'lbl'
+					}
+				})
+			)
+		).toBe('live');
+		expect(
+			getAttemptTerminalState(
+				makeAttempt({
+					stage_kind: 'harness',
+					status: 'succeeded',
+					mux_handle: null,
+					ended_at_ms: 2000
+				})
+			)
+		).toBe('archive');
 	});
 });

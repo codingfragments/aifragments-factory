@@ -1772,6 +1772,33 @@ impl FactoryEngine {
             .effective_models_for_persona(persona)
             .to_vec();
 
+        // Item #8: Resolve declared outgoing transition keys for this stage so `factory-bridge.ts`
+        // can fail-fast inside `factory_complete_stage` if the model echoes an invalid key like `human:approve`!
+        let allowed_transitions: Vec<String> = if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+            vec![
+                "reingest".into(),
+                "retry_stage".into(),
+                "escalate".into(),
+            ]
+        } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
+            parse_and_validate_workflow_v2(&run.workflow_yaml)
+                .ok()
+                .and_then(|wf| {
+                    find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
+                        .ok()
+                        .map(|st| {
+                            let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
+                            if !keys.iter().any(|k| k == "$needs_intervention") {
+                                keys.push("$needs_intervention".into());
+                            }
+                            keys
+                        })
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
             workspace: active_workspace.clone(),
@@ -1785,6 +1812,7 @@ impl FactoryEngine {
             harness_profile: Some(resolved_harness_profile),
             harness_type_config: Some(resolved_harness_type_cfg),
             memory_skills,
+            allowed_transitions,
         };
 
         let session_label = format!("{}-{}", project.slug, requirement.slug);
@@ -12609,6 +12637,41 @@ impl FactoryEngine {
             let eff_docs = post_docs_diff.as_deref().or(docs_diff_artifact);
             let eff_mem = post_mem_props.as_deref().or(memory_proposals_json);
 
+            // Item #8: If `stuck_attempt` failed solely because of a poisoned/unrecognized
+            // `outcome_transition` (e.g. model echoed `human:approve` alongside `verdict = Pass`),
+            // normalize `stuck_attempt.outcome_transition` to the valid verdict-derived transition
+            // key before re-running `advance_after_stage_completion` so controller `reingest` can
+            // actually recover it in one pass!
+            if !is_legacy_v1_yaml(&run.workflow_yaml)
+                && let Some(verdict) = stuck_attempt.verdict
+                && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                && let Ok(st_spec) = find_stage_v2(
+                    &wf,
+                    &stuck_attempt.stage_id,
+                    stuck_attempt.change_id.is_some(),
+                )
+            {
+                let is_unrecognized =
+                    stuck_attempt
+                        .outcome_transition
+                        .as_deref()
+                        .is_some_and(|k| {
+                            !st_spec.transitions.contains_key(k) && k != "$needs_intervention"
+                        });
+                if is_unrecognized
+                    && let Ok(default_key) = HarnessEvent::resolve_stage_transition(verdict, None)
+                    && st_spec.transitions.contains_key(&default_key)
+                {
+                    let mut repaired = stuck_attempt.clone();
+                    repaired.outcome_transition = Some(default_key);
+                    repaired.intervention_reason = None;
+                    with_store(store, |s| {
+                        s.upsert_stage_attempt(&repaired)?;
+                        Ok(())
+                    })?;
+                }
+            }
+
             match Box::pin(self.advance_after_stage_completion(
                 store,
                 &run.id,
@@ -13181,11 +13244,37 @@ impl FactoryEngine {
                 }
                 latest_by_scope.insert(a.change_id.clone(), a);
             }
+            let direct_stuck = latest_by_scope
+                .iter()
+                .filter(|(scope, a)| {
+                    !blocked_scopes.contains(*scope)
+                        && a.status == StageAttemptStatus::NeedsIntervention
+                })
+                .map(|(_, a)| *a)
+                .max_by_key(|a| a.started_at_ms)
+                .cloned();
+            if let Some(found) = direct_stuck {
+                return Ok(found);
+            }
+
+            // Item #12 (Deadlock escape hatch): If `run.status == NeedsIntervention` yet no scope's
+            // latest attempt is `NeedsIntervention` because a stale exit race orphaned a newer
+            // unstarted `Queued` attempt (with `mux_handle.is_none()`) on a `NeedsIntervention`
+            // Change/Run, surface that orphaned `Queued` attempt so `/intervene` NEVER deadlocks!
+            let changes = s.list_changes(Some(run_id), None)?;
             latest_by_scope
                 .into_iter()
                 .filter(|(scope, a)| {
                     !blocked_scopes.contains(scope)
-                        && a.status == StageAttemptStatus::NeedsIntervention
+                        && a.status == StageAttemptStatus::Queued
+                        && a.mux_handle.is_none()
+                        && match scope {
+                            Some(cid) => changes
+                                .iter()
+                                .find(|c| c.id == *cid)
+                                .is_some_and(|c| c.status == ChangeStatus::NeedsIntervention),
+                            None => true,
+                        }
                 })
                 .map(|(_, a)| a)
                 .max_by_key(|a| a.started_at_ms)
@@ -13357,6 +13446,38 @@ impl FactoryEngine {
                 })
             }
             InterveneAction::ReingestAndAdvance => {
+                // Item #8: Also normalize a poisoned/unrecognized `outcome_transition` back to the
+                // valid verdict-derived transition key during operator manual Re-ingest!
+                if !is_legacy_v1_yaml(&run.workflow_yaml)
+                    && let Some(verdict) = stuck_attempt.verdict
+                    && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                    && let Ok(st_spec) = find_stage_v2(
+                        &wf,
+                        &stuck_attempt.stage_id,
+                        stuck_attempt.change_id.is_some(),
+                    )
+                {
+                    let is_unrecognized =
+                        stuck_attempt
+                            .outcome_transition
+                            .as_deref()
+                            .is_some_and(|k| {
+                                !st_spec.transitions.contains_key(k) && k != "$needs_intervention"
+                            });
+                    if is_unrecognized
+                        && let Ok(default_key) =
+                            HarnessEvent::resolve_stage_transition(verdict, None)
+                        && st_spec.transitions.contains_key(&default_key)
+                    {
+                        let mut repaired = stuck_attempt.clone();
+                        repaired.outcome_transition = Some(default_key);
+                        repaired.intervention_reason = None;
+                        with_store(store, |s| {
+                            s.upsert_stage_attempt(&repaired)?;
+                            Ok(())
+                        })?;
+                    }
+                }
                 with_store(store, |s| {
                     s.prepare_stuck_attempt_for_reingest(&run.id, &stuck_attempt.id, now_ms)?;
                     Ok(())
@@ -14148,7 +14269,7 @@ fn build_v2_stage_prompt(
     };
     let mut out = match reason {
         Some(r) => format!(
-            "Execute stage {stage_header} (transition: {r}) for requirement `{}`: {}\n\n{}",
+            "Execute stage {stage_header} (triggered by: {r}) for requirement `{}`: {}\n\n{}",
             req.slug, req.title, req.description
         ),
         None => format!(
@@ -14156,6 +14277,12 @@ fn build_v2_stage_prompt(
             req.slug, req.title, req.description
         ),
     };
+    if !stage.transitions.is_empty() {
+        let valid_keys: Vec<String> = stage.transitions.keys().map(|k| format!("`{k}`")).collect();
+        out.push_str("\n\n## Completion Transitions\nWhen calling `factory_complete_stage`, omit `transition` (recommended for standard verdict routing) or pass ONLY one of these declared outgoing keys: ");
+        out.push_str(&valid_keys.join(", "));
+        out.push_str(". Never echo an incoming trigger (e.g. `human:approve` or `sensor:…`) as `transition`.");
+    }
     if let Some(prompt) = stage
         .prompt
         .as_deref()

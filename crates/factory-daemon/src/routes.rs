@@ -735,6 +735,7 @@ async fn post_launch_stage(
         harness_profile: Some(resolved_harness_profile),
         harness_type_config: Some(resolved_harness_type_cfg),
         memory_skills: vec![],
+        allowed_transitions: vec![],
     };
 
     let prep_result: ApiResult<(String, SpawnSpec)> = async {
@@ -6914,6 +6915,7 @@ async fn post_start_harness_test(
         harness_profile: Some(profile.clone()),
         harness_type_config: Some(type_cfg.clone()),
         memory_skills: vec![],
+        allowed_transitions: vec![],
     };
 
     let effective_caps =

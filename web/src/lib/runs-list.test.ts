@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildRunListRows,
+	buildWorktreeInspectCommands,
 	countRunListStatusBuckets,
 	extractRunQuickCopyTargets,
 	filterAndSortRunRows,
@@ -270,5 +271,33 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 		expect(
 			filterAndSortRunRows(rows, { ...baseFilter, query: targetRun.id }).map((r) => r.run.id)
 		).toEqual([targetRun.id]);
+	});
+
+	it('builds safe isolated temp worktree and remote clone commands for manual local testing (Item #10)', () => {
+		const cmds = buildWorktreeInspectCommands({
+			repoSlug: 'todoapp',
+			branch: 'factory/change-1-scaffold',
+			worktreePath: "/tmp/wt/o'reilly/todoapp",
+			sourceRepoPath: '/Users/dev/todoapp',
+			gitUrl: 'git@github.com:org/todoapp.git'
+		});
+		expect(cmds.isolatedCheckoutCmd).toContain(
+			"git -C '/Users/dev/todoapp' worktree add --detach '/tmp/inspect-factory-change-1-scaffold' 'factory/change-1-scaffold'"
+		);
+		expect(cmds.cleanupIsolatedCmd).toContain(
+			"git -C '/Users/dev/todoapp' worktree remove --force '/tmp/inspect-factory-change-1-scaffold'"
+		);
+		expect(cmds.directCdCmd).toBe("cd '/tmp/wt/o'\\''reilly/todoapp'");
+		expect(cmds.remoteCloneCmd).toContain(
+			"git clone --branch 'factory/change-1-scaffold' --single-branch 'git@github.com:org/todoapp.git'"
+		);
+
+		const localOnly = buildWorktreeInspectCommands({
+			repoSlug: 'local',
+			branch: 'feat/local',
+			worktreePath: '/tmp/wt/local',
+			gitUrl: null
+		});
+		expect(localOnly.remoteCloneCmd).toBeNull();
 	});
 });

@@ -812,6 +812,10 @@ pub struct StageLaunchConfig {
     /// Optional portable skill playbooks compiled from Factory Memory for this stage launch (Phase C).
     #[serde(default)]
     pub memory_skills: Vec<MemoryInjectedSkill>,
+    /// Declared outgoing transition keys for this stage (used by `factory-bridge.ts` to validate
+    /// `factory_complete_stage(transition=...)` fail-fast so agents self-correct in-turn — Item #8).
+    #[serde(default)]
+    pub allowed_transitions: Vec<String>,
 }
 
 /// Portable Markdown skill playbook compiled from Git-backed Factory Memory and materialized
