@@ -1,0 +1,303 @@
+import { describe, expect, it } from 'vitest';
+import { createStaticDemoSnapshot } from './demo-snapshot';
+import {
+	buildDecisionTrail,
+	classifyInteractiveSessionEntry,
+	collectAttemptAncestry,
+	resolveStep1PromptFromTranscript
+} from './decisions';
+import type { SessionTranscriptEntry } from './generated';
+
+describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
+	it('collects attempt ancestry across parent_attempt_id links plus Run-level initiative stages', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		const runAttempts = snap.stage_attempts.filter((a) => a.run_id === runId);
+		const changeAttempt = runAttempts.find((a) => a.change_id !== null)!;
+		const initAttempt = runAttempts.find((a) => a.change_id === null)!;
+
+		const ancestry = collectAttemptAncestry(runAttempts, changeAttempt.id);
+		expect(ancestry.has(changeAttempt.id)).toBe(true);
+		expect(ancestry.has(initAttempt.id)).toBe(true);
+	});
+
+	it('builds chronological Human & AI decision trail scoped to stage-only vs full parent ancestry', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		const runAttempts = snap.stage_attempts
+			.filter((a) => a.run_id === runId)
+			.sort((a, b) => a.started_at_ms - b.started_at_ms);
+		const lateAttempt = runAttempts[runAttempts.length - 1];
+
+		const stageOnly = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: lateAttempt.id,
+			includeParents: false
+		});
+		const withParents = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: lateAttempt.id,
+			includeParents: true
+		});
+
+		expect(withParents.length).toBeGreaterThanOrEqual(stageOnly.length);
+		expect(withParents.some((i) => i.isFromParentStage)).toBe(true);
+		expect(stageOnly.every((i) => !i.isFromParentStage)).toBe(true);
+		for (let i = 1; i < withParents.length; i += 1) {
+			expect(withParents[i].tsMs).toBeGreaterThanOrEqual(withParents[i - 1].tsMs);
+		}
+	});
+
+	it('classifies interactive decision and stage-completion tool calls in Session History', () => {
+		const askEntry: SessionTranscriptEntry = {
+			id: 't1',
+			kind: 'tool',
+			title: 'Tool · factory_ask',
+			body: JSON.stringify({
+				questions: [
+					{
+						id: 'q1',
+						question: 'Which persistence backend?',
+						options: [{ label: 'SQLite' }, { label: 'Postgres' }]
+					}
+				]
+			}),
+			is_error: false
+		};
+		const askBadge = classifyInteractiveSessionEntry(askEntry);
+		expect(askBadge?.toolKind).toBe('ask');
+		expect(askBadge?.questions).toEqual([
+			{ question: 'Which persistence backend?', options: ['SQLite', 'Postgres'] }
+		]);
+
+		const completeEntry: SessionTranscriptEntry = {
+			id: 't2',
+			kind: 'tool',
+			title: 'Tool · factory_complete_stage',
+			body: JSON.stringify({ verdict: 'pass', transition: 'pass', summary: 'All tests green.' }),
+			is_error: false
+		};
+		const completeBadge = classifyInteractiveSessionEntry(completeEntry);
+		expect(completeBadge?.toolKind).toBe('complete');
+		expect(completeBadge?.label).toContain('pass → pass');
+		expect(completeBadge?.summary).toBe('All tests green.');
+
+		const bashEntry: SessionTranscriptEntry = {
+			id: 't3',
+			kind: 'tool',
+			title: 'Tool · bash',
+			body: JSON.stringify({ command: 'pnpm test' }),
+			is_error: false
+		};
+		expect(classifyInteractiveSessionEntry(bashEntry)).toBeNull();
+
+		// Pass 1 P2 #5: `factory_grill` uses singular `question` object in factory-bridge.ts!
+		const grillEntry: SessionTranscriptEntry = {
+			id: 't4',
+			kind: 'tool',
+			title: 'Tool · factory_grill',
+			body: JSON.stringify({
+				topic: 'SSH transport',
+				question: {
+					id: 'g1',
+					question: 'Use ControlMaster multiplexing?',
+					options: [{ label: 'Yes (Recommended)' }, { label: 'Fresh SSH per call' }]
+				}
+			}),
+			is_error: false
+		};
+		const grillBadge = classifyInteractiveSessionEntry(grillEntry);
+		expect(grillBadge?.toolKind).toBe('grill');
+		expect(grillBadge?.questions).toEqual([
+			{
+				question: 'Use ControlMaster multiplexing?',
+				options: ['Yes (Recommended)', 'Fresh SSH per call']
+			}
+		]);
+	});
+
+	it('captures briefing summary_questions + notes, accurate pending/cancelled headlines, and >128-link ancestry (Pass 1 P1 #2, P1 #4, P2 #8)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		const firstAtt = snap.stage_attempts.find((a) => a.run_id === runId)!;
+
+		// Summary-only resolved briefing with canonical `notes` field
+		snap.gates.push({
+			id: 'gate-brief-summary-only',
+			run_id: runId,
+			attempt_id: firstAtt.id,
+			gate_type: 'brief',
+			status: 'resolved',
+			request: {
+				type: 'brief',
+				title: 'M2 Transport Plan',
+				goal: 'Review SSH assumptions',
+				tray: null,
+				chunks: [
+					{
+						title: 'Overview',
+						main_point: 'One-way SSH only',
+						purpose: null,
+						key_points: [],
+						details: null,
+						remember: [],
+						questions: []
+					}
+				],
+				summary_questions: [
+					{
+						id: 'sq1',
+						question: 'Approve ControlMaster default?',
+						context: null,
+						multi_select: false,
+						options: [
+							{
+								label: 'Approve',
+								description: 'Fast reuse',
+								recommended: true,
+								tradeoffs: []
+							}
+						]
+					}
+				]
+			},
+			response: {
+				answers: { sq1: { selected: 'Approve', custom: 'with 60s persist' } },
+				notes: 'Keep zero-inbound invariant strict.'
+			},
+			created_at_ms: firstAtt.started_at_ms + 1,
+			resolved_at_ms: firstAtt.started_at_ms + 2
+		});
+
+		// Pending multi-question ask + cancelled stage approval
+		snap.gates.push({
+			id: 'gate-ask-pending',
+			run_id: runId,
+			attempt_id: firstAtt.id,
+			gate_type: 'ask',
+			status: 'pending',
+			request: {
+				type: 'ask',
+				questions: [
+					{ id: 'q1', question: 'Q1?', context: null, multi_select: false, options: [] },
+					{ id: 'q2', question: 'Q2?', context: null, multi_select: false, options: [] }
+				]
+			},
+			response: null,
+			created_at_ms: firstAtt.started_at_ms + 3,
+			resolved_at_ms: null
+		});
+		snap.gates.push({
+			id: 'gate-approval-cancelled',
+			run_id: runId,
+			attempt_id: firstAtt.id,
+			gate_type: 'stage_approval',
+			status: 'cancelled',
+			request: {
+				type: 'stage_approval',
+				stage_id: 'plan',
+				artifact_ids: [],
+				memory_proposal_ids: []
+			},
+			response: null,
+			created_at_ms: firstAtt.started_at_ms + 4,
+			resolved_at_ms: firstAtt.started_at_ms + 5
+		});
+
+		const trail = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: firstAtt.id,
+			includeParents: false
+		});
+
+		const briefItem = trail.find((i) => i.id === 'gate:gate-brief-summary-only')!;
+		expect(briefItem.qaPairs).toHaveLength(1);
+		expect(briefItem.qaPairs[0].question).toBe('Approve ControlMaster default?');
+		expect(briefItem.qaPairs[0].answer).toBe('Approve — with 60s persist');
+		expect(briefItem.note).toBe('Keep zero-inbound invariant strict.');
+
+		const pendingAsk = trail.find((i) => i.id === 'gate:gate-ask-pending')!;
+		expect(pendingAsk.headline).toContain('Awaiting answers');
+		expect(pendingAsk.headline).not.toContain('Answered');
+
+		const cancelledApproval = trail.find((i) => i.id === 'gate:gate-approval-cancelled')!;
+		expect(cancelledApproval.status).toBe('cancelled');
+		expect(cancelledApproval.headline).toContain('Cancelled');
+
+		// Ancestry chain > 128 attempts MUST NOT truncate, and cycles MUST terminate cleanly!
+		const longChain = Array.from({ length: 150 }, (_, idx) => ({
+			...firstAtt,
+			id: `att-long-${idx}`,
+			parent_attempt_id: idx === 0 ? null : `att-long-${idx - 1}`,
+			started_at_ms: 1000 + idx
+		}));
+		const anc = collectAttemptAncestry(longChain, 'att-long-149');
+		expect(anc.size).toBe(150);
+		expect(anc.has('att-long-0')).toBe(true);
+
+		const cyclic = [
+			{ ...firstAtt, id: 'cyc-a', parent_attempt_id: 'cyc-b' },
+			{ ...firstAtt, id: 'cyc-b', parent_attempt_id: 'cyc-a' }
+		];
+		expect(collectAttemptAncestry(cyclic, 'cyc-a').size).toBe(2);
+	});
+
+	it('classifies truncated fallback transcripts and individually truncated input bodies as non-cacheable (Pass 2 P1)', () => {
+		// Truncated fallback (`harness_events`) MUST NOT cache partial tail prompt as ready
+		const truncFallback = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'harness_events',
+			loaded_skills: [],
+			entries: [{ id: 'i1', kind: 'input', title: 'Prompt', body: 'partial tail', is_error: false }],
+			truncated: true
+		});
+		expect(truncFallback).toEqual({ state: 'truncated', text: null, cacheable: false });
+
+		// Individually truncated body (`\n… (truncated)`) MUST NOT cache as complete
+		const truncBody = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'harness_events',
+			loaded_skills: [],
+			entries: [
+				{
+					id: 'i1',
+					kind: 'input',
+					title: 'Prompt',
+					body: 'Very long prompt\n… (truncated)',
+					is_error: false
+				}
+			],
+			truncated: false
+		});
+		expect(truncBody.state).toBe('truncated');
+		expect(truncBody.cacheable).toBe(false);
+		expect(truncBody.text).toContain('Very long prompt');
+
+		// Empty transcript -> not_recorded (non-cacheable so reopen retries)
+		const emptyRes = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'pi_session_jsonl',
+			loaded_skills: [],
+			entries: [],
+			truncated: false
+		});
+		expect(emptyRes).toEqual({ state: 'not_recorded', text: null, cacheable: false });
+
+		// Complete non-truncated prompt -> ready & cacheable
+		const okRes = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'pi_session_jsonl',
+			loaded_skills: [],
+			entries: [{ id: 'i1', kind: 'input', title: 'Prompt', body: 'Build todo app', is_error: false }],
+			truncated: false
+		});
+		expect(okRes).toEqual({ state: 'ready', text: 'Build todo app', cacheable: true });
+	});
+});

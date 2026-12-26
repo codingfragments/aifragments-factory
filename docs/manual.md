@@ -429,6 +429,14 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Switch `/prs` to **Stack Merge Queue** to view every open Run's active remote PRs in strict parent → child order with **1-click Merge Next** (head-SHA pinned, triggering automatic child restacks onto `main` after each merge).
   - Enable per-Run **Auto-Merge Stack** (`default OFF`, `PUT /api/runs/{id}/auto-merge` or `factory run auto-merge <run_id> --enable|--disable`) to automatically merge head-of-stack PRs one at a time once live CI checks and `RepoApprovalPolicy` pass — pausing immediately on any merge conflict, review comment/requested change, CI failure, pending human gate, or Human Takeover.
 
+### 3.13 Structured JSON/YAML Viewer, Decision Trail & Step 1 Context (Phase C1)
+- **Structured JSON & YAML Viewer Popup with Embedded Markdown:**
+  - Click **Inspect JSON ⤢** / **Inspect YAML ⤢** on Session History tool payloads, DAG `plan.yaml` nodes, JSON/YAML stage artifacts, or `workflow.yaml` to open an interactive collapsible tree popup with search, Expand/Collapse All, **Structured / Raw** toggle, copy buttons, and automatic inline Markdown rendering for prose string properties (with per-field **MD / Raw** and nested **Parse JSON** toggles).
+- **Decisions & Q&A Trail (`/runs/[id]`):**
+  - Switch the Session panel to **Decisions & Q&A** to inspect a chronological timeline of every human Q&A, briefing, grill round, sign-off, approval, harness override, and AI stage verdict — scoped either to **This stage** or across **Include parent stages** up the DAG ancestry, with 1-click jump to any ancestor stage. Interactive tool calls (`factory_ask`, `factory_brief`, `factory_grill`, `factory_complete_stage`) are also badged and summarized directly inside Session History.
+- **Always-Accessible Initial Prompt & Step 1 Context (`/runs/[id]`):**
+  - Click **Initial Prompt & Context** in the `/runs/[id]` header at any time to view the base Requirement prompt, target repos & pinned `delivery_mode`, pinned `workflow_params`, `workflow.yaml`, and Step 1's actual starting prompt; Step 1 also pins a collapsible **Base Initial Prompt** card at the top of Session History.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

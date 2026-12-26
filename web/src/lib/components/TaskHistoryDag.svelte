@@ -11,6 +11,10 @@
 	} from '$lib/dag';
 	import type { ArchCheckReport, FactorySnapshot, RunStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
+	import {
+		parseStructuredData,
+		type ParsedStructuredData
+	} from '$lib/structured-data';
 	import { getAttemptTerminalState } from '$lib/task-display';
 
 	interface Props {
@@ -19,6 +23,7 @@
 		selectedAttemptId?: string | null;
 		onSelectAttempt?: (attemptId: string) => void;
 		onOpenTerminal?: (attemptId: string) => void;
+		onInspectStructured?: (title: string, subtitle: string, data: ParsedStructuredData) => void;
 	}
 
 	let {
@@ -26,7 +31,8 @@
 		runId,
 		selectedAttemptId = null,
 		onSelectAttempt,
-		onOpenTerminal
+		onOpenTerminal,
+		onInspectStructured
 	}: Props = $props();
 
 	const instanceUid = $props.id();
@@ -696,9 +702,26 @@
 
 				<!-- Plan Inspector -->
 				{#if selectedNode.kind === 'plan' && selectedNode.plan}
+					{@const parsedPlanYaml = parseStructuredData(selectedNode.plan.plan_yaml, 'yaml')}
 					<div class="space-y-1.5">
-						<div class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
-							Plan v{selectedNode.plan.version} Specification (`plan.yaml`)
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
+								Plan v{selectedNode.plan.version} Specification (`plan.yaml`)
+							</div>
+							{#if parsedPlanYaml && onInspectStructured}
+								<button
+									type="button"
+									onclick={() =>
+										onInspectStructured(
+											`Plan v${selectedNode.plan!.version} (plan.yaml)`,
+											selectedNode.plan!.id,
+											parsedPlanYaml
+										)}
+									class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-0.5 font-mono text-[10.5px] font-medium text-ctp-lavender cursor-pointer"
+								>
+									Inspect YAML ⤢
+								</button>
+							{/if}
 						</div>
 						<pre
 							class="max-h-60 overflow-auto rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3 font-mono text-[11px] text-ctp-subtext1 whitespace-pre-wrap">{selectedNode.plan.plan_yaml}</pre>
@@ -831,10 +854,30 @@
 							{#each selectedNode.artifacts.filter((a) => a.id === activeArtifactId) as art (art.id)}
 								{@const loaded = missionStore.artifactContents[art.id]}
 								{@const arch = tryParseArch(loaded?.content)}
+								{@const artHint = art.name.endsWith('.json')
+									? 'json'
+									: art.name.endsWith('.yaml') || art.name.endsWith('.yml')
+										? 'yaml'
+										: 'auto'}
+								{@const parsedArt = loaded?.content
+									? parseStructuredData(loaded.content, artHint)
+									: null}
 								<div class="rounded-lg border border-ctp-surface0 bg-ctp-mantle p-3 space-y-2">
-									<div class="flex items-center justify-between text-[11px] font-mono">
+									<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
 										<span class="text-ctp-lavender font-semibold">{art.rel_path}</span>
-										<span class="text-ctp-overlay1">sha256:{art.sha256.slice(0, 14)}…</span>
+										<div class="flex items-center gap-2">
+											{#if parsedArt && onInspectStructured}
+												<button
+													type="button"
+													onclick={() =>
+														onInspectStructured(art.name, art.rel_path, parsedArt)}
+													class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-0.5 text-[10px] font-medium text-ctp-lavender cursor-pointer"
+												>
+													Inspect {parsedArt.format.toUpperCase()} ⤢
+												</button>
+											{/if}
+											<span class="text-ctp-overlay1">sha256:{art.sha256.slice(0, 14)}…</span>
+										</div>
 									</div>
 									{#if arch}
 										<div class="space-y-1.5">
