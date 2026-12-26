@@ -334,6 +334,93 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             ChangeStatus::WaitingForExternal,
             "Item #8: ReingestAndAdvance MUST repair poisoned human:approve and enter pr_review_wait"
         );
+        // Pass 1 P1 #1: Repaired parent attempt MUST stay `Succeeded` with `outcome_transition = pass`
+        // AND `intervention_reason = None`!
+        let repaired_att = store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-poisoned-1")
+            .unwrap();
+        assert_eq!(repaired_att.status, StageAttemptStatus::Succeeded);
+        assert_eq!(repaired_att.outcome_transition.as_deref(), Some("pass"));
+        assert_eq!(repaired_att.intervention_reason, None);
+    }
+
+    // 1b. Pass 1 P1 #1 (Controller path): Verify `commit_controller_reingest_atomic` ALSO repairs
+    //     `outcome_transition` and clears `intervention_reason` atomically while restoring `Succeeded`!
+    {
+        let store = state.store.lock().unwrap();
+        let t_ctrl = chrono::Utc::now().timestamp_millis() + 1_000;
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-ctrl-stuck".into(),
+                run_id: run_id.clone(),
+                change_id: Some(ch_id.clone()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push PR".into()),
+                attempt_no: 90,
+                persona_id: Some(persona_id.clone()),
+                harness_id: Some("pi-plain".into()),
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::NeedsIntervention,
+                mux_handle: None,
+                last_event_offset: 100,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("human:approve".into()),
+                transition_reason: Some("human:approve".into()),
+                intervention_reason: Some("unrecognized transition key".into()),
+                parent_attempt_id: None,
+                started_at_ms: t_ctrl,
+                ended_at_ms: Some(t_ctrl + 10),
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-ctrl-rec".into(),
+                run_id: run_id.clone(),
+                change_id: Some(ch_id.clone()),
+                stage_id: "factory-controller-recover".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Controller Recovery".into()),
+                attempt_no: 1,
+                persona_id: Some(persona_id.clone()),
+                harness_id: Some("pi-plain".into()),
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::Succeeded,
+                mux_handle: None,
+                last_event_offset: 10,
+                verdict: Some(StageVerdict::Pass),
+                outcome_transition: Some("reingest".into()),
+                transition_reason: Some("auto_controller_recover".into()),
+                intervention_reason: None,
+                parent_attempt_id: Some("att-ctrl-stuck".into()),
+                started_at_ms: t_ctrl + 20,
+                ended_at_ms: Some(t_ctrl + 30),
+            })
+            .unwrap();
+        store
+            .commit_controller_reingest_atomic(
+                &run_id,
+                "att-ctrl-rec",
+                "att-ctrl-stuck",
+                &[],
+                Some("pass"),
+                t_ctrl + 40,
+            )
+            .unwrap();
+        let after_ctrl = store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-ctrl-stuck")
+            .unwrap();
+        assert_eq!(after_ctrl.status, StageAttemptStatus::Succeeded);
+        assert_eq!(after_ctrl.outcome_transition.as_deref(), Some("pass"));
+        assert_eq!(after_ctrl.intervention_reason, None);
     }
 
     // 2. Item #12a: Stale/superseded attempt's pane exit MUST NEVER clobber a newer Running/Queued attempt!
@@ -352,7 +439,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             .unwrap();
         store
             .upsert_stage_attempt(&StageAttempt {
-                id: "att-new-queued".into(),
+                id: "att-superseded-running".into(),
                 run_id: run_id.clone(),
                 change_id: Some(ch_id.clone()),
                 stage_id: "push_pr".into(),
@@ -360,6 +447,31 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 board_column: SemanticBoardColumn::PrAndMerge,
                 stage_label: Some("Push & Open/Update PR".into()),
                 attempt_no: 2,
+                persona_id: Some(persona_id.clone()),
+                harness_id: Some("pi-plain".into()),
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::Running,
+                mux_handle: None,
+                last_event_offset: 0,
+                verdict: None,
+                outcome_transition: None,
+                transition_reason: Some("operator_retry".into()),
+                intervention_reason: None,
+                parent_attempt_id: Some("att-poisoned-1".into()),
+                started_at_ms: chrono::Utc::now().timestamp_millis() + 3_000,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-new-queued".into(),
+                run_id: run_id.clone(),
+                change_id: Some(ch_id.clone()),
+                stage_id: "push_pr".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("Push & Open/Update PR".into()),
+                attempt_no: 3,
                 persona_id: Some(persona_id),
                 harness_id: Some("pi-plain".into()),
                 node_id: Some(NodeId::local()),
@@ -370,15 +482,19 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 outcome_transition: None,
                 transition_reason: Some("operator_retry".into()),
                 intervention_reason: None,
-                parent_attempt_id: Some("att-poisoned-1".into()),
+                parent_attempt_id: Some("att-superseded-running".into()),
                 started_at_ms: chrono::Utc::now().timestamp_millis() + 5_000,
                 ended_at_ms: None,
             })
             .unwrap();
 
-        // Now fire `mark_attempt_process_exited_atomic` on the OLD already-ended attempt `att-poisoned-1`!
+        // Fire `mark_attempt_process_exited_atomic` on BOTH `att-poisoned-1` (already ended) AND
+        // `att-superseded-running` (superseded while still Running)!
         store
             .mark_attempt_process_exited_atomic(&run_id, "att-poisoned-1", now + 250)
+            .unwrap();
+        store
+            .mark_attempt_process_exited_atomic(&run_id, "att-superseded-running", now + 260)
             .unwrap();
         let run_after = store
             .list_runs()
@@ -391,6 +507,17 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             RunStatus::Running,
             "Item #12: stale attempt exit MUST NOT clobber Run status back to NeedsIntervention!"
         );
+        let sup_after = store
+            .list_stage_attempts(Some(&run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-superseded-running")
+            .unwrap();
+        assert_eq!(
+            sup_after.status,
+            StageAttemptStatus::Aborted,
+            "Pass 1 P1 #2: dead superseded Running attempt MUST retire to Aborted to release capacity"
+        );
         let ch_after = store
             .list_changes(Some(&run_id), Some(&plan_id))
             .unwrap()
@@ -400,10 +527,9 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
         assert_eq!(ch_after.status, ChangeStatus::Running);
     }
 
-    // 3. Item #12b: Deadlock escape hatch — if a Run & Change ARE in NeedsIntervention while the
-    //    latest attempt (`att-new-queued`) is orphaned in `Queued` (`mux_handle = None`),
-    //    `POST /api/runs/{id}/intervene` (`retry_stage`) MUST recover it cleanly, aborting the
-    //    orphaned `Queued` attempt and launching attempt #3 with `allowed_transitions` in `stage.env.json`!
+    // 3. Item #12b & Pass 1 P0: Orphan-queued fallback MUST reject `spawn_controller` (400) so an
+    //    unstarted queued attempt can NEVER race alongside a recovery controller, while `retry_stage`
+    //    cleanly breaks the deadlock and retires the orphaned queued attempt as `Aborted`!
     {
         let store = state.store.lock().unwrap();
         let mut ch = store
@@ -423,6 +549,21 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             )
             .unwrap();
     }
+    let ctrl_on_orphan = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{run_id}/intervene"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"action":"spawn_controller"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ctrl_on_orphan.status(),
+        StatusCode::BAD_REQUEST,
+        "Pass 1 P0: spawn_controller MUST reject orphaned-queued fallback (RetryStage only!)"
+    );
     let retry_resp = app
         .clone()
         .oneshot(

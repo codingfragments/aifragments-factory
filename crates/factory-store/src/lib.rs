@@ -2049,6 +2049,7 @@ impl FactoryStore {
                AND a.status = 'queued'
                AND a.mux_handle_json IS NULL
                AND a.admitted_at_ms IS NULL
+               AND a.consumed_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
                AND r.status NOT IN ('completed', 'failed', 'cancelled', 'paused_for_takeover')
                AND (a.change_id IS NOT NULL OR r.status != 'needs_intervention')
@@ -2714,11 +2715,28 @@ impl FactoryStore {
                 )
                 || superseded_by_successor
             {
-                tx.execute(
-                    "UPDATE stage_attempts SET process_exited_at_ms = ?1
-                     WHERE id = ?2 AND run_id = ?3",
-                    params![exited_at_ms, attempt_id, run_id],
-                )?;
+                // Batch A+B P1 #2: If a superseded attempt is STILL recorded as `running` or
+                // `waiting_for_human`, retire that superseded attempt as `aborted` right here so
+                // its confirmed-dead pane immediately releases its node/Plan capacity slot without
+                // ever touching Change/Run status!
+                if superseded_by_successor
+                    && matches!(att_status_s.as_str(), "running" | "waiting_for_human")
+                {
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = 'aborted',
+                             ended_at_ms = COALESCE(ended_at_ms, ?1),
+                             process_exited_at_ms = ?1
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![exited_at_ms, attempt_id, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE stage_attempts SET process_exited_at_ms = ?1
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![exited_at_ms, attempt_id, run_id],
+                    )?;
+                }
                 return Ok(());
             }
             let exit_reason = format!(
@@ -3812,6 +3830,7 @@ impl FactoryStore {
         &self,
         run_id: &str,
         attempt_id: &str,
+        repaired_outcome_transition: Option<&str>,
         updated_at_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -3902,9 +3921,17 @@ impl FactoryStore {
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
+                     outcome_transition = COALESCE(?5, outcome_transition),
+                     intervention_reason = NULL,
                      ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4",
-                params![restored_status, updated_at_ms, attempt_id, run_id],
+                params![
+                    restored_status,
+                    updated_at_ms,
+                    attempt_id,
+                    run_id,
+                    repaired_outcome_transition
+                ],
             )?;
             if change_id.is_some() {
                 self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, updated_at_ms)?;
@@ -4335,6 +4362,7 @@ impl FactoryStore {
         controller_attempt_id: &str,
         stuck_attempt_id: &str,
         repaired_artifacts: &[ArtifactRecord],
+        repaired_outcome_transition: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -4410,9 +4438,17 @@ impl FactoryStore {
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
+                     outcome_transition = COALESCE(?5, outcome_transition),
+                     intervention_reason = NULL,
                      ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4",
-                params![restored_status, now_ms, stuck_attempt_id, run_id],
+                params![
+                    restored_status,
+                    now_ms,
+                    stuck_attempt_id,
+                    run_id,
+                    repaired_outcome_transition
+                ],
             )?;
             if change_id.is_some() {
                 self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, now_ms)?;

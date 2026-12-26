@@ -270,7 +270,6 @@ pub fn parse_pi_session_jsonl(
     let mut discovered_skills = BTreeSet::new();
     let mut pending_skill_reads: BTreeMap<String, (String, String, Option<i64>)> = BTreeMap::new();
     let mut truncated = false;
-    let mut counter: usize = 0;
 
     for line in raw_jsonl.lines() {
         let trimmed = line.trim();
@@ -300,7 +299,6 @@ pub fn parse_pi_session_jsonl(
                 if text.is_empty() {
                     continue;
                 }
-                counter += 1;
                 let matched_steer = if let Some(cnt) = steer_counts.get_mut(&text)
                     && *cnt > 0
                 {
@@ -312,7 +310,7 @@ pub fn parse_pi_session_jsonl(
                 push_bounded(
                     &mut entries,
                     SessionTranscriptEntry {
-                        id: format!("{rec_id}-{counter}"),
+                        id: format!("{rec_id}-user"),
                         kind: if matched_steer {
                             SessionEntryKind::Steering
                         } else {
@@ -339,7 +337,7 @@ pub fn parse_pi_session_jsonl(
                 let Some(parts) = msg.get("content").and_then(|v| v.as_array()) else {
                     continue;
                 };
-                for part in parts {
+                for (part_idx, part) in parts.iter().enumerate() {
                     let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     match ptype {
                         "thinking" => {
@@ -351,11 +349,10 @@ pub fn parse_pi_session_jsonl(
                             if body.is_empty() {
                                 continue;
                             }
-                            counter += 1;
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
-                                    id: format!("{rec_id}-think-{counter}"),
+                                    id: format!("{rec_id}-think-{part_idx}"),
                                     kind: SessionEntryKind::Thinking,
                                     ts_ms,
                                     title: "Thinking".into(),
@@ -375,11 +372,10 @@ pub fn parse_pi_session_jsonl(
                             if body.is_empty() {
                                 continue;
                             }
-                            counter += 1;
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
-                                    id: format!("{rec_id}-out-{counter}"),
+                                    id: format!("{rec_id}-out-{part_idx}"),
                                     kind: SessionEntryKind::Output,
                                     ts_ms,
                                     title: "Assistant".into(),
@@ -402,11 +398,13 @@ pub fn parse_pi_session_jsonl(
                             let raw_call_id = part.get("id").and_then(|v| v.as_str());
                             let call_meta =
                                 raw_call_id.map(|s| format!("call={}", truncate_inline(s, 80)));
-                            counter += 1;
+                            let stable_call_id = raw_call_id
+                                .map(|s| format!("tool-call-{}", truncate_inline(s, 64)))
+                                .unwrap_or_else(|| format!("{rec_id}-tool-{part_idx}"));
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
-                                    id: format!("{rec_id}-tool-{counter}"),
+                                    id: stable_call_id,
                                     kind: SessionEntryKind::Tool,
                                     ts_ms,
                                     title: format!("Tool · {tool_name}"),
@@ -450,11 +448,15 @@ pub fn parse_pi_session_jsonl(
                 let body = extract_text_from_content(&msg["content"])
                     .trim()
                     .to_string();
-                counter += 1;
+                let res_call_id = msg
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| format!("tool-res-{}", truncate_inline(s, 64)))
+                    .unwrap_or_else(|| format!("{rec_id}-res"));
                 push_bounded(
                     &mut entries,
                     SessionTranscriptEntry {
-                        id: format!("{rec_id}-res-{counter}"),
+                        id: res_call_id,
                         kind: SessionEntryKind::Tool,
                         ts_ms,
                         title: format!("Result · {tool_name}"),
@@ -474,11 +476,10 @@ pub fn parse_pi_session_jsonl(
                     && !is_err
                 {
                     discovered_skills.insert(skill_slug.clone());
-                    counter += 1;
                     push_bounded(
                         &mut entries,
                         SessionTranscriptEntry {
-                            id: format!("{rec_id}-skill-{counter}"),
+                            id: format!("skill-{}", truncate_inline(cid, 64)),
                             kind: SessionEntryKind::Skill,
                             ts_ms: ts_ms.or(read_ts),
                             title: format!("Skill · {skill_slug}"),
@@ -695,16 +696,17 @@ where
         });
     }
 
-    for (idx, ev) in telemetry_events.iter().enumerate() {
+    for ev in &telemetry_events {
         match ev {
             HarnessEvent::ToolStarted {
                 tool_name,
+                call_id,
                 summary,
                 ts_ms,
                 ..
             } => {
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-tool-start-{idx}"),
+                    id: format!("ev-tool-start-{}", truncate_inline(call_id, 64)),
                     kind: SessionEntryKind::Tool,
                     ts_ms: Some(*ts_ms),
                     title: format!("Tool · {}", truncate_inline(tool_name, 80)),
@@ -715,13 +717,14 @@ where
             }
             HarnessEvent::ToolEnded {
                 tool_name,
+                call_id,
                 is_error,
                 duration_ms,
                 ts_ms,
                 ..
             } => {
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-tool-end-{idx}"),
+                    id: format!("ev-tool-end-{}", truncate_inline(call_id, 64)),
                     kind: SessionEntryKind::Tool,
                     ts_ms: Some(*ts_ms),
                     title: format!("Result · {}", truncate_inline(tool_name, 80)),
@@ -741,7 +744,7 @@ where
                 ..
             } => {
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-complete-{idx}"),
+                    id: format!("ev-complete-{ts_ms}-{verdict:?}"),
                     kind: SessionEntryKind::Output,
                     ts_ms: Some(*ts_ms),
                     title: format!("Stage Completed ({verdict:?})"),
@@ -756,8 +759,9 @@ where
                 ts_ms,
                 ..
             } => {
+                let msg_tag = factory_memory::sha256_hex(message.as_bytes());
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-err-{idx}"),
+                    id: format!("ev-err-{ts_ms}-{}", &msg_tag[..12]),
                     kind: SessionEntryKind::Output,
                     ts_ms: Some(*ts_ms),
                     title: if *retryable {

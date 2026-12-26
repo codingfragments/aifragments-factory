@@ -137,13 +137,17 @@
 	}
 
 	// Sync external attempt selection (e.g. from Session History dropdown) back into DAG highlight!
+	// Pass 1 P2 #6: Record `lastSyncedAttemptId` ONLY AFTER finding a visible matching node so
+	// expanding a collapsed lane later automatically completes the highlight sync!
 	let lastSyncedAttemptId = $state<string | null>(null);
 	$effect(() => {
 		if (!selectedAttemptId || selectedAttemptId === lastSyncedAttemptId) return;
-		lastSyncedAttemptId = selectedAttemptId;
 		const matchingNode = (dag?.nodes ?? []).find((n) => n.attempt?.id === selectedAttemptId);
-		if (matchingNode && selectedNodeId !== matchingNode.id) {
-			selectedNodeId = matchingNode.id;
+		if (matchingNode) {
+			lastSyncedAttemptId = selectedAttemptId;
+			if (selectedNodeId !== matchingNode.id) {
+				selectedNodeId = matchingNode.id;
+			}
 		}
 	});
 

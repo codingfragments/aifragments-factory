@@ -710,13 +710,10 @@
 				</div>
 
 				<div class="flex flex-wrap items-center gap-2">
-					{#if selectedSessionAttempt?.mux_handle ?? latestAttempt?.mux_handle}
-						{@const rexTarget = selectedSessionAttempt?.mux_handle
-							? selectedSessionAttempt
-							: latestAttempt!}
+					{#if selectedSessionAttempt?.mux_handle}
 						<button
 							type="button"
-							onclick={() => void missionStore.focusRex(rexTarget.id)}
+							onclick={() => void missionStore.focusRex(selectedSessionAttempt!.id)}
 							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/20 hover:bg-ctp-lavender/30 px-3 py-1.5 text-xs font-semibold text-ctp-lavender cursor-pointer"
 						>
 							Switch Rex to Agent ↗

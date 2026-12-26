@@ -48,12 +48,7 @@
 	let expandedEntryIds = $state<Set<string>>(new Set());
 	let collapsedErrorIds = $state<Set<string>>(new Set());
 	let timelineEl: HTMLDivElement | undefined = $state();
-	let lastTranscriptFingerprint = '';
-
-	function computeTranscriptFingerprint(res: StageSessionTranscriptResponse): string {
-		const last = res.entries[res.entries.length - 1];
-		return `${res.attempt_id}:${res.source}:${res.truncated}:${res.entries.length}:${res.loaded_skills.join(',')}:${last?.id ?? ''}:${last?.body.length ?? 0}`;
-	}
+	let lastTranscriptJson = '';
 
 	function isEntryExpanded(entry: { id: string; is_error: boolean }): boolean {
 		if (entry.is_error) {
@@ -115,12 +110,13 @@
 			try {
 				const res = await factoryApi.getStageSessionTranscript(targetId);
 				if (mySeq !== reqSeq || attemptId !== targetId) return;
-				const fp = computeTranscriptFingerprint(res);
-				// Item #1: Skip reactive assignment & DOM churn when transcript bytes are identical!
-				if (fp !== lastTranscriptFingerprint || loadedTranscriptAttemptId !== targetId) {
+				const serialized = JSON.stringify(res);
+				// Item #1 & Pass 1 P1 #3: Compare full serialized transcript so equal-length
+				// rolling-window content changes are NEVER missed, while identical 3s polls skip DOM churn!
+				if (serialized !== lastTranscriptJson || loadedTranscriptAttemptId !== targetId) {
 					const savedScrollTop = timelineEl?.scrollTop ?? null;
 					transcript = res;
-					lastTranscriptFingerprint = fp;
+					lastTranscriptJson = serialized;
 					loadedTranscriptAttemptId = targetId;
 					if (savedScrollTop !== null && timelineEl) {
 						queueMicrotask(() => {
@@ -150,7 +146,7 @@
 		if (id !== prevAttemptId) {
 			prevAttemptId = id;
 			loadedTranscriptAttemptId = null;
-			lastTranscriptFingerprint = '';
+			lastTranscriptJson = '';
 			transcript = null;
 			errorMsg = null;
 			activeInFlight = null;

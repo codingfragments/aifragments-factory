@@ -885,6 +885,7 @@
 									startedAtMs={pendingSub.startedAtMs}
 								/>
 							{/if}
+							<fieldset disabled={pendingSub !== null} class="space-y-3 min-w-0 border-0 p-0 m-0 disabled:opacity-60">
 							{#if gate.request.type === 'human_stage_decision'}
 								{@const ctx = gateChangeContext(gate)}
 								<div class="space-y-1.5">
@@ -1211,11 +1212,9 @@
 										</button>
 										<a
 											href="/runs/{run.id}"
-											target="_blank"
-											rel="noopener noreferrer"
 											class="text-[11px] text-ctp-lavender hover:underline"
 										>
-											Open full view ↗
+											Open full view →
 										</a>
 									</div>
 								</div>
@@ -1289,6 +1288,7 @@
 									</div>
 								</div>
 							{/if}
+							</fieldset>
 						</div>
 					{/each}
 				</section>

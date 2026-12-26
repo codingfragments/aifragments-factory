@@ -104,36 +104,54 @@ function shellSingleQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Deterministic 8-hex FNV-1a digest so multi-repo shared branches & long prefixes never collide. */
+function shortStableHash(input: string): string {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < input.length; i += 1) {
+		h ^= input.charCodeAt(i);
+		h = Math.imul(h, 0x01000193) >>> 0;
+	}
+	return h.toString(16).padStart(8, '0');
+}
+
 /**
  * Build ready-to-copy shell commands (POSIX & fish compatible!) to manually test a Change/Run
- * during Verify or PR/Merge without dirtying Factory's managed worktree (Item #10).
+ * during Verify or PR/Merge without dirtying Factory's managed worktree (Item #10 / P1 #4 & #5):
+ * - Always runs `git -C` against the ACTUAL managed `worktreePath` (never a potentially stale
+ *   legacy `Repository.local_path` when node overrides or mirrors are used!).
+ * - Includes both sanitized `repoSlug`, `branch` prefix, AND an 8-hex hash so multi-repo
+ *   workspaces sharing a branch or branches sharing a sanitized prefix NEVER collide!
+ * - Uses safe non-forced `git worktree remove` for cleanup so uncommitted experiments aren't wiped!
  */
 export function buildWorktreeInspectCommands(params: {
 	repoSlug: string;
 	branch: string;
 	worktreePath: string;
-	sourceRepoPath?: string | null;
 	gitUrl?: string | null;
 }): WorktreeInspectCommands {
-	const safeSlug =
+	const safeRepo =
+		params.repoSlug
+			.replace(/[^A-Za-z0-9._-]+/g, '-')
+			.replace(/^-+|-+$/g, '')
+			.slice(0, 20) || 'repo';
+	const safeBranch =
 		params.branch
 			.replace(/[^A-Za-z0-9._-]+/g, '-')
 			.replace(/^-+|-+$/g, '')
-			.slice(0, 48) || params.repoSlug.replace(/[^A-Za-z0-9._-]+/g, '-') || 'inspect';
-	const tempDir = `/tmp/inspect-${safeSlug}`;
-	const gitDir = params.sourceRepoPath?.trim() || params.worktreePath;
-	const qGitDir = shellSingleQuote(gitDir);
+			.slice(0, 28) || 'branch';
+	const digest = shortStableHash(`${params.repoSlug}\0${params.branch}\0${params.worktreePath}`);
+	const tempDir = `/tmp/inspect-${safeRepo}-${safeBranch}-${digest}`;
+	const qWt = shellSingleQuote(params.worktreePath);
 	const qTempDir = shellSingleQuote(tempDir);
 	const qBranch = shellSingleQuote(params.branch);
-	const qWt = shellSingleQuote(params.worktreePath);
 	const cleanUrl = params.gitUrl?.trim() || null;
 
 	return {
 		repoSlug: params.repoSlug,
 		branch: params.branch,
 		worktreePath: params.worktreePath,
-		isolatedCheckoutCmd: `git -C ${qGitDir} worktree add --detach ${qTempDir} ${qBranch} && cd ${qTempDir}`,
-		cleanupIsolatedCmd: `git -C ${qGitDir} worktree remove --force ${qTempDir}`,
+		isolatedCheckoutCmd: `git -C ${qWt} worktree add --detach ${qTempDir} ${qBranch} && cd ${qTempDir}`,
+		cleanupIsolatedCmd: `git -C ${qWt} worktree remove ${qTempDir}`,
 		directCdCmd: `cd ${qWt}`,
 		remoteCloneCmd: cleanUrl
 			? `git clone --branch ${qBranch} --single-branch ${shellSingleQuote(cleanUrl)} ${qTempDir} && cd ${qTempDir}`

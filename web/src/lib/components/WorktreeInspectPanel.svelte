@@ -23,7 +23,6 @@
 					repoSlug: wt.slug || repo?.slug || wt.repo_id,
 					branch: wt.branch,
 					worktreePath: wt.path,
-					sourceRepoPath: repo?.local_path ?? null,
 					gitUrl: repo?.git_url ?? null
 				});
 			})
