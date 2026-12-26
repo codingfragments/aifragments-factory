@@ -256,20 +256,21 @@ fn push_bounded(
     buf.push_back(entry);
 }
 
-/// Derive a globally stable, collision-free transcript entry ID from the COMPLETE untruncated
-/// primary key (or full raw record fallback when missing/empty), disambiguating identical repeats
-/// deterministically so Svelte keyed `{#each}` rendering & expand state never collide (Pass 2 P1 #2).
+/// Derive a globally stable, collision-free, window-invariant transcript entry ID from BOTH the
+/// primary identity AND the full per-record seed (so two distinct records sharing a `toolCallId`
+/// still hash to completely independent IDs that never shift when earlier records roll off the
+/// tail window — Pass 3 P1!).
 fn stable_entry_id(
     prefix: &str,
     primary: Option<&str>,
-    fallback_seed: &str,
+    record_seed: &str,
     seen: &mut BTreeMap<String, usize>,
 ) -> String {
-    let raw = primary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_seed);
-    let digest = factory_memory::sha256_hex(raw.as_bytes());
+    let combined = match primary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("{p}\0{record_seed}"),
+        None => record_seed.to_string(),
+    };
+    let digest = factory_memory::sha256_hex(combined.as_bytes());
     let base = format!("{prefix}-{}", &digest[..16]);
     let count = seen.entry(base.clone()).or_insert(0);
     *count += 1;
@@ -962,12 +963,27 @@ mod tests {
             "message": { "role": "toolResult", "toolCallId": "", "toolName": "bash", "content": [{"type": "text", "text": "r2"}] }
         });
 
+        let rec_dup_res_1 = serde_json::json!({
+            "type": "message",
+            "id": "res-dup-1",
+            "timestamp": 1005,
+            "message": { "role": "toolResult", "toolCallId": "shared-call-id", "toolName": "bash", "content": [{"type": "text", "text": "part 1"}] }
+        });
+        let rec_dup_res_2 = serde_json::json!({
+            "type": "message",
+            "id": "res-dup-2",
+            "timestamp": 1006,
+            "message": { "role": "toolResult", "toolCallId": "shared-call-id", "toolName": "bash", "content": [{"type": "text", "text": "part 2"}] }
+        });
+
         let full = [
             rec_no_id_1.to_string(),
             rec_no_id_2.to_string(),
             rec_calls.to_string(),
             rec_empty_res_1.to_string(),
             rec_empty_res_2.to_string(),
+            rec_dup_res_1.to_string(),
+            rec_dup_res_2.to_string(),
         ]
         .join("\n");
         let mut sc1 = BTreeMap::new();
@@ -976,24 +992,30 @@ mod tests {
         assert_eq!(
             unique_ids.len(),
             entries1.len(),
-            "all entry IDs MUST be unique even with missing IDs, empty call IDs, and shared 70+ char prefixes"
+            "all entry IDs MUST be unique even with missing IDs, empty call IDs, duplicate toolCallIds, and shared 70+ char prefixes"
         );
 
-        // Simulate a rolling tail window dropping the first line -> surviving records MUST keep IDENTICAL IDs!
+        // Simulate rolling tail eviction dropping BOTH the first prompt AND the first of two
+        // records sharing `toolCallId: "shared-call-id"` -> surviving second record MUST keep its exact ID!
         let rolled = [
             rec_no_id_2.to_string(),
             rec_calls.to_string(),
             rec_empty_res_1.to_string(),
             rec_empty_res_2.to_string(),
+            rec_dup_res_2.to_string(),
         ]
         .join("\n");
         let mut sc2 = BTreeMap::new();
         let (entries2, _, _) = parse_pi_session_jsonl(&rolled, &mut sc2);
-        let tail_ids_1: Vec<&str> = entries1[1..].iter().map(|e| e.id.as_str()).collect();
-        let tail_ids_2: Vec<&str> = entries2.iter().map(|e| e.id.as_str()).collect();
+        let expected_surviving: Vec<&str> = entries1
+            .iter()
+            .filter(|e| e.body != "First ID-less prompt" && e.body != "part 1")
+            .map(|e| e.id.as_str())
+            .collect();
+        let actual_surviving: Vec<&str> = entries2.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(
-            tail_ids_1, tail_ids_2,
-            "surviving entry IDs MUST stay identical when earlier lines roll off the window"
+            expected_surviving, actual_surviving,
+            "surviving entry IDs (including repeated toolCallId records) MUST stay identical when earlier records roll off the window"
         );
     }
 }
