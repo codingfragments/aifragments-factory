@@ -1,18 +1,47 @@
 <script lang="ts">
 	import { factoryApi } from '$lib/api';
+	import { classifyInteractiveSessionEntry } from '$lib/decisions';
 	import type {
 		SessionEntryKind,
 		StageAttempt,
 		StageSessionTranscriptResponse
 	} from '$lib/generated';
+	import {
+		formatStructuredPreview,
+		parseStructuredData,
+		type ParsedStructuredData
+	} from '$lib/structured-data';
 	import MarkdownView from './MarkdownView.svelte';
+	import StructuredDataPopupModal from './StructuredDataPopupModal.svelte';
 	import { missionStore } from '$lib/store.svelte';
 	import { formatFriendlyStageName } from '$lib/task-display';
 
 	interface Props {
 		attempt: StageAttempt | null;
+		/** Item #4: Base initial Requirement prompt surfaced as a pinned collapsible card on Step 1. */
+		baseInitialPrompt?: {
+			title: string;
+			description: string;
+			isStep1: boolean;
+		} | null;
+		onInspectStructured?: (title: string, subtitle: string, data: ParsedStructuredData) => void;
 	}
-	let { attempt }: Props = $props();
+	let { attempt, baseInitialPrompt = null, onInspectStructured }: Props = $props();
+
+	let localStructuredModal = $state<{
+		title: string;
+		subtitle: string;
+		data: ParsedStructuredData;
+	} | null>(null);
+	let step1PromptExpanded = $state(true);
+
+	function openStructuredViewer(title: string, subtitle: string, data: ParsedStructuredData) {
+		if (onInspectStructured) {
+			onInspectStructured(title, subtitle, data);
+		} else {
+			localStructuredModal = { title, subtitle, data };
+		}
+	}
 
 	const ALL_KINDS: Array<{ kind: SessionEntryKind; label: string; activeCls: string }> = [
 		{ kind: 'output', label: 'Output', activeCls: 'border-ctp-green/60 bg-ctp-green/18 text-ctp-status-green' },
@@ -340,6 +369,28 @@
 
 	<!-- Chat Timeline -->
 	<div bind:this={timelineEl} class="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
+		{#if baseInitialPrompt?.isStep1}
+			<!-- Item #4: Always-accessible Base Initial Prompt pinned at the top of Step 1 -->
+			<details
+				open={step1PromptExpanded}
+				ontoggle={(e) => {
+					step1PromptExpanded = (e.currentTarget as HTMLDetailsElement).open;
+				}}
+				class="rounded-lg border border-ctp-sky/45 bg-ctp-sky/10 p-2.5 space-y-1.5"
+			>
+				<summary class="cursor-pointer select-none flex items-center justify-between gap-2 text-[11px] font-semibold text-ctp-sky">
+					<span>Base Initial Prompt (Step 1) — {baseInitialPrompt.title}</span>
+					<span class="font-mono text-[10px] opacity-80">requirement input</span>
+				</summary>
+				{#if baseInitialPrompt.description}
+					<div class="rounded border border-ctp-surface0 bg-ctp-base/80 p-2.5">
+						<MarkdownView content={baseInitialPrompt.description} compact allowPopup />
+					</div>
+				{:else}
+					<p class="text-[11px] italic text-ctp-subtext0">No extended requirement description.</p>
+				{/if}
+			</details>
+		{/if}
 		{#if !attempt}
 			<p class="text-ctp-overlay1 italic">Select a stage attempt to inspect its session history.</p>
 		{:else if errorMsg}
@@ -359,10 +410,22 @@
 				</div>
 			{/if}
 			{#each filteredEntries as entry (entry.id)}
-				<article class="rounded-lg border p-2.5 space-y-1 {cardStyle(entry.kind, entry.is_error)}">
+				{@const interactiveBadge = classifyInteractiveSessionEntry(entry)}
+				{@const structuredData =
+					entry.kind === 'tool' || entry.kind === 'input'
+						? parseStructuredData(entry.body)
+						: null}
+				<article class="rounded-lg border p-2.5 space-y-1.5 {cardStyle(entry.kind, entry.is_error)}">
 					<div class="flex items-center justify-between gap-2 text-[10.5px]">
-						<div class="flex items-center gap-1.5 min-w-0">
+						<div class="flex flex-wrap items-center gap-1.5 min-w-0">
 							<span class="font-semibold text-ctp-text truncate">{entry.title}</span>
+							{#if interactiveBadge}
+								<span
+									class="rounded border px-1.5 py-0.2 font-mono text-[9.5px] font-semibold {interactiveBadge.badgeClass}"
+								>
+									{interactiveBadge.label}
+								</span>
+							{/if}
 							{#if entry.meta}
 								<span class="font-mono text-[9.5px] text-ctp-overlay1 truncate">{entry.meta}</span>
 							{/if}
@@ -372,12 +435,46 @@
 								</span>
 							{/if}
 						</div>
-						{#if entry.ts_ms}
-							<span class="shrink-0 font-mono text-[9.5px] text-ctp-overlay1">
-								{formatTime(entry.ts_ms)}
-							</span>
-						{/if}
+						<div class="shrink-0 flex items-center gap-1.5">
+							{#if structuredData}
+								<button
+									type="button"
+									onclick={() =>
+										openStructuredViewer(entry.title, entry.meta ?? '', structuredData)}
+									class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-1.5 py-0.2 font-mono text-[9.5px] font-medium text-ctp-lavender cursor-pointer"
+								>
+									Inspect {structuredData.format.toUpperCase()} ⤢
+								</button>
+							{/if}
+							{#if entry.ts_ms}
+								<span class="font-mono text-[9.5px] text-ctp-overlay1">
+									{formatTime(entry.ts_ms)}
+								</span>
+							{/if}
+						</div>
 					</div>
+
+					{#if interactiveBadge && (interactiveBadge.summary || interactiveBadge.questions.length > 0)}
+						<div class="rounded border border-ctp-surface0 bg-ctp-mantle/80 px-2.5 py-1.5 space-y-1 text-[11px]">
+							{#if interactiveBadge.summary}
+								<div class="text-ctp-text whitespace-pre-wrap">{interactiveBadge.summary}</div>
+							{/if}
+							{#if interactiveBadge.questions.length > 0}
+								<ul class="space-y-1 pl-3 list-disc text-ctp-subtext1">
+									{#each interactiveBadge.questions as q, qIdx (qIdx)}
+										<li>
+											<span class="text-ctp-text font-medium">{q.question}</span>
+											{#if q.options.length > 0}
+												<span class="ml-1 font-mono text-[10px] text-ctp-overlay1">
+													[{q.options.join(' / ')}]
+												</span>
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</div>
+					{/if}
 
 					{#if entry.kind === 'thinking' || entry.kind === 'tool'}
 						<details
@@ -386,7 +483,11 @@
 								handleEntryToggle(entry, (e.currentTarget as HTMLDetailsElement).open)}
 						>
 							<summary class="cursor-pointer text-[11px] text-ctp-subtext0 select-none line-clamp-1">
-								{entry.body.split('\n')[0].slice(0, 140)}
+								{#if structuredData}
+									<span class="font-mono text-ctp-lavender/90">{formatStructuredPreview(structuredData)}</span>
+								{:else}
+									{entry.body.split('\n')[0].slice(0, 140)}
+								{/if}
 							</summary>
 							<pre class="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1 max-h-72 overflow-y-auto">{entry.body}</pre>
 						</details>
@@ -408,3 +509,13 @@
 		{/if}
 	</div>
 </div>
+
+{#if localStructuredModal}
+	<StructuredDataPopupModal
+		open={true}
+		title={localStructuredModal.title}
+		subtitle={localStructuredModal.subtitle}
+		data={localStructuredModal.data}
+		onClose={() => (localStructuredModal = null)}
+	/>
+{/if}

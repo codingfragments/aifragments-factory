@@ -11,14 +11,19 @@
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
 	import CopyPill from '$lib/components/CopyPill.svelte';
+	import DecisionTrailPanel from '$lib/components/DecisionTrailPanel.svelte';
 	import GateSubmittingBanner from '$lib/components/GateSubmittingBanner.svelte';
+	import InitialPromptContextModal from '$lib/components/InitialPromptContextModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
+	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
+	import { buildDecisionTrail } from '$lib/decisions';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
+	import type { ParsedStructuredData } from '$lib/structured-data';
 	import { formatFriendlyStageName, getAttemptTerminalState } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
@@ -46,6 +51,17 @@
 	let interveneError = $state<string | null>(null);
 	let selectedSessionAttemptId = $state<string>('');
 	let terminalPopupOpen = $state<boolean>(false);
+	let initialPromptOpen = $state<boolean>(false);
+	let sessionTab = $state<'transcript' | 'decisions'>('transcript');
+	let structuredModal = $state<{
+		title: string;
+		subtitle: string;
+		data: ParsedStructuredData;
+	} | null>(null);
+
+	function openStructuredModal(title: string, subtitle: string, data: ParsedStructuredData) {
+		structuredModal = { title, subtitle, data };
+	}
 
 	// Anti-flicker (`fb-80ecbfd3`): pin the viewed attempt once initialized so background stage
 	// transitions NEVER yank the user out of what they are reading — show a "Jump to latest" pill instead!
@@ -56,6 +72,8 @@
 			lastInitializedSessionRunId = rid;
 			selectedSessionAttemptId = '';
 			terminalPopupOpen = false;
+			initialPromptOpen = false;
+			structuredModal = null;
 		}
 		if (!selectedSessionAttemptId && attempts.length > 0) {
 			const latestHarness = [...attempts].reverse().find((a) => a.stage_kind === 'harness');
@@ -157,6 +175,15 @@
 			.sort((a, b) => a.started_at_ms - b.started_at_ms)
 	);
 	const latestAttempt = $derived(attempts.length > 0 ? attempts[attempts.length - 1] : undefined);
+	const firstAttempt = $derived(attempts.length > 0 ? attempts[0] : undefined);
+	const ancestryDecisionCount = $derived(
+		buildDecisionTrail({
+			snapshot: missionStore.snapshot,
+			runId,
+			selectedAttemptId: selectedSessionAttempt?.id ?? latestAttempt?.id ?? null,
+			includeParents: true
+		}).length
+	);
 	const inspectWorktrees = $derived.by(() => {
 		if (!run) return [];
 		const activePlan = (missionStore.snapshot.plans ?? []).find(
@@ -710,6 +737,13 @@
 				</div>
 
 				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						onclick={() => (initialPromptOpen = true)}
+						class="rounded-md border border-ctp-sky/50 bg-ctp-sky/12 hover:bg-ctp-sky/22 px-3 py-1.5 text-xs font-medium text-ctp-sky cursor-pointer"
+					>
+						Initial Prompt &amp; Context
+					</button>
 					{#if selectedSessionAttempt?.mux_handle}
 						<button
 							type="button"
@@ -1984,18 +2018,46 @@
 						selectedSessionAttemptId = id;
 						terminalPopupOpen = true;
 					}}
+					onInspectStructured={(title, subtitle, data) =>
+						openStructuredModal(title, subtitle, data)}
 				/>
 			{/if}
 		</div>
 
 		<!-- PR 2 + Track 1A (`fb-5451490a`, `fb-46abeb9e`, `fb-80ecbfd3`): Clutter-free full-width
 		     Chat Session Viewer with on-demand Terminal Popup (zero background terminal polling!) -->
-		<section class="space-y-3" aria-label="Session History and Live Terminal">
+		<section class="space-y-3" aria-label="Session History, Decisions and Live Terminal">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div class="flex flex-wrap items-center gap-2 text-xs">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext0">
-						Session History
-					</h2>
+					<div
+						class="inline-flex rounded-lg border border-ctp-surface1 bg-ctp-mantle p-0.5 text-xs"
+						role="tablist"
+						aria-label="Session inspection view"
+					>
+						<button
+							type="button"
+							role="tab"
+							aria-selected={sessionTab === 'transcript'}
+							onclick={() => (sessionTab = 'transcript')}
+							class="rounded-md px-2.5 py-1 font-medium transition cursor-pointer {sessionTab === 'transcript'
+								? 'bg-ctp-lavender/20 text-ctp-lavender'
+								: 'text-ctp-subtext1 hover:text-ctp-text'}"
+						>
+							Session History
+						</button>
+						<button
+							type="button"
+							role="tab"
+							aria-selected={sessionTab === 'decisions'}
+							onclick={() => (sessionTab = 'decisions')}
+							class="rounded-md px-2.5 py-1 font-medium transition cursor-pointer {sessionTab === 'decisions'
+								? 'bg-ctp-lavender/20 text-ctp-lavender'
+								: 'text-ctp-subtext1 hover:text-ctp-text'}"
+						>
+							Decisions &amp; Q&amp;A
+							<span class="ml-1 font-mono text-[10px] opacity-80">{ancestryDecisionCount}</span>
+						</button>
+					</div>
 					{#if attempts.length > 0}
 						<label class="inline-flex items-center gap-1.5">
 							<span class="sr-only">Select stage attempt to inspect</span>
@@ -2042,11 +2104,53 @@
 				{/if}
 			</div>
 
-			<SessionChatViewer attempt={selectedSessionAttempt} />
+			{#if sessionTab === 'decisions'}
+				<DecisionTrailPanel
+					snapshot={missionStore.snapshot}
+					{runId}
+					selectedAttemptId={selectedSessionAttempt?.id ?? null}
+					onSelectAttempt={(id) => {
+						selectedSessionAttemptId = id;
+						sessionTab = 'transcript';
+					}}
+				/>
+			{:else}
+				<SessionChatViewer
+					attempt={selectedSessionAttempt}
+					baseInitialPrompt={requirement
+						? {
+								title: requirement.title,
+								description: requirement.description,
+								isStep1: Boolean(
+									firstAttempt && selectedSessionAttempt?.id === firstAttempt.id
+								)
+							}
+						: null}
+					onInspectStructured={(title, subtitle, data) =>
+						openStructuredModal(title, subtitle, data)}
+				/>
+			{/if}
 			<TerminalPopupModal
 				open={terminalPopupOpen}
 				attempt={selectedSessionAttempt}
 				onClose={() => (terminalPopupOpen = false)}
+			/>
+			<InitialPromptContextModal
+				open={initialPromptOpen}
+				{run}
+				{requirement}
+				repositories={missionStore.snapshot.repositories}
+				{firstAttempt}
+				onInspectStructured={(title, data) =>
+					openStructuredModal(title, run.id, data)}
+				onClose={() => (initialPromptOpen = false)}
+			/>
+			<StructuredDataPopupModal
+				open={structuredModal !== null}
+				title={structuredModal?.title ?? 'Structured Data'}
+				subtitle={structuredModal?.subtitle ?? ''}
+				data={structuredModal?.data ?? null}
+				onClose={() => (structuredModal = null)}
 			/>
 		</section>
 
