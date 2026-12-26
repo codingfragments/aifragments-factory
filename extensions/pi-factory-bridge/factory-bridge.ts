@@ -27,6 +27,8 @@ export interface StageEnvConfig {
   fallback_rates?: Record<string, FallbackRateSpec>;
   /** Strictly non-secret profile stage_env entries applied inside the worker process (never via rex --env). */
   stage_env?: Record<string, string>;
+  /** Declared outgoing transition keys for this stage (fail-fast validation on `factory_complete_stage`). */
+  allowed_transitions?: string[];
 }
 
 interface InboxEnvelope {
@@ -2223,6 +2225,19 @@ function readContainedRegularArtifact(
         const trimmed = params.transition.trim();
         if (trimmed.length === 0) {
           throw new Error("transition key must be a non-empty string when provided");
+        }
+        const allowed = state.config.allowed_transitions;
+        if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes(trimmed)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Invalid transition "${trimmed}" for this stage. Allowed transition keys: ${allowed.map((k) => `"${k}"`).join(", ")} (or omit \`transition\` to use the default verdict routing). Never pass an incoming trigger like "human:approve" or "sensor:..." as \`transition\`. Please call factory_complete_stage again with a valid transition key.`,
+              },
+            ],
+            isError: true,
+            details: { invalid_transition: trimmed, allowed_transitions: allowed },
+          };
         }
         normalizedTransition = trimmed;
       }

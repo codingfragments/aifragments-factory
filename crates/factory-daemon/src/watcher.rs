@@ -1517,26 +1517,59 @@ pub async fn reconcile_stage_dir(
 
 fn mark_unexpected_exit(state: &AppState, attempt: &mut StageAttempt) -> Result<(), String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    {
+    let should_broadcast = {
         let store = state
             .store
             .lock()
             .map_err(|_| "store mutex poisoned".to_string())?;
-        // P1 #9: Never overwrite a completed/consumed controller diagnosis with unexpected-exit!
-        if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID && attempt.verdict.is_some() {
+        // P1 #9 & Item #12 (Pass 2 P1 #1): Always delegate to the transactional
+        // `mark_attempt_process_exited_atomic` so:
+        // - Already-ended / terminal attempts record ONLY `process_exited_at_ms` (no Run/Change clobber).
+        // - Superseded STILL-RUNNING attempts retire atomically to `aborted` (releasing node/Plan
+        //   capacity immediately without touching Run/Change status!).
+        // - Genuine unexpected exits escalate cleanly to `needs_intervention`.
+        let before = store
+            .list_stage_attempts(Some(&attempt.run_id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == attempt.id);
+        let was_already_terminal = before.as_ref().is_some_and(|a| {
+            a.verdict.is_some()
+                || a.ended_at_ms.is_some()
+                || matches!(
+                    a.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                        | StageAttemptStatus::NeedsIntervention
+                )
+        });
+        if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID && was_already_terminal {
             let _ = store.mark_attempt_process_exited_only(&attempt.id, now_ms);
             return Ok(());
         }
-        attempt.status = StageAttemptStatus::NeedsIntervention;
-        attempt.ended_at_ms = Some(now_ms);
         store
             .mark_attempt_process_exited_atomic(&attempt.run_id, &attempt.id, now_ms)
             .map_err(|e| e.to_string())?;
+        if let Some(after) = store
+            .list_stage_attempts(Some(&attempt.run_id))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|a| a.id == attempt.id)
+        {
+            attempt.status = after.status;
+            attempt.ended_at_ms = after.ended_at_ms;
+            before.as_ref().is_some_and(|b| b.status != after.status)
+        } else {
+            false
+        }
+    };
+    if should_broadcast {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "unexpected_process_exit".into(),
+            ts_ms: now_ms,
+        });
     }
-    state.broadcast(DaemonSseEvent::StateUpdated {
-        reason: "unexpected_process_exit".into(),
-        ts_ms: now_ms,
-    });
     Ok(())
 }
 

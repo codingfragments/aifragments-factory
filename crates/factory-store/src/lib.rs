@@ -2049,6 +2049,7 @@ impl FactoryStore {
                AND a.status = 'queued'
                AND a.mux_handle_json IS NULL
                AND a.admitted_at_ms IS NULL
+               AND a.consumed_at_ms IS NULL
                AND COALESCE(a.transition_reason, '') != 'manual_m0_launch'
                AND r.status NOT IN ('completed', 'failed', 'cancelled', 'paused_for_takeover')
                AND (a.change_id IS NOT NULL OR r.status != 'needs_intervention')
@@ -2635,14 +2636,109 @@ impl FactoryStore {
                 )?;
                 return Ok(());
             }
-            let change_id: Option<String> = tx
+            // Item #12 (defense-in-depth): Never let a stale, already-ended, or superseded
+            // attempt's pane exit overwrite Change/Run lifecycle status! If this attempt ALREADY
+            // has a verdict, ended_at_ms, terminal/needs_intervention status, OR a newer
+            // non-controller attempt exists in the same `(run_id, change_id)` scope, record ONLY
+            // `process_exited_at_ms` and return cleanly!
+            type AttemptExitMeta = (
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                i64,
+            );
+            let att_meta: Option<AttemptExitMeta> = tx
                 .query_row(
-                    "SELECT change_id FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
+                    "SELECT stage_id, status, verdict, ended_at_ms, change_id, started_at_ms
+                     FROM stage_attempts WHERE id = ?1 AND run_id = ?2",
                     params![attempt_id, run_id],
-                    |r| r.get(0),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
-                .optional()?
-                .flatten();
+                .optional()?;
+            let Some((
+                att_stage_id,
+                att_status_s,
+                att_verdict,
+                att_ended_at,
+                change_id,
+                att_started_at,
+            )) = att_meta
+            else {
+                return Ok(());
+            };
+            let superseded_by_successor: bool = match change_id.as_deref() {
+                Some(cid) => tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM stage_attempts
+                        WHERE run_id = ?1 AND change_id = ?2
+                          AND id != ?3
+                          AND stage_id != 'factory-controller-recover'
+                          AND (
+                              parent_attempt_id = ?3
+                              OR (stage_id = ?5 AND (started_at_ms > ?4 OR (started_at_ms = ?4 AND rowid > (SELECT rowid FROM stage_attempts WHERE id = ?3))))
+                          )
+                    )",
+                    params![run_id, cid, attempt_id, att_started_at, att_stage_id],
+                    |r| r.get::<_, i64>(0),
+                )? != 0,
+                None => tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM stage_attempts
+                        WHERE run_id = ?1 AND change_id IS NULL
+                          AND id != ?2
+                          AND stage_id != 'factory-controller-recover'
+                          AND (
+                              parent_attempt_id = ?2
+                              OR (stage_id = ?4 AND (started_at_ms > ?3 OR (started_at_ms = ?3 AND rowid > (SELECT rowid FROM stage_attempts WHERE id = ?2))))
+                          )
+                    )",
+                    params![run_id, attempt_id, att_started_at, att_stage_id],
+                    |r| r.get::<_, i64>(0),
+                )? != 0,
+            };
+            if att_verdict.is_some()
+                || att_ended_at.is_some()
+                || matches!(
+                    att_status_s.as_str(),
+                    "succeeded" | "failed" | "aborted" | "needs_intervention"
+                )
+                || superseded_by_successor
+            {
+                // Batch A+B P1 #2: If a superseded attempt is STILL recorded as `running` or
+                // `waiting_for_human`, retire that superseded attempt as `aborted` right here so
+                // its confirmed-dead pane immediately releases its node/Plan capacity slot without
+                // ever touching Change/Run status!
+                if superseded_by_successor
+                    && matches!(att_status_s.as_str(), "running" | "waiting_for_human")
+                {
+                    tx.execute(
+                        "UPDATE stage_attempts
+                         SET status = 'aborted',
+                             ended_at_ms = COALESCE(ended_at_ms, ?1),
+                             process_exited_at_ms = ?1
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![exited_at_ms, attempt_id, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE stage_attempts SET process_exited_at_ms = ?1
+                         WHERE id = ?2 AND run_id = ?3",
+                        params![exited_at_ms, attempt_id, run_id],
+                    )?;
+                }
+                return Ok(());
+            }
             let exit_reason = format!(
                 "Stage harness process for attempt `{attempt_id}` exited unexpectedly before calling `factory_complete_stage`."
             );
@@ -3734,6 +3830,7 @@ impl FactoryStore {
         &self,
         run_id: &str,
         attempt_id: &str,
+        repaired_outcome_transition: Option<&str>,
         updated_at_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -3824,9 +3921,17 @@ impl FactoryStore {
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
+                     outcome_transition = COALESCE(?5, outcome_transition),
+                     intervention_reason = NULL,
                      ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4",
-                params![restored_status, updated_at_ms, attempt_id, run_id],
+                params![
+                    restored_status,
+                    updated_at_ms,
+                    attempt_id,
+                    run_id,
+                    repaired_outcome_transition
+                ],
             )?;
             if change_id.is_some() {
                 self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, updated_at_ms)?;
@@ -4257,6 +4362,7 @@ impl FactoryStore {
         controller_attempt_id: &str,
         stuck_attempt_id: &str,
         repaired_artifacts: &[ArtifactRecord],
+        repaired_outcome_transition: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -4332,9 +4438,17 @@ impl FactoryStore {
             tx.execute(
                 "UPDATE stage_attempts
                  SET status = ?1,
+                     outcome_transition = COALESCE(?5, outcome_transition),
+                     intervention_reason = NULL,
                      ended_at_ms = COALESCE(ended_at_ms, ?2)
                  WHERE id = ?3 AND run_id = ?4",
-                params![restored_status, now_ms, stuck_attempt_id, run_id],
+                params![
+                    restored_status,
+                    now_ms,
+                    stuck_attempt_id,
+                    run_id,
+                    repaired_outcome_transition
+                ],
             )?;
             if change_id.is_some() {
                 self.recompute_run_status_and_reason_for_changes_tx(tx, run_id, None, now_ms)?;
@@ -4666,7 +4780,9 @@ impl FactoryStore {
             }
             tx.execute(
                 "UPDATE stage_attempts
-                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1)
+                 SET consumed_at_ms = COALESCE(consumed_at_ms, ?1),
+                     status = CASE WHEN status = 'queued' THEN 'aborted' ELSE status END,
+                     ended_at_ms = CASE WHEN status = 'queued' THEN COALESCE(ended_at_ms, ?1) ELSE ended_at_ms END
                  WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, stuck_attempt_id, run_id],
             )?;

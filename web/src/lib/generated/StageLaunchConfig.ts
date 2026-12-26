@@ -21,4 +21,9 @@ harness_type_config: HarnessTypeConfig | null,
 /**
  * Optional portable skill playbooks compiled from Factory Memory for this stage launch (Phase C).
  */
-memory_skills: Array<MemoryInjectedSkill>, };
+memory_skills: Array<MemoryInjectedSkill>, 
+/**
+ * Declared outgoing transition keys for this stage (used by `factory-bridge.ts` to validate
+ * `factory_complete_stage(transition=...)` fail-fast so agents self-correct in-turn — Item #8).
+ */
+allowed_transitions: Array<string>, };

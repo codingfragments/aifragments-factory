@@ -81,6 +81,8 @@ struct StageEnvJson<'a> {
     fallback_rates: &'a BTreeMap<String, FallbackRateSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     stage_env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_transitions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -389,6 +391,7 @@ impl HarnessAdapter for PiHarnessAdapter {
             stage_budget_cap_usd: effective_budget,
             fallback_rates: &self.fallback_rates,
             stage_env: expanded_stage_env,
+            allowed_transitions: cfg.allowed_transitions.clone(),
         };
         transport
             .write_file_atomic(
@@ -650,6 +653,7 @@ mod tests {
             harness_profile: None,
             harness_type_config: None,
             memory_skills: vec![],
+            allowed_transitions: vec![],
         }
     }
 

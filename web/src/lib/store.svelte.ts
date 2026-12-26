@@ -201,6 +201,10 @@ export class FactoryMissionStore {
 	runEvents = $state<Record<string, HarnessEvent[]>>({});
 	artifactContents = $state<Record<string, ArtifactContentResponse>>({});
 	notice = $state<ToastNotice | null>(null);
+	/** Item #5: Immediate inline confirmation banners for in-flight / advancing gate resolutions. */
+	pendingGateSubmissions = $state<
+		Record<string, { label: string; startedAtMs: number; status: 'submitting' | 'advancing' }>
+	>({});
 
 	private liveTransport: SharedLiveTransport | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -436,6 +440,27 @@ export class FactoryMissionStore {
 		if (changed) {
 			this.lastLiveSnapshotJson = serialized;
 			this.snapshot = snap;
+			// Item #5: Auto-clear inline gate submission banners once SSE confirms the gate is no longer pending!
+			if (Object.keys(this.pendingGateSubmissions).length > 0) {
+				const pendingIds = new Set(
+					snap.gates.filter((g) => g.status === 'pending').map((g) => g.id)
+				);
+				let prunedAny = false;
+				const nextSubs: Record<
+					string,
+					{ label: string; startedAtMs: number; status: 'submitting' | 'advancing' }
+				> = {};
+				for (const [gid, meta] of Object.entries(this.pendingGateSubmissions)) {
+					if (pendingIds.has(gid) || meta.status === 'submitting') {
+						nextSubs[gid] = meta;
+					} else {
+						prunedAny = true;
+					}
+				}
+				if (prunedAny) {
+					this.pendingGateSubmissions = nextSubs;
+				}
+			}
 			const validIds = new Set((snap.harness_profiles ?? []).map((h) => h.id));
 			const pruned: Record<string, HarnessCatalogSnapshot> = {};
 			for (const [k, v] of Object.entries(this.harnessCatalogs)) {
@@ -1273,7 +1298,23 @@ export class FactoryMissionStore {
 		}
 	}
 
-	async resolveGate(gateId: string, response: JsonValue): Promise<boolean> {
+	async resolveGate(
+		gateId: string,
+		response: JsonValue,
+		feedbackLabel = 'decision'
+	): Promise<boolean> {
+		const startedAtMs = Date.now();
+		this.pendingGateSubmissions = {
+			...this.pendingGateSubmissions,
+			[gateId]: { label: feedbackLabel, startedAtMs, status: 'submitting' }
+		};
+		const clearPending = () => {
+			if (this.pendingGateSubmissions[gateId]) {
+				const next = { ...this.pendingGateSubmissions };
+				delete next[gateId];
+				this.pendingGateSubmissions = next;
+			}
+		};
 		if (this.staticMode) {
 			const gate = this.snapshot.gates.find((g) => g.id === gateId);
 			if (gate && gate.status === 'pending') {
@@ -1294,6 +1335,7 @@ export class FactoryMissionStore {
 					}
 				}
 			}
+			clearPending();
 			this.showNotice('success', `Resolved gate ${gateId} (Demo)`);
 			return true;
 		}
@@ -1301,12 +1343,29 @@ export class FactoryMissionStore {
 		const signal = this.modeAbortController?.signal;
 		try {
 			await factoryApi.resolveGate(gateId, response, DEFAULT_API_BASE, signal);
-			if (gen !== this.modeGeneration) return false;
+			if (gen !== this.modeGeneration) {
+				clearPending();
+				return false;
+			}
+			this.pendingGateSubmissions = {
+				...this.pendingGateSubmissions,
+				[gateId]: { label: feedbackLabel, startedAtMs, status: 'advancing' }
+			};
 			await this.refreshState();
-			if (gen !== this.modeGeneration) return false;
+			if (gen !== this.modeGeneration) {
+				clearPending();
+				return false;
+			}
+			const stillPending = this.snapshot.gates.some(
+				(g) => g.id === gateId && g.status === 'pending'
+			);
+			if (!stillPending) {
+				clearPending();
+			}
 			this.showNotice('success', `Resolved gate ${gateId}`);
 			return true;
 		} catch (err) {
+			clearPending();
 			if (gen !== this.modeGeneration) return false;
 			this.showNotice('error', 'Failed to resolve gate', String(err));
 			return false;

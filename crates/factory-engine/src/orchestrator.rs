@@ -1772,6 +1772,33 @@ impl FactoryEngine {
             .effective_models_for_persona(persona)
             .to_vec();
 
+        // Item #8: Resolve declared outgoing transition keys for this stage so `factory-bridge.ts`
+        // can fail-fast inside `factory_complete_stage` if the model echoes an invalid key like `human:approve`!
+        let allowed_transitions: Vec<String> = if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+            vec![
+                "reingest".into(),
+                "retry_stage".into(),
+                "escalate".into(),
+            ]
+        } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
+            parse_and_validate_workflow_v2(&run.workflow_yaml)
+                .ok()
+                .and_then(|wf| {
+                    find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
+                        .ok()
+                        .map(|st| {
+                            let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
+                            if !keys.iter().any(|k| k == "$needs_intervention") {
+                                keys.push("$needs_intervention".into());
+                            }
+                            keys
+                        })
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
             workspace: active_workspace.clone(),
@@ -1785,6 +1812,7 @@ impl FactoryEngine {
             harness_profile: Some(resolved_harness_profile),
             harness_type_config: Some(resolved_harness_type_cfg),
             memory_skills,
+            allowed_transitions,
         };
 
         let session_label = format!("{}-{}", project.slug, requirement.slug);
@@ -12513,6 +12541,8 @@ impl FactoryEngine {
 
             let repaired_records: Vec<ArtifactRecord> =
                 staged_repairs.into_iter().map(|(_, _, rec)| rec).collect();
+            let repaired_transition =
+                resolve_reingest_transition_repair(&run.workflow_yaml, &stuck_attempt);
 
             match with_store(store, |s| {
                 s.commit_controller_reingest_atomic(
@@ -12520,6 +12550,7 @@ impl FactoryEngine {
                     &controller_attempt.id,
                     &stuck_attempt.id,
                     &repaired_records,
+                    repaired_transition.as_deref(),
                     now_ms,
                 )?;
                 Ok(())
@@ -13132,10 +13163,20 @@ impl FactoryEngine {
 
     /// Resolve the current eligible `NeedsIntervention` stage attempt for `run_id` (used by
     /// daemon to read verified completion inputs before `ReingestAndAdvance` — PR 0 P0 #3 & P0 #5).
+    /// Restricts queued-orphan fallback strictly to `RetryStage` via `find_current_stuck_attempt_for_run_scoped`!
     pub fn find_current_stuck_attempt_for_run(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
+    ) -> EngineResult<StageAttempt> {
+        self.find_current_stuck_attempt_for_run_scoped(store, run_id, false)
+    }
+
+    pub fn find_current_stuck_attempt_for_run_scoped(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        allow_orphaned_queued: bool,
     ) -> EngineResult<StageAttempt> {
         with_store(store, |s| {
             let run = s
@@ -13181,20 +13222,47 @@ impl FactoryEngine {
                 }
                 latest_by_scope.insert(a.change_id.clone(), a);
             }
-            latest_by_scope
-                .into_iter()
+            let direct_stuck = latest_by_scope
+                .iter()
                 .filter(|(scope, a)| {
-                    !blocked_scopes.contains(scope)
+                    !blocked_scopes.contains(*scope)
                         && a.status == StageAttemptStatus::NeedsIntervention
                 })
-                .map(|(_, a)| a)
+                .map(|(_, a)| *a)
                 .max_by_key(|a| a.started_at_ms)
-                .cloned()
-                .ok_or_else(|| {
-                    EngineError::InvalidState(format!(
-                        "run `{run_id}` has no eligible stage attempt in `needs_intervention`"
-                    ))
-                })
+                .cloned();
+            if let Some(found) = direct_stuck {
+                return Ok(found);
+            }
+
+            // Item #12 (Deadlock escape hatch — strictly scoped to `RetryStage` so `SpawnController`
+            // can NEVER leave a queued parent eligible for concurrent FIFO dispatch!):
+            if allow_orphaned_queued {
+                let changes = s.list_changes(Some(run_id), None)?;
+                if let Some(orphan) = latest_by_scope
+                    .into_iter()
+                    .filter(|(scope, a)| {
+                        !blocked_scopes.contains(scope)
+                            && a.status == StageAttemptStatus::Queued
+                            && a.mux_handle.is_none()
+                            && match scope {
+                                Some(cid) => changes
+                                    .iter()
+                                    .find(|c| c.id == *cid)
+                                    .is_some_and(|c| c.status == ChangeStatus::NeedsIntervention),
+                                None => true,
+                            }
+                    })
+                    .map(|(_, a)| a)
+                    .max_by_key(|a| a.started_at_ms)
+                    .cloned()
+                {
+                    return Ok(orphan);
+                }
+            }
+            Err(EngineError::InvalidState(format!(
+                "run `{run_id}` has no eligible stage attempt in `needs_intervention`"
+            )))
         })
     }
 
@@ -13212,7 +13280,11 @@ impl FactoryEngine {
         memory_proposals_json: Option<&str>,
     ) -> EngineResult<InterveneRunResponse> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let stuck_attempt = self.find_current_stuck_attempt_for_run(store, run_id)?;
+        let stuck_attempt = self.find_current_stuck_attempt_for_run_scoped(
+            store,
+            run_id,
+            action == InterveneAction::RetryStage,
+        )?;
         let (project, requirement, run, prior_attempts) = with_store(store, |s| {
             let (project, requirement, run, prior_attempts, _) =
                 load_run_context(s, run_id, &stuck_attempt.id)?;
@@ -13357,8 +13429,17 @@ impl FactoryEngine {
                 })
             }
             InterveneAction::ReingestAndAdvance => {
+                // Item #8 & Pass 1 P1 #1: Normalize poisoned/unrecognized `outcome_transition` and
+                // clear `intervention_reason` atomically INSIDE `prepare_stuck_attempt_for_reingest`!
+                let repaired_transition =
+                    resolve_reingest_transition_repair(&run.workflow_yaml, &stuck_attempt);
                 with_store(store, |s| {
-                    s.prepare_stuck_attempt_for_reingest(&run.id, &stuck_attempt.id, now_ms)?;
+                    s.prepare_stuck_attempt_for_reingest(
+                        &run.id,
+                        &stuck_attempt.id,
+                        repaired_transition.as_deref(),
+                        now_ms,
+                    )?;
                     Ok(())
                 })?;
                 match self
@@ -14131,6 +14212,38 @@ fn append_expected_artifact_schemas(
     }
 }
 
+/// Return the verdict-derived default transition key when `stuck_attempt` failed solely because of
+/// a poisoned/unrecognized `outcome_transition` (e.g. model echoed `human:approve` alongside
+/// `verdict = Pass`), so re-ingestion can normalize it atomically inside SQLite (Item #8 / P1 #1).
+fn resolve_reingest_transition_repair(
+    workflow_yaml: &str,
+    stuck_attempt: &StageAttempt,
+) -> Option<String> {
+    if is_legacy_v1_yaml(workflow_yaml) {
+        return None;
+    }
+    let verdict = stuck_attempt.verdict?;
+    let wf = parse_and_validate_workflow_v2(workflow_yaml).ok()?;
+    let st_spec = find_stage_v2(
+        &wf,
+        &stuck_attempt.stage_id,
+        stuck_attempt.change_id.is_some(),
+    )
+    .ok()?;
+    let is_unrecognized = stuck_attempt
+        .outcome_transition
+        .as_deref()
+        .is_some_and(|k| !st_spec.transitions.contains_key(k) && k != "$needs_intervention");
+    if !is_unrecognized {
+        return None;
+    }
+    let default_key = HarnessEvent::resolve_stage_transition(verdict, None).ok()?;
+    st_spec
+        .transitions
+        .contains_key(&default_key)
+        .then_some(default_key)
+}
+
 fn build_v2_stage_prompt(
     req: &Requirement,
     stage: &WorkflowStageSpecV2,
@@ -14148,7 +14261,7 @@ fn build_v2_stage_prompt(
     };
     let mut out = match reason {
         Some(r) => format!(
-            "Execute stage {stage_header} (transition: {r}) for requirement `{}`: {}\n\n{}",
+            "Execute stage {stage_header} (triggered by: {r}) for requirement `{}`: {}\n\n{}",
             req.slug, req.title, req.description
         ),
         None => format!(
@@ -14156,6 +14269,12 @@ fn build_v2_stage_prompt(
             req.slug, req.title, req.description
         ),
     };
+    if !stage.transitions.is_empty() {
+        let valid_keys: Vec<String> = stage.transitions.keys().map(|k| format!("`{k}`")).collect();
+        out.push_str("\n\n## Completion Transitions\nWhen calling `factory_complete_stage`, omit `transition` (recommended for standard verdict routing) or pass ONLY one of these declared outgoing keys: ");
+        out.push_str(&valid_keys.join(", "));
+        out.push_str(". Never echo an incoming trigger (e.g. `human:approve` or `sensor:…`) as `transition`.");
+    }
     if let Some(prompt) = stage
         .prompt
         .as_deref()

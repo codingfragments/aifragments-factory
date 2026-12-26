@@ -305,6 +305,7 @@ mod tests {
             harness_profile: None,
             harness_type_config: None,
             memory_skills: vec![],
+            allowed_transitions: vec![],
         };
 
         let transport = LocalTransport::local();

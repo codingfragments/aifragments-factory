@@ -11,13 +11,23 @@
 	} from '$lib/dag';
 	import type { ArchCheckReport, FactorySnapshot, RunStatus } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
+	import { getAttemptTerminalState } from '$lib/task-display';
 
 	interface Props {
 		snapshot: FactorySnapshot;
 		runId: string;
+		selectedAttemptId?: string | null;
+		onSelectAttempt?: (attemptId: string) => void;
+		onOpenTerminal?: (attemptId: string) => void;
 	}
 
-	let { snapshot, runId }: Props = $props();
+	let {
+		snapshot,
+		runId,
+		selectedAttemptId = null,
+		onSelectAttempt,
+		onOpenTerminal
+	}: Props = $props();
 
 	const instanceUid = $props.id();
 	let showSupersededPlans = $state(true);
@@ -120,7 +130,26 @@
 		if (node.artifacts.length > 0) {
 			activeArtifactId = node.artifacts[0].id;
 		}
+		// Item #6: Sync DAG attempt selection directly with Session History & Terminal!
+		if (node.attempt) {
+			onSelectAttempt?.(node.attempt.id);
+		}
 	}
+
+	// Sync external attempt selection (e.g. from Session History dropdown) back into DAG highlight!
+	// Pass 1 P2 #6: Record `lastSyncedAttemptId` ONLY AFTER finding a visible matching node so
+	// expanding a collapsed lane later automatically completes the highlight sync!
+	let lastSyncedAttemptId = $state<string | null>(null);
+	$effect(() => {
+		if (!selectedAttemptId || selectedAttemptId === lastSyncedAttemptId) return;
+		const matchingNode = (dag?.nodes ?? []).find((n) => n.attempt?.id === selectedAttemptId);
+		if (matchingNode) {
+			lastSyncedAttemptId = selectedAttemptId;
+			if (selectedNodeId !== matchingNode.id) {
+				selectedNodeId = matchingNode.id;
+			}
+		}
+	});
 
 	function handleNodeKeydown(e: KeyboardEvent, node: DagNode) {
 		if (e.key === 'Enter' || e.key === ' ') {
@@ -639,15 +668,30 @@
 						<p class="text-xs text-ctp-subtext0 font-mono">{selectedNode.sublabel}</p>
 					</div>
 
-					{#if selectedNode.attempt?.mux_handle}
-						<button
-							type="button"
-							onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}
-							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/18 hover:bg-ctp-lavender/28 px-2.5 py-1 text-xs font-semibold text-ctp-lavender cursor-pointer"
-						>
-							Switch Rex to Attempt ↗
-						</button>
-					{/if}
+					<div class="flex flex-wrap items-center gap-1.5">
+						{#if selectedNode.attempt}
+							{@const dagTermState = getAttemptTerminalState(selectedNode.attempt)}
+							{#if dagTermState !== 'hidden' && onOpenTerminal}
+								<button
+									type="button"
+									onclick={() => onOpenTerminal(selectedNode.attempt!.id)}
+									class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2.5 py-1 text-xs font-medium text-ctp-text cursor-pointer"
+								>
+									<span class="font-mono text-ctp-green">&gt;_</span>
+									{dagTermState === 'live' ? 'Open Live Terminal ⤢' : 'View Terminal Output ⤢'}
+								</button>
+							{/if}
+						{/if}
+						{#if selectedNode.attempt?.mux_handle}
+							<button
+								type="button"
+								onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}
+								class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/18 hover:bg-ctp-lavender/28 px-2.5 py-1 text-xs font-semibold text-ctp-lavender cursor-pointer"
+							>
+								Switch Rex to Attempt ↗
+							</button>
+						{/if}
+					</div>
 				</div>
 
 				<!-- Plan Inspector -->

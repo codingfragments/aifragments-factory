@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildRunListRows,
+	buildWorktreeInspectCommands,
 	countRunListStatusBuckets,
 	extractRunQuickCopyTargets,
 	filterAndSortRunRows,
@@ -270,5 +271,62 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 		expect(
 			filterAndSortRunRows(rows, { ...baseFilter, query: targetRun.id }).map((r) => r.run.id)
 		).toEqual([targetRun.id]);
+	});
+
+	it('builds collision-free isolated temp worktree and remote clone commands for manual local testing (Item #10 / P1 #4 & #5)', () => {
+		const cmds = buildWorktreeInspectCommands({
+			repoSlug: 'todoapp',
+			branch: 'factory/change-1-scaffold',
+			worktreePath: "/tmp/wt/o'reilly/todoapp",
+			gitUrl: 'git@github.com:org/todoapp.git'
+		});
+		// Always targets the ACTUAL managed worktreePath as git -C source (never stale local_path)
+		expect(cmds.isolatedCheckoutCmd).toContain(
+			"git -C '/tmp/wt/o'\\''reilly/todoapp' worktree add --detach '/tmp/inspect-todoapp-factory-change-1-scaffold-"
+		);
+		// Cleanup is non-forced by default so uncommitted local experiments are never silently wiped
+		expect(cmds.cleanupIsolatedCmd).toContain("worktree remove '/tmp/inspect-todoapp-");
+		expect(cmds.cleanupIsolatedCmd).not.toContain('--force');
+		expect(cmds.directCdCmd).toBe("cd '/tmp/wt/o'\\''reilly/todoapp'");
+		expect(cmds.remoteCloneCmd).toContain(
+			"git clone --branch 'factory/change-1-scaffold' --single-branch 'git@github.com:org/todoapp.git'"
+		);
+
+		const extractTempDir = (cmd: string) => cmd.match(/\/tmp\/inspect-[^']+/)?.[0] ?? null;
+
+		// Two repositories sharing the EXACT same branch MUST produce distinct `/tmp/inspect-...` paths!
+		const repoA = buildWorktreeInspectCommands({
+			repoSlug: 'api',
+			branch: 'factory/shared-branch',
+			worktreePath: '/work/ch1/repos/api'
+		});
+		const repoB = buildWorktreeInspectCommands({
+			repoSlug: 'web',
+			branch: 'factory/shared-branch',
+			worktreePath: '/work/ch1/repos/web'
+		});
+		const destA = extractTempDir(repoA.isolatedCheckoutCmd);
+		const destB = extractTempDir(repoB.isolatedCheckoutCmd);
+		expect(destA).toBeTruthy();
+		expect(destB).toBeTruthy();
+		expect(destA).not.toBe(destB);
+
+		// Two branches sharing a long sanitized prefix MUST produce distinct `/tmp/inspect-...` paths!
+		const br1 = buildWorktreeInspectCommands({
+			repoSlug: 'app',
+			branch: 'factory/very-long-shared-feature-prefix-alpha-111',
+			worktreePath: '/work/ch1/repos/app'
+		});
+		const br2 = buildWorktreeInspectCommands({
+			repoSlug: 'app',
+			branch: 'factory/very-long-shared-feature-prefix-beta-222',
+			worktreePath: '/work/ch1/repos/app'
+		});
+		const dest1 = extractTempDir(br1.isolatedCheckoutCmd);
+		const dest2 = extractTempDir(br2.isolatedCheckoutCmd);
+		expect(dest1).toBeTruthy();
+		expect(dest2).toBeTruthy();
+		expect(dest1).not.toBe(dest2);
+		expect(br1.remoteCloneCmd).toBeNull();
 	});
 });

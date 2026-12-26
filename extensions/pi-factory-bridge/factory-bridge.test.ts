@@ -1092,4 +1092,51 @@ describe("factory-bridge runtime invariants", () => {
     expect(okComplete.isError).toBeUndefined();
     await h.fire("session_shutdown", {});
   });
+
+  test("Item #8: factory_complete_stage rejects undeclared transition keys (e.g. human:approve) in-turn so agent self-corrects", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-allowed-transitions",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: null,
+      allowed_transitions: ["pass", "$needs_intervention"],
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    const completeTool = h.tools.get("factory_complete_stage")!;
+    // Echoing incoming trigger "human:approve" MUST return an immediate tool error WITHOUT ending the stage!
+    const rejected = (await completeTool.execute(
+      "c-bad-tr",
+      { verdict: "pass", transition: "human:approve", summary: "opened PR" },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content[0].text).toContain("human:approve");
+    expect(rejected.content[0].text).toContain('"pass"');
+
+    // Verify no `stage_completed` event was written yet!
+    const eventsBefore = fs.existsSync(path.join(stageDir, "events.jsonl"))
+      ? fs.readFileSync(path.join(stageDir, "events.jsonl"), "utf8")
+      : "";
+    expect(eventsBefore).not.toContain('"stage_completed"');
+
+    // Self-correction in the next turn with valid transition="pass" succeeds cleanly!
+    const accepted = (await completeTool.execute(
+      "c-ok-tr",
+      { verdict: "pass", transition: "pass", summary: "opened PR" },
+      undefined,
+      undefined,
+      h.ctx
+    )) as { isError?: boolean };
+    expect(accepted.isError).toBeUndefined();
+    const eventsAfter = fs.readFileSync(path.join(stageDir, "events.jsonl"), "utf8");
+    expect(eventsAfter).toContain('"stage_completed"');
+    expect(eventsAfter).toContain('"transition":"pass"');
+    await h.fire("session_shutdown", {});
+  });
 });
