@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { factoryApi } from '$lib/api';
+	import { resolveStep1PromptFromTranscript } from '$lib/decisions';
 	import type { Repository, Requirement, Run, StageAttempt } from '$lib/generated';
 	import { missionStore } from '$lib/store.svelte';
 	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
@@ -73,19 +74,11 @@
 			.getStageSessionTranscript(targetId)
 			.then((res) => {
 				if (mySeq !== reqSeq || firstAttempt?.id !== targetId) return;
-				if (res.truncated && res.source === 'pi_session_jsonl') {
-					step1PromptText = null;
-					step1PromptState = 'truncated';
-					return;
-				}
-				const firstInput = res.entries.find((e) => e.kind === 'input');
-				if (firstInput?.body?.trim()) {
-					step1PromptText = firstInput.body;
-					step1PromptState = 'ready';
+				const resolved = resolveStep1PromptFromTranscript(res);
+				step1PromptText = resolved.text;
+				step1PromptState = resolved.state;
+				if (resolved.cacheable) {
 					loadedStep1AttemptId = targetId;
-				} else {
-					step1PromptText = null;
-					step1PromptState = 'not_recorded';
 				}
 			})
 			.catch(() => {
@@ -275,9 +268,16 @@
 						<MarkdownView content={step1PromptText} compact allowPopup={false} />
 					</div>
 				{:else if step1PromptState === 'truncated'}
-					<p class="text-[11px] italic text-ctp-status-yellow">
-						Step 1's Pi transcript window was truncated past its initial entry; the Base Initial Prompt above remains the authoritative original Requirement ask.
-					</p>
+					<div class="space-y-2">
+						<p class="text-[11px] italic text-ctp-status-yellow">
+							Step 1's recorded prompt or transcript window was truncated; the Base Initial Prompt above remains the authoritative original Requirement ask.
+						</p>
+						{#if step1PromptText}
+							<div class="max-h-60 overflow-y-auto rounded-md border border-ctp-yellow/35 bg-ctp-mantle/80 p-3">
+								<MarkdownView content={step1PromptText} compact allowPopup={false} />
+							</div>
+						{/if}
+					</div>
 				{:else if step1PromptState === 'error'}
 					<p class="text-[11px] italic text-ctp-status-red">
 						Could not load Step 1 transcript (will retry next time you open this dialog).

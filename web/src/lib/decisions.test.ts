@@ -3,7 +3,8 @@ import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildDecisionTrail,
 	classifyInteractiveSessionEntry,
-	collectAttemptAncestry
+	collectAttemptAncestry,
+	resolveStep1PromptFromTranscript
 } from './decisions';
 import type { SessionTranscriptEntry } from './generated';
 
@@ -242,5 +243,61 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 			{ ...firstAtt, id: 'cyc-b', parent_attempt_id: 'cyc-a' }
 		];
 		expect(collectAttemptAncestry(cyclic, 'cyc-a').size).toBe(2);
+	});
+
+	it('classifies truncated fallback transcripts and individually truncated input bodies as non-cacheable (Pass 2 P1)', () => {
+		// Truncated fallback (`harness_events`) MUST NOT cache partial tail prompt as ready
+		const truncFallback = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'harness_events',
+			loaded_skills: [],
+			entries: [{ id: 'i1', kind: 'input', title: 'Prompt', body: 'partial tail', is_error: false }],
+			truncated: true
+		});
+		expect(truncFallback).toEqual({ state: 'truncated', text: null, cacheable: false });
+
+		// Individually truncated body (`\n… (truncated)`) MUST NOT cache as complete
+		const truncBody = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'harness_events',
+			loaded_skills: [],
+			entries: [
+				{
+					id: 'i1',
+					kind: 'input',
+					title: 'Prompt',
+					body: 'Very long prompt\n… (truncated)',
+					is_error: false
+				}
+			],
+			truncated: false
+		});
+		expect(truncBody.state).toBe('truncated');
+		expect(truncBody.cacheable).toBe(false);
+		expect(truncBody.text).toContain('Very long prompt');
+
+		// Empty transcript -> not_recorded (non-cacheable so reopen retries)
+		const emptyRes = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'pi_session_jsonl',
+			loaded_skills: [],
+			entries: [],
+			truncated: false
+		});
+		expect(emptyRes).toEqual({ state: 'not_recorded', text: null, cacheable: false });
+
+		// Complete non-truncated prompt -> ready & cacheable
+		const okRes = resolveStep1PromptFromTranscript({
+			attempt_id: 'att-1',
+			stage_id: 'discover',
+			source: 'pi_session_jsonl',
+			loaded_skills: [],
+			entries: [{ id: 'i1', kind: 'input', title: 'Prompt', body: 'Build todo app', is_error: false }],
+			truncated: false
+		});
+		expect(okRes).toEqual({ state: 'ready', text: 'Build todo app', cacheable: true });
 	});
 });

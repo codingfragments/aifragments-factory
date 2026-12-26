@@ -3,7 +3,8 @@ import type {
 	GateRecord,
 	JsonValue,
 	SessionTranscriptEntry,
-	StageAttempt
+	StageAttempt,
+	StageSessionTranscriptResponse
 } from './generated';
 import { formatFriendlyStageName } from './task-display';
 
@@ -418,6 +419,36 @@ export function buildDecisionTrail(params: {
  * (`factory_ask`, `factory_brief`, `factory_grill`, `ask_user_question`, `factory_complete_stage`)
  * so `SessionChatViewer` can badge and summarize them cleanly (Item #3).
  */
+export interface Step1PromptResolution {
+	state: 'ready' | 'truncated' | 'not_recorded';
+	text: string | null;
+	cacheable: boolean;
+}
+
+/**
+ * Safely classify Step 1's initial prompt from a transcript response (Pass 2 P1):
+ * - Rejects `res.truncated` for BOTH `pi_session_jsonl` and `harness_events` fallback sources
+ *   (so a tail-read partial prompt is never cached as the complete starting prompt).
+ * - Detects individually truncated entry bodies (`"\n… (truncated)"`) and marks them non-cacheable
+ *   `truncated` with source-neutral messaging.
+ */
+export function resolveStep1PromptFromTranscript(
+	res: StageSessionTranscriptResponse
+): Step1PromptResolution {
+	if (res.truncated) {
+		return { state: 'truncated', text: null, cacheable: false };
+	}
+	const firstInput = res.entries.find((e) => e.kind === 'input');
+	const body = firstInput?.body?.trim() ?? '';
+	if (!body) {
+		return { state: 'not_recorded', text: null, cacheable: false };
+	}
+	if (firstInput!.body.endsWith('\n… (truncated)')) {
+		return { state: 'truncated', text: firstInput!.body, cacheable: false };
+	}
+	return { state: 'ready', text: firstInput!.body, cacheable: true };
+}
+
 export function classifyInteractiveSessionEntry(
 	entry: SessionTranscriptEntry
 ): InteractiveSessionBadge | null {

@@ -72,9 +72,9 @@
 	let copied = $state(false);
 
 	const renderAsMarkdown = $derived(mdOverride !== null ? mdOverride : autoMarkdown);
-	const showMdToggle = $derived(
-		strValue !== null && (autoMarkdown || strValue.includes('\n') || strValue.length >= 48)
-	);
+	// Pass 2 P2: Expose manual MD/Raw toggle for ALL non-empty strings (including short machine
+	// strings that correctly default to Raw), keeping auto-detection strictly guarded!
+	const showMdToggle = $derived(strValue !== null && strValue.trim().length > 0);
 
 	async function copyValue() {
 		try {
