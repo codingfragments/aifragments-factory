@@ -172,14 +172,23 @@ describe('Unified Semantic Swimlane Kanban view-model (RFC-004 §3.2)', () => {
 
 	it('respects 3-mode subtask visibility (selected, all, collapsed), manual overrides, and terminal-run exclusion in all mode', () => {
 		const snapshot = createStaticDemoSnapshot();
-		// Add a superseded Change to verify it is excluded from `subCards` denominator
-		const chTemplate = snapshot.changes.find((c) => c.run_id === 'run-atlas-stacked-v2')!;
-		snapshot.changes.push({
-			...chTemplate,
-			id: 'ch-superseded-extra',
-			slug: 'superseded-extra',
-			status: 'superseded'
-		});
+		// Add superseded & cancelled Changes onto the ACTIVE v2 Plan (`ch-gw-v2-api`'s plan_id) to
+		// prove BOTH are excluded by the status filter from the `subCards` denominator!
+		const chTemplate = snapshot.changes.find((c) => c.id === 'ch-gw-v2-api')!;
+		snapshot.changes.push(
+			{
+				...chTemplate,
+				id: 'ch-superseded-extra',
+				slug: 'superseded-extra',
+				status: 'superseded'
+			},
+			{
+				...chTemplate,
+				id: 'ch-cancelled-extra',
+				slug: 'cancelled-extra',
+				status: 'cancelled'
+			}
+		);
 		const atlasLane = buildProjectSwimlanes(snapshot).find((s) => s.project.id === 'proj-atlas')!;
 		const stackedId = 'run-atlas-stacked-v2';
 		const stackedCard = atlasLane.byColumn.pr_and_merge.find((c) => c.run.id === stackedId)!;
