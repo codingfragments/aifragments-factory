@@ -35,6 +35,34 @@ export const KANBAN_COLUMNS: KanbanColumn[] = [
 	{ id: 'done', label: 'Done' }
 ];
 
+export const BOARD_COLUMN_ORDER: Record<SemanticBoardColumn, number> = {
+	intake: 0,
+	discover: 1,
+	plan: 2,
+	implement: 3,
+	verify: 4,
+	pr_and_merge: 5,
+	done: 6
+};
+
+export type SubtaskDisplayMode = 'selected' | 'all' | 'collapsed';
+
+export interface ChangeSubCardView {
+	change: Change;
+	parentRunId: string;
+	parentRunTitle: string;
+	projectId: string;
+	index: number;
+	totalChanges: number;
+	columnId: SemanticBoardColumn;
+	latestAttempt: StageAttempt | undefined;
+	stageLabel: string;
+	prs: ChangeRepoPr[];
+	hasConflict: boolean;
+	needsAttention: boolean;
+	isQueued: boolean;
+}
+
 export interface RunCardView {
 	run: Run;
 	requirement: Requirement | undefined;
@@ -46,6 +74,8 @@ export interface RunCardView {
 	planCount: number;
 	changes: Change[];
 	mergedChangeCount: number;
+	/** Non-superseded active-Plan subtask sub-cards with their individual column placements (Phase C2 / fb-59f4c4b2). */
+	subCards: ChangeSubCardView[];
 	prs: ChangeRepoPr[];
 	hasConflict: boolean;
 	stageLabel: string;
@@ -96,14 +126,155 @@ export function fallbackColumnForStageId(stageId: string): SemanticBoardColumn {
 	}
 }
 
-export function resolveRunColumn(run: Run, latestAttempt?: StageAttempt): SemanticBoardColumn {
+/**
+ * Resolve an individual Change's semantic Kanban column (Phase C2 / Item #7 / fb-59f4c4b2):
+ * - `merged` -> `done`
+ * - `queued` -> `implement` (keeps `intake` strictly for unstarted Requirements/Stories!)
+ * - Active / waiting / intervention -> latest Change-scoped attempt's `board_column` or stage fallback.
+ */
+export function resolveChangeColumn(
+	change: Change,
+	latestAttempt?: StageAttempt
+): SemanticBoardColumn {
+	if (change.status === 'merged') {
+		return 'done';
+	}
+	if (change.status === 'queued') {
+		return 'implement';
+	}
+	if (latestAttempt) {
+		return latestAttempt.board_column;
+	}
+	if (change.current_stage) {
+		return fallbackColumnForStageId(change.current_stage);
+	}
+	return 'implement';
+}
+
+/**
+ * Resolve a Run's semantic Kanban column with least-advanced anchoring for multi-Change
+ * active Plans (Phase C2 / Item #7 / fb-59f4c4b2):
+ * - Terminal Runs (`completed | failed | cancelled`) -> `done`.
+ * - When a multi-Change active Plan has entered Change execution (>= 2 live Changes and at least
+ *   one non-queued Change or Change-scoped attempt), anchor the parent Story at the earliest
+ *   current unfinished column across all non-superseded/non-cancelled Changes (preventing faster
+ *   sibling Changes from pulling the Story ahead, while still reflecting genuine workflow
+ *   backtracking such as `backtrack_implement` or PR review remediation).
+ * - Once ALL live Changes are `merged`, post-change stages (e.g. `doc`) or Run status govern.
+ */
+export function resolveRunColumn(
+	run: Run,
+	latestAttempt?: StageAttempt,
+	activeChanges: Change[] = [],
+	changeLatestAttempts?: Map<string, StageAttempt>
+): SemanticBoardColumn {
 	if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
 		return 'done';
+	}
+	const liveChanges = activeChanges.filter(
+		(c) => c.status !== 'superseded' && c.status !== 'cancelled'
+	);
+	const hasEnteredChangeExecution =
+		liveChanges.some((c) => c.status !== 'queued') ||
+		(latestAttempt?.change_id !== null && latestAttempt?.change_id !== undefined);
+
+	if (liveChanges.length > 1 && hasEnteredChangeExecution) {
+		const unfinished = liveChanges.filter((c) => c.status !== 'merged');
+		if (unfinished.length > 0) {
+			let minCol: SemanticBoardColumn = 'done';
+			let minOrder = BOARD_COLUMN_ORDER.done;
+			for (const ch of unfinished) {
+				const col = resolveChangeColumn(ch, changeLatestAttempts?.get(ch.id));
+				const ord = BOARD_COLUMN_ORDER[col];
+				if (ord < minOrder) {
+					minOrder = ord;
+					minCol = col;
+				}
+			}
+			return minCol;
+		}
 	}
 	if (latestAttempt) {
 		return latestAttempt.board_column;
 	}
 	return fallbackColumnForStageId(run.current_stage);
+}
+
+/**
+ * Determine whether subtask (Change) sub-cards should be visible on the board for a given Run
+ * under the operator's chosen 3-mode visibility setting (`selected` | `all` | `collapsed`) plus
+ * optional per-Story manual overrides (Phase C2 / Item #7).
+ */
+export function shouldShowSubtasksForRun(params: {
+	runId: string;
+	subCardCount: number;
+	mode: SubtaskDisplayMode;
+	selectedRunId: string | null;
+	manuallyExpandedRunIds: Set<string>;
+	manuallyCollapsedRunIds?: Set<string>;
+	isTerminalRun?: boolean;
+}): boolean {
+	const {
+		runId,
+		subCardCount,
+		mode,
+		selectedRunId,
+		manuallyExpandedRunIds,
+		manuallyCollapsedRunIds,
+		isTerminalRun = false
+	} = params;
+	if (subCardCount < 2) return false;
+	if (manuallyCollapsedRunIds?.has(runId)) return false;
+	if (manuallyExpandedRunIds.has(runId)) return true;
+	if (mode === 'all') return !isTerminalRun;
+	if (mode === 'selected') return selectedRunId === runId;
+	return false;
+}
+
+/**
+ * Collect visible subtask (Change) sub-cards grouped by Kanban column for one Project swimlane.
+ */
+export function buildVisibleSubCardsByColumn(params: {
+	lane: ProjectSwimlane;
+	mode: SubtaskDisplayMode;
+	selectedRunId: string | null;
+	manuallyExpandedRunIds: Set<string>;
+	manuallyCollapsedRunIds?: Set<string>;
+}): Record<SemanticBoardColumn, ChangeSubCardView[]> {
+	const byCol: Record<SemanticBoardColumn, ChangeSubCardView[]> = {
+		intake: [],
+		discover: [],
+		plan: [],
+		implement: [],
+		verify: [],
+		pr_and_merge: [],
+		done: []
+	};
+	for (const col of KANBAN_COLUMNS) {
+		for (const card of params.lane.byColumn[col.id]) {
+			const isTerminalRun =
+				card.run.status === 'completed' ||
+				card.run.status === 'failed' ||
+				card.run.status === 'cancelled';
+			if (
+				!shouldShowSubtasksForRun({
+					runId: card.run.id,
+					subCardCount: card.subCards.length,
+					mode: params.mode,
+					selectedRunId: params.selectedRunId,
+					manuallyExpandedRunIds: params.manuallyExpandedRunIds,
+					manuallyCollapsedRunIds: params.manuallyCollapsedRunIds,
+					isTerminalRun
+				})
+			) {
+				continue;
+			}
+			for (const sub of card.subCards) {
+				byCol[sub.columnId].push(sub);
+			}
+		}
+	}
+	return byCol;
 }
 
 export function isAttentionStatus(status: RunStatus): boolean {
@@ -134,9 +305,12 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 	for (const run of snapshot.runs) {
 		const requirement = reqById.get(run.requirement_id);
 		const project = requirement ? projById.get(requirement.project_id) : undefined;
+		// Pass 1 P1: Sort ascending by `started_at_ms` (preserving SQLite ascending rowid order for
+		// equal timestamps) and reverse so equal-timestamp attempts select the NEWEST successor!
 		const attempts = snapshot.stage_attempts
 			.filter((a) => a.run_id === run.id)
-			.sort((a, b) => b.started_at_ms - a.started_at_ms);
+			.sort((a, b) => a.started_at_ms - b.started_at_ms)
+			.reverse();
 		const latestAttempt = attempts[0];
 		const pendingGates = snapshot.gates.filter(
 			(g) => g.run_id === run.id && g.status === 'pending'
@@ -148,14 +322,65 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 			.filter((p) => p.run_id === run.id)
 			.sort((a, b) => b.version - a.version);
 		const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
-		const changes = activePlan
-			? snapshot.changes.filter((c) => c.run_id === run.id && c.plan_id === activePlan.id)
-			: snapshot.changes.filter((c) => c.run_id === run.id);
+		const changes = (
+			activePlan
+				? snapshot.changes.filter((c) => c.run_id === run.id && c.plan_id === activePlan.id)
+				: snapshot.changes.filter((c) => c.run_id === run.id)
+		)
+			.slice()
+			.sort((a, b) => a.created_at_ms - b.created_at_ms || a.id.localeCompare(b.id));
 		const mergedChangeCount = changes.filter((c) => c.status === 'merged').length;
 		const prs = activePlan
 			? snapshot.change_repo_prs.filter((p) => p.run_id === run.id && p.plan_id === activePlan.id)
 			: snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
 		const hasConflict = prs.some((p) => p.restack_state === 'conflict');
+
+		const changeLatestAttempts = new Map<string, StageAttempt>();
+		for (const att of attempts) {
+			if (att.change_id && !changeLatestAttempts.has(att.change_id)) {
+				changeLatestAttempts.set(att.change_id, att);
+			}
+		}
+
+		const liveChanges = changes.filter(
+			(c) => c.status !== 'superseded' && c.status !== 'cancelled'
+		);
+		const parentTitle = requirement?.title ?? run.id;
+		const subCards: ChangeSubCardView[] = liveChanges.map((ch, idx) => {
+			const chAtt = changeLatestAttempts.get(ch.id);
+			const chPrs = prs.filter((p) => p.change_id === ch.id);
+			const chConflict = chPrs.some((p) => p.restack_state === 'conflict');
+			const chGates = pendingGates.filter((g) => {
+				const att = attempts.find((a) => a.id === g.attempt_id);
+				return att?.change_id === ch.id;
+			});
+			const chNeedsAttention =
+				chConflict ||
+				chGates.length > 0 ||
+				ch.status === 'needs_intervention' ||
+				ch.status === 'paused_for_takeover' ||
+				ch.status === 'waiting_for_human';
+			return {
+				change: ch,
+				parentRunId: run.id,
+				parentRunTitle: parentTitle,
+				projectId: project?.id ?? 'unassigned',
+				index: idx + 1,
+				totalChanges: liveChanges.length,
+				columnId: resolveChangeColumn(ch, chAtt),
+				latestAttempt: chAtt,
+				stageLabel:
+					ch.status === 'queued'
+						? 'Queued'
+						: ch.status === 'merged'
+							? 'Merged'
+							: (chAtt?.stage_label ?? chAtt?.stage_id ?? ch.current_stage ?? 'Implement'),
+				prs: chPrs,
+				hasConflict: chConflict,
+				needsAttention: chNeedsAttention,
+				isQueued: ch.status === 'queued'
+			};
+		});
 
 		const card: RunCardView = {
 			run,
@@ -168,11 +393,12 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 			planCount: runPlans.length,
 			changes,
 			mergedChangeCount,
+			subCards,
 			prs,
 			hasConflict,
 			stageLabel: latestAttempt?.stage_label ?? latestAttempt?.stage_id ?? run.current_stage,
 			stageKind: latestAttempt?.stage_kind ?? null,
-			columnId: resolveRunColumn(run, latestAttempt),
+			columnId: resolveRunColumn(run, latestAttempt, changes, changeLatestAttempts),
 			needsAttention: runNeedsAttention(run, pendingGates, prs)
 		};
 		const pid = project?.id ?? 'unassigned';

@@ -437,6 +437,12 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 - **Always-Accessible Initial Prompt & Step 1 Context (`/runs/[id]`):**
   - Click **Initial Prompt & Context** in the `/runs/[id]` header at any time to view the base Requirement prompt, target repos & pinned `delivery_mode`, pinned `workflow_params`, `workflow.yaml`, and Step 1's actual starting prompt; Step 1 also pins a collapsible **Base Initial Prompt** card at the top of Session History.
 
+### 3.14 Multi-Change Story Anchoring & Board Subtask Cards (`fb-59f4c4b2` / Phase C2)
+- **Least-Advanced Parent Story Anchoring:**
+  - When a Story executes a multi-Change active Plan, the parent Story card stays anchored in the **earliest current unfinished Kanban column** across all non-superseded Changes (`queued` Changes count as **Implement** so **Intake** stays reserved for unstarted Requirements). Faster sibling Changes never pull the Story ahead prematurely, genuine workflow backtracking (such as `backtrack_implement` or PR review fixes) moves the Story accurately back to **Implement**, and once all live Changes are merged any remaining post-Change workflow stages (such as `doc`) govern placement until the Run completes and enters **Done**.
+- **Chamfered Subtask (Change) Sub-Cards & 3-Mode Board Toggle:**
+  - Use the Board toolbar **Subtasks** toggle (persisted in `localStorage`) to choose between **Selected Story** *(default — automatically displays chamfered Change sub-cards across their individual columns whenever a Story is open in the side drawer)*, **All** *(expands all multi-Change Stories)*, or **Stories Only** *(high-level collapsed view)*, plus a per-Story `N/M subtasks` toggle button directly on every multi-Change Story card.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

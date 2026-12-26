@@ -2,7 +2,13 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { factoryApi } from '$lib/api';
-	import { buildProjectSwimlanes, KANBAN_COLUMNS } from '$lib/board';
+	import {
+		buildProjectSwimlanes,
+		buildVisibleSubCardsByColumn,
+		KANBAN_COLUMNS,
+		shouldShowSubtasksForRun,
+		type SubtaskDisplayMode
+	} from '$lib/board';
 	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
 	import WorkflowParamsPicker from '$lib/components/WorkflowParamsPicker.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
@@ -76,6 +82,50 @@
 
 	// Feedback fb-6fa47fc4 + PR 3 (#28): archived tasks & archived DONE runs leave the board by default (toggleable).
 	let showArchived = $state(false);
+	let subtaskMode = $state<SubtaskDisplayMode>('selected');
+	let manuallyExpandedRunIds = $state<Set<string>>(new Set());
+	let manuallyCollapsedRunIds = $state<Set<string>>(new Set());
+
+	const SUBTASK_MODE_STORAGE_KEY = 'factory.board.subtaskMode';
+
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		try {
+			const saved = window.localStorage.getItem(SUBTASK_MODE_STORAGE_KEY);
+			if (saved === 'selected' || saved === 'all' || saved === 'collapsed') {
+				subtaskMode = saved;
+			}
+		} catch {
+			// ignore storage errors
+		}
+	});
+
+	function setSubtaskMode(nextMode: SubtaskDisplayMode) {
+		subtaskMode = nextMode;
+		manuallyExpandedRunIds = new Set();
+		manuallyCollapsedRunIds = new Set();
+		if (typeof window !== 'undefined') {
+			try {
+				window.localStorage.setItem(SUBTASK_MODE_STORAGE_KEY, nextMode);
+			} catch {
+				// ignore storage errors
+			}
+		}
+	}
+
+	function toggleStorySubtasks(runId: string, currentlyVisible: boolean) {
+		const exp = new Set(manuallyExpandedRunIds);
+		const col = new Set(manuallyCollapsedRunIds);
+		if (currentlyVisible) {
+			exp.delete(runId);
+			col.add(runId);
+		} else {
+			col.delete(runId);
+			exp.add(runId);
+		}
+		manuallyExpandedRunIds = exp;
+		manuallyCollapsedRunIds = col;
+	}
 	let archivingRunIds = $state<Set<string>>(new Set());
 	const archivedRequirementIds = $derived(
 		new Set(
@@ -873,6 +923,29 @@
 					Show archived ({archivedRunCount})
 				</label>
 			{/if}
+			<div
+				class="inline-flex items-center rounded-md border border-ctp-surface1 bg-ctp-base p-0.5 text-[11px]"
+				role="group"
+				aria-label="Subtask card visibility"
+			>
+				<span class="px-2 text-[10px] uppercase tracking-wider text-ctp-overlay1">Subtasks:</span>
+				{#each [
+					{ id: 'selected', label: 'Selected Story' },
+					{ id: 'all', label: 'All' },
+					{ id: 'collapsed', label: 'Stories Only' }
+				] as opt (opt.id)}
+					<button
+						type="button"
+						aria-pressed={subtaskMode === opt.id}
+						onclick={() => setSubtaskMode(opt.id as SubtaskDisplayMode)}
+						class="rounded px-2 py-1 transition cursor-pointer {subtaskMode === opt.id
+							? 'bg-ctp-teal/20 text-ctp-teal font-semibold'
+							: 'text-ctp-subtext1 hover:text-ctp-text'}"
+					>
+						{opt.label}
+					</button>
+				{/each}
+			</div>
 			<button
 				type="button"
 				onclick={() => (launchOpen = true)}
@@ -891,6 +964,13 @@
 	</div>
 
 	{#each swimlanes as lane (lane.project.id)}
+		{@const visibleSubCardsByCol = buildVisibleSubCardsByColumn({
+			lane,
+			mode: subtaskMode,
+			selectedRunId: activeDrawerRunId,
+			manuallyExpandedRunIds,
+			manuallyCollapsedRunIds
+		})}
 		<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden">
 			<div
 				class="px-4 py-2.5 border-b border-ctp-surface0 bg-ctp-base/70 flex items-center justify-between"
@@ -946,15 +1026,18 @@
 			>
 				{#each KANBAN_COLUMNS as col (col.id)}
 					{@const cards = lane.byColumn[col.id] ?? []}
+					{@const subCards = visibleSubCardsByCol[col.id] ?? []}
 					{@const backlogItems = col.id === 'intake' ? queuedBacklogForProject(lane.project.id) : []}
 					<div class="p-2.5 min-h-[140px] flex flex-col gap-2">
 						<div class="flex items-center justify-between px-1">
 							<span class="text-[11px] font-medium uppercase tracking-wider text-ctp-subtext0">
 								{col.label}
 							</span>
-							{#if cards.length + backlogItems.length > 0}
+							{#if cards.length + subCards.length + backlogItems.length > 0}
 								<span class="text-[10px] font-mono text-ctp-overlay1">
-									{cards.length + backlogItems.length}
+									{cards.length + backlogItems.length}{#if subCards.length > 0}
+										<span class="text-ctp-teal">+{subCards.length}</span>
+									{/if}
 								</span>
 							{/if}
 						</div>
@@ -1143,6 +1226,38 @@
 									</div>
 								{/if}
 
+								{#if card.subCards.length > 1}
+									{@const cardIsTerminal =
+										card.run.status === 'completed' ||
+										card.run.status === 'failed' ||
+										card.run.status === 'cancelled'}
+									{@const subtasksVisible = shouldShowSubtasksForRun({
+										runId: card.run.id,
+										subCardCount: card.subCards.length,
+										mode: subtaskMode,
+										selectedRunId: activeDrawerRunId,
+										manuallyExpandedRunIds,
+										manuallyCollapsedRunIds,
+										isTerminalRun: cardIsTerminal
+									})}
+									<div class="flex items-center justify-between gap-1 pt-0.5">
+										<button
+											type="button"
+											onclick={() => toggleStorySubtasks(card.run.id, subtasksVisible)}
+											aria-expanded={subtasksVisible}
+											class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9.5px] transition cursor-pointer {subtasksVisible
+												? 'border-ctp-teal/60 bg-ctp-teal/15 text-ctp-teal font-semibold'
+												: 'border-ctp-surface1 bg-ctp-mantle text-ctp-subtext1 hover:text-ctp-text'}"
+											title="Show or hide this Story's Change sub-cards across their individual columns"
+										>
+											<span>
+												{card.mergedChangeCount}/{card.subCards.length} subtasks
+											</span>
+											<span>{subtasksVisible ? '▴' : '▾'}</span>
+										</button>
+									</div>
+								{/if}
+
 								<div class="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-ctp-surface0">
 									<button
 										type="button"
@@ -1176,12 +1291,10 @@
 										{/if}
 										<a
 											href="/runs/{card.run.id}"
-											target="_blank"
-											rel="noopener noreferrer"
 											class="text-[10px] text-ctp-subtext0 hover:text-ctp-text hover:underline"
-											title="Open full task view in a new browser tab"
+											title="Open full task view"
 										>
-											Full ↗
+											Full →
 										</a>
 										{#if card.latestAttempt?.mux_handle}
 											<button
@@ -1196,6 +1309,58 @@
 									</div>
 								</div>
 							</div>
+						{/each}
+
+						<!-- Phase C2 (Item #7 / fb-59f4c4b2): Slanted / chamfered Change sub-cards in their real columns -->
+						{#each subCards as sub (sub.change.id)}
+							{@const isParentSelected = activeDrawerRunId === sub.parentRunId}
+							<button
+								type="button"
+								onclick={() => openTaskDrawer(sub.parentRunId)}
+								style="clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);"
+								class="w-full text-left border-l-[3px] border border-ctp-surface1/90 px-2.5 py-2 space-y-1 transition cursor-pointer {sub.hasConflict || sub.change.status === 'needs_intervention'
+									? 'border-l-ctp-red bg-ctp-red/8 hover:bg-ctp-red/14'
+									: sub.change.status === 'merged'
+										? 'border-l-ctp-green bg-ctp-green/8 hover:bg-ctp-green/14'
+										: sub.isQueued
+											? 'border-l-ctp-overlay1 bg-ctp-base/60 hover:bg-ctp-base/90 opacity-85'
+											: isParentSelected
+												? 'border-l-ctp-teal bg-ctp-teal/12 hover:bg-ctp-teal/18'
+												: 'border-l-ctp-teal/70 bg-ctp-base/80 hover:bg-ctp-base'}"
+							>
+								<div class="flex items-center justify-between gap-1 text-[9.5px] font-mono text-ctp-overlay1">
+									<span class="truncate">↳ {sub.parentRunTitle}</span>
+									<span class="shrink-0 text-ctp-teal font-semibold">
+										{sub.index}/{sub.totalChanges}
+									</span>
+								</div>
+								<div class="text-[11px] font-semibold text-ctp-text leading-snug line-clamp-2">
+									{sub.change.title}
+								</div>
+								<div class="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+									<span class="font-mono text-ctp-subtext0 truncate">{sub.stageLabel}</span>
+									<div class="flex items-center gap-1 shrink-0">
+										{#if sub.isQueued}
+											<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-subtext0">
+												queued
+											</span>
+										{:else if sub.hasConflict}
+											<span class="rounded border border-ctp-red/50 bg-ctp-red/15 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-status-red">
+												conflict
+											</span>
+										{:else if sub.change.status === 'merged'}
+											<span class="rounded border border-ctp-green/50 bg-ctp-green/15 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-status-green">
+												merged
+											</span>
+										{/if}
+										{#each sub.prs.filter((p) => p.pr_number !== null) as pr (pr.id)}
+											<span class="font-mono text-[9.5px] text-ctp-blue">
+												#{pr.pr_number}
+											</span>
+										{/each}
+									</div>
+								</div>
+							</button>
 						{/each}
 					</div>
 				{/each}
