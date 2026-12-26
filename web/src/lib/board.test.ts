@@ -112,9 +112,42 @@ describe('Unified Semantic Swimlane Kanban view-model (RFC-004 §3.2)', () => {
 		attMap.set('ch-5-5', { ...baseAtt, id: 'a5v', change_id: 'ch-5-5', board_column: 'verify' as const });
 		expect(resolveRunColumn(run, latestPrAtt, [ch1, ch2, ch3, ch4v, ch5v], attMap)).toBe('verify');
 
-		// Once ALL 5 are merged, Story is free to land in `pr_and_merge` / `done` (post-change stage)!
+		// Once ALL 5 are merged while the Run is still running a post-Change stage (`doc`),
+		// the all-merged fallback delegates to the post-Change attempt's column (`pr_and_merge`)!
 		const allMerged = [ch1, ch2, ch3, ch4, ch5].map((c) => ({ ...c, status: 'merged' as const }));
-		expect(resolveRunColumn({ ...run, status: 'completed' }, latestPrAtt, allMerged, attMap)).toBe('done');
+		const postDocAtt = {
+			...baseAtt,
+			id: 'a-doc',
+			change_id: null,
+			stage_id: 'doc',
+			board_column: 'pr_and_merge' as const
+		};
+		expect(
+			resolveRunColumn({ ...run, status: 'running' }, postDocAtt, allMerged, attMap)
+		).toBe('pr_and_merge');
+		expect(resolveRunColumn({ ...run, status: 'completed' }, postDocAtt, allMerged, attMap)).toBe(
+			'done'
+		);
+
+		// Genuine workflow backtracking (`backtrack_implement`) moves parent Story back to `implement`!
+		const ch4Backtracked = { ...ch4v, current_stage: 'implement' };
+		attMap.set('ch-5-4', {
+			...baseAtt,
+			id: 'a4-bt',
+			change_id: 'ch-5-4',
+			stage_id: 'implement',
+			board_column: 'implement' as const
+		});
+		expect(
+			resolveRunColumn(run, latestPrAtt, [ch1, ch2, ch3, ch4Backtracked, ch5v], attMap)
+		).toBe('implement');
+
+		// Superseded and cancelled Changes are excluded from anchoring!
+		const supersededCh = { ...ch5, id: 'ch-sup', status: 'superseded' as const };
+		const cancelledCh = { ...ch5, id: 'ch-can', status: 'cancelled' as const };
+		expect(
+			resolveRunColumn(run, latestPrAtt, [ch1, ch2, ch3, supersededCh, cancelledCh], attMap)
+		).toBe('verify');
 
 		// Pre-change-loop Run (still in `plan` with all Changes `queued`) stays in `plan`!
 		const planAtt = { ...baseAtt, id: 'a-plan', change_id: null, stage_id: 'plan_signoff', board_column: 'plan' as const };
@@ -122,12 +155,38 @@ describe('Unified Semantic Swimlane Kanban view-model (RFC-004 §3.2)', () => {
 		expect(resolveRunColumn(run, planAtt, allQueued)).toBe('plan');
 	});
 
-	it('respects 3-mode subtask visibility (selected, all, collapsed) and per-Story manual overrides', () => {
+	it('breaks equal-timestamp attempt ties in favor of the newer store-ordered attempt (Pass 1 P1)', () => {
 		const snapshot = createStaticDemoSnapshot();
+		const trAtt = snapshot.stage_attempts.find((a) => a.id === 'att-gw-web-tr-1')!;
+		const signoffAtt = snapshot.stage_attempts.find((a) => a.id === 'att-gw-web-signoff-1')!;
+		// Give both attempts the exact same `started_at_ms` (signoff appears later in ascending store order)
+		signoffAtt.started_at_ms = trAtt.started_at_ms;
+
+		const atlasLane = buildProjectSwimlanes(snapshot).find((s) => s.project.id === 'proj-atlas')!;
+		expect(atlasLane.byColumn.pr_and_merge.map((c) => c.run.id)).toContain('run-atlas-stacked-v2');
+		const card = atlasLane.byColumn.pr_and_merge.find((c) => c.run.id === 'run-atlas-stacked-v2')!;
+		const webSub = card.subCards.find((s) => s.change.id === 'ch-gw-v2-web')!;
+		expect(webSub.columnId).toBe('pr_and_merge');
+		expect(webSub.latestAttempt?.id).toBe('att-gw-web-signoff-1');
+	});
+
+	it('respects 3-mode subtask visibility (selected, all, collapsed), manual overrides, and terminal-run exclusion in all mode', () => {
+		const snapshot = createStaticDemoSnapshot();
+		// Add a superseded Change to verify it is excluded from `subCards` denominator
+		const chTemplate = snapshot.changes.find((c) => c.run_id === 'run-atlas-stacked-v2')!;
+		snapshot.changes.push({
+			...chTemplate,
+			id: 'ch-superseded-extra',
+			slug: 'superseded-extra',
+			status: 'superseded'
+		});
 		const atlasLane = buildProjectSwimlanes(snapshot).find((s) => s.project.id === 'proj-atlas')!;
 		const stackedId = 'run-atlas-stacked-v2';
+		const stackedCard = atlasLane.byColumn.pr_and_merge.find((c) => c.run.id === stackedId)!;
+		expect(stackedCard.subCards).toHaveLength(3);
 
-		// `selected` mode: hidden when nothing selected, visible when stacked Story is selected!
+		// `selected` mode: hidden when nothing selected, visible when stacked Story is selected,
+		// and manual collapse overrides `selected` and `all`!
 		expect(
 			shouldShowSubtasksForRun({
 				runId: stackedId,
@@ -144,6 +203,48 @@ describe('Unified Semantic Swimlane Kanban view-model (RFC-004 §3.2)', () => {
 				mode: 'selected',
 				selectedRunId: stackedId,
 				manuallyExpandedRunIds: new Set()
+			})
+		).toBe(true);
+		expect(
+			shouldShowSubtasksForRun({
+				runId: stackedId,
+				subCardCount: 3,
+				mode: 'selected',
+				selectedRunId: stackedId,
+				manuallyExpandedRunIds: new Set(),
+				manuallyCollapsedRunIds: new Set([stackedId])
+			})
+		).toBe(false);
+		expect(
+			shouldShowSubtasksForRun({
+				runId: stackedId,
+				subCardCount: 3,
+				mode: 'all',
+				selectedRunId: null,
+				manuallyExpandedRunIds: new Set(),
+				manuallyCollapsedRunIds: new Set([stackedId])
+			})
+		).toBe(false);
+
+		// Terminal runs are automatically excluded in `all` mode unless manually expanded!
+		expect(
+			shouldShowSubtasksForRun({
+				runId: stackedId,
+				subCardCount: 3,
+				mode: 'all',
+				selectedRunId: null,
+				manuallyExpandedRunIds: new Set(),
+				isTerminalRun: true
+			})
+		).toBe(false);
+		expect(
+			shouldShowSubtasksForRun({
+				runId: stackedId,
+				subCardCount: 3,
+				mode: 'all',
+				selectedRunId: null,
+				manuallyExpandedRunIds: new Set([stackedId]),
+				isTerminalRun: true
 			})
 		).toBe(true);
 

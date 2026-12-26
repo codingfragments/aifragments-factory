@@ -152,13 +152,15 @@ export function resolveChangeColumn(
 }
 
 /**
- * Resolve a Run's semantic Kanban column with monotonic least-advanced anchoring for multi-Change
+ * Resolve a Run's semantic Kanban column with least-advanced anchoring for multi-Change
  * active Plans (Phase C2 / Item #7 / fb-59f4c4b2):
  * - Terminal Runs (`completed | failed | cancelled`) -> `done`.
  * - When a multi-Change active Plan has entered Change execution (>= 2 live Changes and at least
- *   one non-queued Change or Change-scoped attempt), anchor the parent Story strictly at the
- *   earliest (least-advanced) column across all non-superseded/non-cancelled Changes!
- *   (Once ALL Changes are `merged`, allow post-change stages like `doc` or `done` to govern.)
+ *   one non-queued Change or Change-scoped attempt), anchor the parent Story at the earliest
+ *   current unfinished column across all non-superseded/non-cancelled Changes (preventing faster
+ *   sibling Changes from pulling the Story ahead, while still reflecting genuine workflow
+ *   backtracking such as `backtrack_implement` or PR review remediation).
+ * - Once ALL live Changes are `merged`, post-change stages (e.g. `doc`) or Run status govern.
  */
 export function resolveRunColumn(
 	run: Run,
@@ -303,9 +305,12 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 	for (const run of snapshot.runs) {
 		const requirement = reqById.get(run.requirement_id);
 		const project = requirement ? projById.get(requirement.project_id) : undefined;
+		// Pass 1 P1: Sort ascending by `started_at_ms` (preserving SQLite ascending rowid order for
+		// equal timestamps) and reverse so equal-timestamp attempts select the NEWEST successor!
 		const attempts = snapshot.stage_attempts
 			.filter((a) => a.run_id === run.id)
-			.sort((a, b) => b.started_at_ms - a.started_at_ms);
+			.sort((a, b) => a.started_at_ms - b.started_at_ms)
+			.reverse();
 		const latestAttempt = attempts[0];
 		const pendingGates = snapshot.gates.filter(
 			(g) => g.run_id === run.id && g.status === 'pending'
