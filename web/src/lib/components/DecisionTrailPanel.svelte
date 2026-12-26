@@ -158,6 +158,10 @@
 								<span class="rounded bg-ctp-yellow/20 px-1.5 py-0.2 font-mono text-[9.5px] text-ctp-status-yellow">
 									pending
 								</span>
+							{:else if item.status === 'cancelled'}
+								<span class="rounded bg-ctp-surface1 px-1.5 py-0.2 font-mono text-[9.5px] text-ctp-subtext0">
+									cancelled
+								</span>
 							{/if}
 						</div>
 
@@ -201,8 +205,12 @@
 										<span class="text-ctp-overlay1">Decision: </span>
 										{#if qa.answer}
 											<span class="font-semibold text-ctp-status-green">{qa.answer}</span>
+										{:else if item.status === 'cancelled'}
+											<span class="italic text-ctp-overlay1">cancelled (not answered)</span>
+										{:else if item.status === 'resolved'}
+											<span class="italic text-ctp-overlay1">skipped / no answer selected</span>
 										{:else}
-											<span class="italic text-ctp-overlay1">unanswered / pending</span>
+											<span class="italic text-ctp-overlay1">pending operator answer</span>
 										{/if}
 									</div>
 								</div>

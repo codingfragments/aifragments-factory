@@ -99,13 +99,11 @@ export function collectAttemptAncestry(
 	if (!selected) return ids;
 
 	let cur: StageAttempt | undefined = selected;
-	let guard = 0;
-	while (cur && guard < 128) {
+	while (cur) {
 		ids.add(cur.id);
 		const parentId = cur.parent_attempt_id;
 		if (!parentId || ids.has(parentId)) break;
 		cur = byId.get(parentId);
-		guard += 1;
 	}
 
 	if (selected.change_id !== null) {
@@ -132,11 +130,13 @@ function gateToTrailItem(
 	const resp = gate.response;
 	const respObj = isRecord(resp) ? resp : null;
 	const note =
-		respObj && typeof respObj.note === 'string' && respObj.note.trim()
-			? respObj.note.trim()
-			: respObj && typeof respObj.comment === 'string' && respObj.comment.trim()
-				? respObj.comment.trim()
-				: null;
+		respObj && typeof respObj.notes === 'string' && respObj.notes.trim()
+			? respObj.notes.trim()
+			: respObj && typeof respObj.note === 'string' && respObj.note.trim()
+				? respObj.note.trim()
+				: respObj && typeof respObj.comment === 'string' && respObj.comment.trim()
+					? respObj.comment.trim()
+					: null;
 	const answersMap = extractAnswersMap(resp);
 	const tsMs = gate.resolved_at_ms ?? gate.created_at_ms;
 
@@ -148,6 +148,16 @@ function gateToTrailItem(
 				options: q.options.map((o) => ({ label: o.label, recommended: o.recommended })),
 				answer: formatAnswerValue(answersMap[q.id])
 			}));
+			const headline =
+				gate.status === 'cancelled'
+					? `Cancelled Q&A (${qaPairs.length} ${qaPairs.length === 1 ? 'question' : 'questions'})`
+					: gate.status === 'pending'
+						? qaPairs.length === 1
+							? `Awaiting answer: ${qaPairs[0].question}`
+							: `Awaiting answers to ${qaPairs.length} clarifying questions`
+						: qaPairs.length === 1
+							? qaPairs[0].question
+							: `Answered ${qaPairs.length} clarifying questions`;
 			return {
 				id: `gate:${gate.id}`,
 				actor: 'human',
@@ -161,23 +171,27 @@ function gateToTrailItem(
 				isFromParentStage,
 				status: gate.status,
 				tsMs,
-				headline:
-					qaPairs.length === 1
-						? qaPairs[0].question
-						: `Answered ${qaPairs.length} clarifying questions`,
+				headline,
 				detail: null,
 				qaPairs,
 				note
 			};
 		}
 		case 'brief': {
-			const allQs = gate.request.chunks.flatMap((c) => c.questions ?? []);
+			// Pass 1 P1 #2: Include BOTH per-chunk questions AND top-level `summary_questions`!
+			const allQs = [
+				...gate.request.chunks.flatMap((c) => c.questions ?? []),
+				...(gate.request.summary_questions ?? [])
+			];
 			const qaPairs: DecisionQaPair[] = allQs.map((q) => ({
 				question: q.question,
 				header: q.context ?? null,
 				options: q.options.map((o) => ({ label: o.label, recommended: o.recommended })),
 				answer: formatAnswerValue(answersMap[q.id])
 			}));
+			const baseTitle = gate.request.title || 'Structured Briefing';
+			const headline =
+				gate.status === 'cancelled' ? `Cancelled briefing: ${baseTitle}` : baseTitle;
 			return {
 				id: `gate:${gate.id}`,
 				actor: 'human',
@@ -191,7 +205,7 @@ function gateToTrailItem(
 				isFromParentStage,
 				status: gate.status,
 				tsMs,
-				headline: gate.request.title || 'Structured Briefing',
+				headline,
 				detail: gate.request.goal || null,
 				qaPairs,
 				note
@@ -234,6 +248,13 @@ function gateToTrailItem(
 		case 'human_stage_decision': {
 			const chosen =
 				respObj && typeof respObj.transition === 'string' ? respObj.transition : null;
+			const stLabel = formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label);
+			const headline =
+				gate.status === 'cancelled'
+					? `Cancelled sign-off on ${stLabel}`
+					: chosen
+						? `Decision: ${chosen} (${stLabel})`
+						: `Awaiting sign-off on ${stLabel}`;
 			return {
 				id: `gate:${gate.id}`,
 				actor: 'human',
@@ -241,15 +262,13 @@ function gateToTrailItem(
 				kindLabel: 'Sign-Off / Decision',
 				attemptId: gate.attempt_id,
 				stageId: gate.request.stage_id,
-				stageName: formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label),
+				stageName: stLabel,
 				attemptNo,
 				changeSlug,
 				isFromParentStage,
 				status: gate.status,
 				tsMs,
-				headline: chosen
-					? `Decision: ${chosen} (${formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label)})`
-					: `Awaiting sign-off on ${formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label)}`,
+				headline,
 				detail: gate.request.prompt ?? null,
 				qaPairs: [
 					{
@@ -267,6 +286,13 @@ function gateToTrailItem(
 						? 'Approved'
 						: 'Rejected'
 					: null;
+			const stLabel = formatFriendlyStageName(gate.request.stage_id);
+			const headline =
+				gate.status === 'cancelled'
+					? `Cancelled approval for ${stLabel}`
+					: approved
+						? `${approved} ${stLabel}`
+						: `Approval required for ${stLabel}`;
 			return {
 				id: `gate:${gate.id}`,
 				actor: 'human',
@@ -274,15 +300,13 @@ function gateToTrailItem(
 				kindLabel: 'Approval',
 				attemptId: gate.attempt_id,
 				stageId: gate.request.stage_id,
-				stageName: formatFriendlyStageName(gate.request.stage_id),
+				stageName: stLabel,
 				attemptNo,
 				changeSlug,
 				isFromParentStage,
 				status: gate.status,
 				tsMs,
-				headline: approved
-					? `${approved} ${formatFriendlyStageName(gate.request.stage_id)}`
-					: `Approval required for ${formatFriendlyStageName(gate.request.stage_id)}`,
+				headline,
 				detail: null,
 				qaPairs: [],
 				note
@@ -291,6 +315,12 @@ function gateToTrailItem(
 		case 'harness_selection': {
 			const chosenHarness =
 				respObj && typeof respObj.harness_id === 'string' ? respObj.harness_id : null;
+			const headline =
+				gate.status === 'cancelled'
+					? `Cancelled harness selection (${gate.request.blocked_harness_id})`
+					: chosenHarness
+						? `Selected harness ${chosenHarness} (blocked: ${gate.request.blocked_harness_id})`
+						: `Harness selection needed (${gate.request.blocked_harness_id} unavailable)`;
 			return {
 				id: `gate:${gate.id}`,
 				actor: 'human',
@@ -304,9 +334,7 @@ function gateToTrailItem(
 				isFromParentStage,
 				status: gate.status,
 				tsMs,
-				headline: chosenHarness
-					? `Selected harness ${chosenHarness} (blocked: ${gate.request.blocked_harness_id})`
-					: `Harness selection needed (${gate.request.blocked_harness_id} unavailable)`,
+				headline,
 				detail: null,
 				qaPairs: [],
 				note
@@ -437,22 +465,26 @@ export function classifyInteractiveSessionEntry(
 		};
 	}
 	if (toolName === 'factory_grill') {
-		const questions = extractQuestions(parsedBody?.questions);
+		// Pass 1 P2 #5: Bridge defines `factory_grill` with singular `question` object (also tolerate `questions[]`)
+		const questions = parsedBody?.question
+			? extractQuestions([parsedBody.question])
+			: extractQuestions(parsedBody?.questions);
 		const topic = typeof parsedBody?.topic === 'string' ? parsedBody.topic : null;
 		return {
 			toolKind: 'grill',
 			label: 'Design Grill',
 			badgeClass: 'border-ctp-peach/50 bg-ctp-peach/15 text-ctp-peach',
-			summary: topic ?? (questions.length > 0 ? `${questions.length} grill questions` : null),
+			summary: topic ?? (questions.length > 0 ? `${questions.length} grill question` : null),
 			questions
 		};
 	}
 	if (toolName === 'factory_brief') {
 		const title = typeof parsedBody?.title === 'string' ? parsedBody.title : null;
 		const chunks = Array.isArray(parsedBody?.chunks) ? parsedBody.chunks : [];
-		const questions = chunks.flatMap((c) =>
-			isRecord(c) ? extractQuestions(c.questions) : []
-		);
+		const questions = [
+			...chunks.flatMap((c) => (isRecord(c) ? extractQuestions(c.questions) : [])),
+			...extractQuestions(parsedBody?.summary_questions)
+		];
 		return {
 			toolKind: 'brief',
 			label: 'Briefing',

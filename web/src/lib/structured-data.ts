@@ -34,6 +34,33 @@ const PROSE_PROPERTY_KEYS = new Set([
 	'initial_prompt'
 ]);
 
+const NON_MARKDOWN_PROPERTY_KEYS = new Set([
+	'command',
+	'cmd',
+	'code',
+	'path',
+	'file',
+	'file_path',
+	'rel_path',
+	'worktree',
+	'cwd',
+	'glob',
+	'pattern',
+	'regex',
+	'url',
+	'uri',
+	'href',
+	'sha',
+	'sha256',
+	'head_sha',
+	'commit',
+	'branch',
+	'base_branch',
+	'ref',
+	'sql',
+	'query'
+]);
+
 const CODE_OR_SHELL_LINE_PREFIXES = [
 	'git ',
 	'cargo ',
@@ -64,6 +91,64 @@ const CODE_OR_SHELL_LINE_PREFIXES = [
 	'DELETE ',
 	'CREATE TABLE'
 ];
+
+function containsCycle(value: unknown, stack = new Set<object>()): boolean {
+	if (typeof value !== 'object' || value === null) return false;
+	if (stack.has(value)) return true;
+	stack.add(value);
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			if (containsCycle(item, stack)) {
+				stack.delete(value);
+				return true;
+			}
+		}
+	} else {
+		for (const val of Object.values(value as Record<string, unknown>)) {
+			if (containsCycle(val, stack)) {
+				stack.delete(value);
+				return true;
+			}
+		}
+	}
+	stack.delete(value);
+	return false;
+}
+
+/**
+ * Cycle-safe, depth-bounded serialization for deep fallback previews and copy actions (Pass 1 P1 #1).
+ */
+export function safeStringifyStructured(value: unknown, maxDepth = 12, maxChars = 16_000): string {
+	const seen = new WeakSet<object>();
+	const cloneBounded = (node: unknown, depth: number): unknown => {
+		if (typeof node !== 'object' || node === null) return node;
+		if (seen.has(node)) return '[Circular]';
+		if (depth >= maxDepth) {
+			return Array.isArray(node)
+				? `[Array(${node.length})]`
+				: `[Object(${Object.keys(node as Record<string, unknown>).length} keys)]`;
+		}
+		seen.add(node);
+		try {
+			if (Array.isArray(node)) {
+				return node.map((item) => cloneBounded(item, depth + 1));
+			}
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+				out[k] = cloneBounded(v, depth + 1);
+			}
+			return out;
+		} finally {
+			seen.delete(node);
+		}
+	};
+	try {
+		const raw = JSON.stringify(cloneBounded(value, 0), null, 2) ?? String(value);
+		return raw.length > maxChars ? `${raw.slice(0, maxChars)}\n… (truncated)` : raw;
+	} catch {
+		return String(value);
+	}
+}
 
 function isPlainRecord(val: unknown): val is Record<string, unknown> {
 	return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -145,6 +230,10 @@ export function parseStructuredData(
 	try {
 		const parsed: unknown = YAML.parse(trimmed, { maxAliasCount: 64 });
 		if (isPlainRecord(parsed) || Array.isArray(parsed)) {
+			// Pass 1 P1 #1: Reject cyclic YAML anchor/alias graphs fail-closed!
+			if (containsCycle(parsed)) {
+				return null;
+			}
 			// Guard against degenerate YAML arrays of pure prose lines
 			if (
 				Array.isArray(parsed) &&
@@ -184,9 +273,14 @@ export function isMarkdownStringValue(value: string, propertyKey?: string): bool
 	const trimmed = value.trim();
 	if (trimmed.length < 12) return false;
 
-	// Never treat URLs, file paths, or git SHAs as Markdown
+	if (propertyKey && NON_MARKDOWN_PROPERTY_KEYS.has(propertyKey.trim().toLowerCase())) {
+		return false;
+	}
+
+	// Never treat URLs, file paths, path globs (`src/**/lib`), or git SHAs as Markdown
 	if (/^https?:\/\/\S+$/i.test(trimmed)) return false;
 	if (/^[/.~][^\s\n]+$/.test(trimmed)) return false;
+	if (!trimmed.includes('\n') && !/\s/.test(trimmed) && trimmed.includes('/')) return false;
 	if (/^[0-9a-f]{7,64}$/i.test(trimmed)) return false;
 
 	// Never treat nested JSON objects/arrays as Markdown prose
@@ -236,21 +330,39 @@ export function isMarkdownStringValue(value: string, propertyKey?: string): bool
 
 /**
  * Determine whether any key or descendant value inside `node` matches a case-insensitive search query.
+ * Strictly cycle-safe and depth-bounded (Pass 1 P1 #1).
  */
-export function nodeMatchesSearch(key: string | null, value: unknown, query: string): boolean {
+export function nodeMatchesSearch(
+	key: string | null,
+	value: unknown,
+	query: string,
+	maxDepth = 32
+): boolean {
 	const q = query.trim().toLowerCase();
 	if (!q) return true;
-	if (key !== null && key.toLowerCase().includes(q)) return true;
-	if (value === null || value === undefined) return 'null'.includes(q);
-	if (typeof value === 'string') return value.toLowerCase().includes(q);
-	if (typeof value === 'number' || typeof value === 'boolean') {
-		return String(value).toLowerCase().includes(q);
-	}
-	if (Array.isArray(value)) {
-		return value.some((item, idx) => nodeMatchesSearch(String(idx), item, q));
-	}
-	if (isPlainRecord(value)) {
-		return Object.entries(value).some(([k, v]) => nodeMatchesSearch(k, v, q));
-	}
-	return false;
+	const seen = new WeakSet<object>();
+
+	const walk = (k: string | null, v: unknown, depth: number): boolean => {
+		if (k !== null && k.toLowerCase().includes(q)) return true;
+		if (v === null || v === undefined) return 'null'.includes(q);
+		if (typeof v === 'string') return v.toLowerCase().includes(q);
+		if (typeof v === 'number' || typeof v === 'boolean') {
+			return String(v).toLowerCase().includes(q);
+		}
+		if (typeof v !== 'object' || depth >= maxDepth) return false;
+		if (seen.has(v)) return false;
+		seen.add(v);
+		try {
+			if (Array.isArray(v)) {
+				return v.some((item, idx) => walk(String(idx), item, depth + 1));
+			}
+			return Object.entries(v as Record<string, unknown>).some(([ck, cv]) =>
+				walk(ck, cv, depth + 1)
+			);
+		} finally {
+			seen.delete(v);
+		}
+	};
+
+	return walk(key, value, 0);
 }

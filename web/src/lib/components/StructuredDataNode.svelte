@@ -4,7 +4,8 @@
 	import {
 		isMarkdownStringValue,
 		nodeMatchesSearch,
-		parseStructuredData
+		parseStructuredData,
+		safeStringifyStructured
 	} from '$lib/structured-data';
 
 	interface Props {
@@ -77,7 +78,7 @@
 
 	async function copyValue() {
 		try {
-			const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+			const text = typeof value === 'string' ? value : safeStringifyStructured(value, 24, 200_000);
 			await navigator.clipboard.writeText(text);
 			copied = true;
 			setTimeout(() => {
@@ -124,7 +125,7 @@
 
 			{#if effectiveExpanded}
 				{#if depth >= 16}
-					<pre class="pl-4 overflow-x-auto rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1">{JSON.stringify(value, null, 2)}</pre>
+					<pre class="pl-4 overflow-x-auto rounded bg-ctp-crust/80 p-2 font-mono text-[11px] text-ctp-subtext1">{safeStringifyStructured(value, 6, 8000)}</pre>
 				{:else if childEntries.length === 0}
 					<div class="pl-4 font-mono text-[11px] text-ctp-overlay0 italic">
 						{isArray ? '[] (empty)' : '{} (empty)'}

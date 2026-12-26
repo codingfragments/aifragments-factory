@@ -2104,19 +2104,12 @@
 				{/if}
 			</div>
 
-			{#if sessionTab === 'decisions'}
-				<DecisionTrailPanel
-					snapshot={missionStore.snapshot}
-					{runId}
-					selectedAttemptId={selectedSessionAttempt?.id ?? null}
-					onSelectAttempt={(id) => {
-						selectedSessionAttemptId = id;
-						sessionTab = 'transcript';
-					}}
-				/>
-			{:else}
+			<!-- Pass 1 P2 #7: Keep SessionChatViewer mounted across tab switches so search, filters,
+			     expanded items, and scroll position survive switching to Decisions & Q&A and back! -->
+			<div class:hidden={sessionTab !== 'transcript'}>
 				<SessionChatViewer
 					attempt={selectedSessionAttempt}
+					active={sessionTab === 'transcript'}
 					baseInitialPrompt={requirement
 						? {
 								title: requirement.title,
@@ -2128,6 +2121,17 @@
 						: null}
 					onInspectStructured={(title, subtitle, data) =>
 						openStructuredModal(title, subtitle, data)}
+				/>
+			</div>
+			{#if sessionTab === 'decisions'}
+				<DecisionTrailPanel
+					snapshot={missionStore.snapshot}
+					{runId}
+					selectedAttemptId={selectedSessionAttempt?.id ?? null}
+					onSelectAttempt={(id) => {
+						selectedSessionAttemptId = id;
+						sessionTab = 'transcript';
+					}}
 				/>
 			{/if}
 			<TerminalPopupModal

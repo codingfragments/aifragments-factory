@@ -3,7 +3,8 @@ import {
 	formatStructuredPreview,
 	isMarkdownStringValue,
 	nodeMatchesSearch,
-	parseStructuredData
+	parseStructuredData,
+	safeStringifyStructured
 } from './structured-data';
 
 describe('structured-data helpers (Phase C1 Item #2)', () => {
@@ -51,9 +52,13 @@ describe('structured-data helpers (Phase C1 Item #2)', () => {
 		expect(isMarkdownStringValue('/Users/dev/project/src/lib/structured-data.ts', 'path')).toBe(false);
 		expect(isMarkdownStringValue('a3623fabcd65f71f0945dae7cd0f1c48dd76ba03', 'head_sha')).toBe(false);
 		expect(isMarkdownStringValue('{"nested": "**bold**"}', 'content')).toBe(false);
+		// Pass 1 P2 #6: Machine-oriented keys & relative path globs with markdown-like asterisks MUST stay raw!
+		expect(isMarkdownStringValue('echo "**building**"', 'command')).toBe(false);
+		expect(isMarkdownStringValue('src/**/lib/**/file.ts', 'path')).toBe(false);
+		expect(isMarkdownStringValue('src/**/lib/**/file.ts')).toBe(false);
 	});
 
-	it('searches keys and nested values case-insensitively', () => {
+	it('searches keys and nested values case-insensitively and handles cyclic/deep structures safely (Pass 1 P1 #1)', () => {
 		const data = {
 			plan_version: 2,
 			changes: [{ id: 'ch-1', summary: 'Catppuccin Macchiato Theme' }]
@@ -61,5 +66,23 @@ describe('structured-data helpers (Phase C1 Item #2)', () => {
 		expect(nodeMatchesSearch(null, data, 'macchiato')).toBe(true);
 		expect(nodeMatchesSearch(null, data, 'plan_version')).toBe(true);
 		expect(nodeMatchesSearch(null, data, 'nonexistent-token')).toBe(false);
+
+		// Cyclic YAML MUST be rejected cleanly at parse time!
+		const cyclicYaml = 'root: &self\n  child: *self\n';
+		expect(parseStructuredData(cyclicYaml, 'yaml')).toBeNull();
+
+		// Cyclic JS object passed directly to search & safeStringify MUST terminate cleanly!
+		const cyc: Record<string, unknown> = { name: 'loop' };
+		cyc.self = cyc;
+		expect(nodeMatchesSearch(null, cyc, 'missing')).toBe(false);
+		expect(safeStringifyStructured(cyc)).toContain('[Circular]');
+
+		// Deeply nested object (> 40 levels) MUST not throw on search or safeStringify!
+		let deep: Record<string, unknown> = { leaf: 'target' };
+		for (let i = 0; i < 45; i += 1) {
+			deep = { nested: deep };
+		}
+		expect(nodeMatchesSearch(null, deep, 'missing')).toBe(false);
+		expect(safeStringifyStructured(deep, 6)).toContain('[Object(');
 	});
 });

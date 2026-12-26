@@ -24,9 +24,16 @@
 			description: string;
 			isStep1: boolean;
 		} | null;
+		/** Pass 1 P2 #7: Keep mounted across tab switches while pausing background polling when hidden. */
+		active?: boolean;
 		onInspectStructured?: (title: string, subtitle: string, data: ParsedStructuredData) => void;
 	}
-	let { attempt, baseInitialPrompt = null, onInspectStructured }: Props = $props();
+	let {
+		attempt,
+		baseInitialPrompt = null,
+		active = true,
+		onInspectStructured
+	}: Props = $props();
 
 	let localStructuredModal = $state<{
 		title: string;
@@ -188,8 +195,8 @@
 	// timer is scheduled, and manual refreshes coalesce onto `activeInFlight` (P1 #7).
 	$effect(() => {
 		const id = attemptId;
-		const shouldPoll = isLiveAttempt && autoRefresh && !missionStore.staticMode;
-		if (!id) return;
+		const shouldPoll = active && isLiveAttempt && autoRefresh && !missionStore.staticMode;
+		if (!id || !active) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setTimeout> | null = null;
 		const run = async (initial: boolean) => {

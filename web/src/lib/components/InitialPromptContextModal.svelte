@@ -28,7 +28,7 @@
 	let dialogEl: HTMLDialogElement | undefined = $state();
 	let copiedPrompt = $state(false);
 	let step1PromptText = $state<string | null>(null);
-	let loadingStep1 = $state(false);
+	let step1PromptState = $state<'idle' | 'loading' | 'ready' | 'truncated' | 'not_recorded' | 'error'>('idle');
 	let loadedStep1AttemptId = $state<string | null>(null);
 	let reqSeq = 0;
 
@@ -55,31 +55,43 @@
 		const targetId = firstAttempt?.id ?? null;
 		if (targetId !== loadedStep1AttemptId) {
 			step1PromptText = null;
+			step1PromptState = 'idle';
 			loadedStep1AttemptId = null;
 		}
 	});
 
-	// Load Step 1's actual rendered stage prompt from its transcript `input` entry on demand
+	// Pass 1 P1 #3: Only cache once an authentic non-truncated Step 1 prompt is found (retrying on
+	// reopen if not yet recorded), and never mislabel a later rolling-window input from a truncated
+	// Pi transcript as the original starting prompt!
 	$effect(() => {
 		if (!open || !firstAttempt || missionStore.staticMode) return;
 		const targetId = firstAttempt.id;
-		if (loadedStep1AttemptId === targetId) return;
+		if (loadedStep1AttemptId === targetId && step1PromptState === 'ready') return;
 		const mySeq = ++reqSeq;
-		loadingStep1 = true;
+		step1PromptState = 'loading';
 		void factoryApi
 			.getStageSessionTranscript(targetId)
 			.then((res) => {
 				if (mySeq !== reqSeq || firstAttempt?.id !== targetId) return;
+				if (res.truncated && res.source === 'pi_session_jsonl') {
+					step1PromptText = null;
+					step1PromptState = 'truncated';
+					return;
+				}
 				const firstInput = res.entries.find((e) => e.kind === 'input');
-				step1PromptText = firstInput?.body ?? null;
-				loadedStep1AttemptId = targetId;
+				if (firstInput?.body?.trim()) {
+					step1PromptText = firstInput.body;
+					step1PromptState = 'ready';
+					loadedStep1AttemptId = targetId;
+				} else {
+					step1PromptText = null;
+					step1PromptState = 'not_recorded';
+				}
 			})
 			.catch(() => {
 				if (mySeq !== reqSeq) return;
 				step1PromptText = null;
-			})
-			.finally(() => {
-				if (mySeq === reqSeq) loadingStep1 = false;
+				step1PromptState = 'error';
 			});
 	});
 
@@ -254,17 +266,25 @@
 					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-subtext0">
 						Step 1 Starting Prompt ({firstAttempt.stage_label ?? firstAttempt.stage_id} #{firstAttempt.attempt_no})
 					</h3>
-					{#if loadingStep1}
+					{#if step1PromptState === 'loading'}
 						<span class="text-[10.5px] text-ctp-overlay1">Loading…</span>
 					{/if}
 				</div>
-				{#if step1PromptText}
+				{#if step1PromptState === 'ready' && step1PromptText}
 					<div class="max-h-72 overflow-y-auto rounded-md border border-ctp-surface0 bg-ctp-mantle/80 p-3">
 						<MarkdownView content={step1PromptText} compact allowPopup={false} />
 					</div>
-				{:else if !loadingStep1}
+				{:else if step1PromptState === 'truncated'}
+					<p class="text-[11px] italic text-ctp-status-yellow">
+						Step 1's Pi transcript window was truncated past its initial entry; the Base Initial Prompt above remains the authoritative original Requirement ask.
+					</p>
+				{:else if step1PromptState === 'error'}
+					<p class="text-[11px] italic text-ctp-status-red">
+						Could not load Step 1 transcript (will retry next time you open this dialog).
+					</p>
+				{:else if step1PromptState !== 'loading'}
 					<p class="text-[11px] italic text-ctp-overlay1">
-						Step 1 transcript input not yet recorded (the base Requirement prompt above is the starting input).
+						Step 1 transcript input not yet recorded (the Base Initial Prompt above is the starting input; will check again on reopen).
 					</p>
 				{/if}
 			</section>
