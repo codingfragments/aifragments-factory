@@ -256,6 +256,30 @@ fn push_bounded(
     buf.push_back(entry);
 }
 
+/// Derive a globally stable, collision-free transcript entry ID from the COMPLETE untruncated
+/// primary key (or full raw record fallback when missing/empty), disambiguating identical repeats
+/// deterministically so Svelte keyed `{#each}` rendering & expand state never collide (Pass 2 P1 #2).
+fn stable_entry_id(
+    prefix: &str,
+    primary: Option<&str>,
+    fallback_seed: &str,
+    seen: &mut BTreeMap<String, usize>,
+) -> String {
+    let raw = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_seed);
+    let digest = factory_memory::sha256_hex(raw.as_bytes());
+    let base = format!("{prefix}-{}", &digest[..16]);
+    let count = seen.entry(base.clone()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        base
+    } else {
+        format!("{base}#{}", *count)
+    }
+}
+
 /// Parse a Pi session `.jsonl` string into bounded, most-recent `SessionTranscriptEntry` rows
 /// (pure, testable):
 /// - Matches `steer_counts` 1-to-1 on full untruncated message text (decrementing counts per match
@@ -269,6 +293,7 @@ pub fn parse_pi_session_jsonl(
     let mut entries: VecDeque<SessionTranscriptEntry> = VecDeque::with_capacity(256);
     let mut discovered_skills = BTreeSet::new();
     let mut pending_skill_reads: BTreeMap<String, (String, String, Option<i64>)> = BTreeMap::new();
+    let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut truncated = false;
 
     for line in raw_jsonl.lines() {
@@ -286,7 +311,11 @@ pub fn parse_pi_session_jsonl(
         let ts_ms = val
             .get("timestamp")
             .and_then(|v| v.as_i64().or_else(|| parse_iso_ts_ms(v.as_str())));
-        let rec_id = truncate_inline(val.get("id").and_then(|v| v.as_str()).unwrap_or("msg"), 48);
+        let raw_rec_id = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let Some(msg) = val.get("message") else {
             continue;
         };
@@ -310,7 +339,7 @@ pub fn parse_pi_session_jsonl(
                 push_bounded(
                     &mut entries,
                     SessionTranscriptEntry {
-                        id: format!("{rec_id}-user"),
+                        id: stable_entry_id("user", raw_rec_id, trimmed, &mut seen_ids),
                         kind: if matched_steer {
                             SessionEntryKind::Steering
                         } else {
@@ -349,10 +378,17 @@ pub fn parse_pi_session_jsonl(
                             if body.is_empty() {
                                 continue;
                             }
+                            let part_seed = format!("{trimmed}#think:{part_idx}");
+                            let part_key = raw_rec_id.map(|id| format!("{id}#think:{part_idx}"));
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
-                                    id: format!("{rec_id}-think-{part_idx}"),
+                                    id: stable_entry_id(
+                                        "think",
+                                        part_key.as_deref(),
+                                        &part_seed,
+                                        &mut seen_ids,
+                                    ),
                                     kind: SessionEntryKind::Thinking,
                                     ts_ms,
                                     title: "Thinking".into(),
@@ -372,10 +408,17 @@ pub fn parse_pi_session_jsonl(
                             if body.is_empty() {
                                 continue;
                             }
+                            let part_seed = format!("{trimmed}#out:{part_idx}");
+                            let part_key = raw_rec_id.map(|id| format!("{id}#out:{part_idx}"));
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
-                                    id: format!("{rec_id}-out-{part_idx}"),
+                                    id: stable_entry_id(
+                                        "out",
+                                        part_key.as_deref(),
+                                        &part_seed,
+                                        &mut seen_ids,
+                                    ),
                                     kind: SessionEntryKind::Output,
                                     ts_ms,
                                     title: "Assistant".into(),
@@ -398,9 +441,13 @@ pub fn parse_pi_session_jsonl(
                             let raw_call_id = part.get("id").and_then(|v| v.as_str());
                             let call_meta =
                                 raw_call_id.map(|s| format!("call={}", truncate_inline(s, 80)));
-                            let stable_call_id = raw_call_id
-                                .map(|s| format!("tool-call-{}", truncate_inline(s, 64)))
-                                .unwrap_or_else(|| format!("{rec_id}-tool-{part_idx}"));
+                            let call_seed = format!("{trimmed}#tool:{part_idx}");
+                            let stable_call_id = stable_entry_id(
+                                "tool-call",
+                                raw_call_id,
+                                &call_seed,
+                                &mut seen_ids,
+                            );
                             push_bounded(
                                 &mut entries,
                                 SessionTranscriptEntry {
@@ -448,11 +495,12 @@ pub fn parse_pi_session_jsonl(
                 let body = extract_text_from_content(&msg["content"])
                     .trim()
                     .to_string();
-                let res_call_id = msg
-                    .get("toolCallId")
-                    .and_then(|v| v.as_str())
-                    .map(|s| format!("tool-res-{}", truncate_inline(s, 64)))
-                    .unwrap_or_else(|| format!("{rec_id}-res"));
+                let res_call_id = stable_entry_id(
+                    "tool-res",
+                    msg.get("toolCallId").and_then(|v| v.as_str()),
+                    trimmed,
+                    &mut seen_ids,
+                );
                 push_bounded(
                     &mut entries,
                     SessionTranscriptEntry {
@@ -479,7 +527,7 @@ pub fn parse_pi_session_jsonl(
                     push_bounded(
                         &mut entries,
                         SessionTranscriptEntry {
-                            id: format!("skill-{}", truncate_inline(cid, 64)),
+                            id: stable_entry_id("skill", Some(cid), trimmed, &mut seen_ids),
                             kind: SessionEntryKind::Skill,
                             ts_ms: ts_ms.or(read_ts),
                             title: format!("Skill · {skill_slug}"),
@@ -696,6 +744,7 @@ where
         });
     }
 
+    let mut seen_ev_ids: BTreeMap<String, usize> = BTreeMap::new();
     for ev in &telemetry_events {
         match ev {
             HarnessEvent::ToolStarted {
@@ -705,8 +754,14 @@ where
                 ts_ms,
                 ..
             } => {
+                let fallback = format!("{ts_ms}:{tool_name}:{summary}");
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-tool-start-{}", truncate_inline(call_id, 64)),
+                    id: stable_entry_id(
+                        "ev-tool-start",
+                        Some(call_id),
+                        &fallback,
+                        &mut seen_ev_ids,
+                    ),
                     kind: SessionEntryKind::Tool,
                     ts_ms: Some(*ts_ms),
                     title: format!("Tool · {}", truncate_inline(tool_name, 80)),
@@ -723,8 +778,9 @@ where
                 ts_ms,
                 ..
             } => {
+                let fallback = format!("{ts_ms}:{tool_name}:{is_error}:{duration_ms}");
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-tool-end-{}", truncate_inline(call_id, 64)),
+                    id: stable_entry_id("ev-tool-end", Some(call_id), &fallback, &mut seen_ev_ids),
                     kind: SessionEntryKind::Tool,
                     ts_ms: Some(*ts_ms),
                     title: format!("Result · {}", truncate_inline(tool_name, 80)),
@@ -743,8 +799,9 @@ where
                 ts_ms,
                 ..
             } => {
+                let fallback = format!("{ts_ms}:{verdict:?}:{summary}");
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-complete-{ts_ms}-{verdict:?}"),
+                    id: stable_entry_id("ev-complete", None, &fallback, &mut seen_ev_ids),
                     kind: SessionEntryKind::Output,
                     ts_ms: Some(*ts_ms),
                     title: format!("Stage Completed ({verdict:?})"),
@@ -759,9 +816,9 @@ where
                 ts_ms,
                 ..
             } => {
-                let msg_tag = factory_memory::sha256_hex(message.as_bytes());
+                let fallback = format!("{ts_ms}:{retryable}:{message}");
                 merged.push(SessionTranscriptEntry {
-                    id: format!("ev-err-{ts_ms}-{}", &msg_tag[..12]),
+                    id: stable_entry_id("ev-err", None, &fallback, &mut seen_ev_ids),
                     kind: SessionEntryKind::Output,
                     ts_ms: Some(*ts_ms),
                     title: if *retryable {
@@ -865,5 +922,78 @@ mod tests {
         assert!(entries.iter().any(|e| e.kind == SessionEntryKind::Skill));
         assert!(entries.iter().any(|e| e.kind == SessionEntryKind::Output));
         assert!(entries.iter().any(|e| e.kind == SessionEntryKind::Steering));
+    }
+
+    #[test]
+    fn stable_entry_ids_are_unique_for_missing_ids_long_call_prefixes_and_rolling_windows() {
+        let long_prefix = "call_".to_string() + &"a".repeat(70);
+        let call_a = format!("{long_prefix}_alpha");
+        let call_b = format!("{long_prefix}_beta");
+        let rec_no_id_1 = serde_json::json!({
+            "type": "message",
+            "timestamp": 1000,
+            "message": { "role": "user", "content": "First ID-less prompt" }
+        });
+        let rec_no_id_2 = serde_json::json!({
+            "type": "message",
+            "timestamp": 1001,
+            "message": { "role": "user", "content": "Second ID-less prompt" }
+        });
+        let rec_calls = serde_json::json!({
+            "type": "message",
+            "id": "m-calls",
+            "timestamp": 1002,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "toolCall", "id": call_a, "name": "bash", "arguments": {"cmd": "echo a"} },
+                    { "type": "toolCall", "id": call_b, "name": "bash", "arguments": {"cmd": "echo b"} }
+                ]
+            }
+        });
+        let rec_empty_res_1 = serde_json::json!({
+            "type": "message",
+            "timestamp": 1003,
+            "message": { "role": "toolResult", "toolCallId": "", "toolName": "bash", "content": [{"type": "text", "text": "r1"}] }
+        });
+        let rec_empty_res_2 = serde_json::json!({
+            "type": "message",
+            "timestamp": 1004,
+            "message": { "role": "toolResult", "toolCallId": "", "toolName": "bash", "content": [{"type": "text", "text": "r2"}] }
+        });
+
+        let full = [
+            rec_no_id_1.to_string(),
+            rec_no_id_2.to_string(),
+            rec_calls.to_string(),
+            rec_empty_res_1.to_string(),
+            rec_empty_res_2.to_string(),
+        ]
+        .join("\n");
+        let mut sc1 = BTreeMap::new();
+        let (entries1, _, _) = parse_pi_session_jsonl(&full, &mut sc1);
+        let unique_ids: BTreeSet<&str> = entries1.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            entries1.len(),
+            "all entry IDs MUST be unique even with missing IDs, empty call IDs, and shared 70+ char prefixes"
+        );
+
+        // Simulate a rolling tail window dropping the first line -> surviving records MUST keep IDENTICAL IDs!
+        let rolled = [
+            rec_no_id_2.to_string(),
+            rec_calls.to_string(),
+            rec_empty_res_1.to_string(),
+            rec_empty_res_2.to_string(),
+        ]
+        .join("\n");
+        let mut sc2 = BTreeMap::new();
+        let (entries2, _, _) = parse_pi_session_jsonl(&rolled, &mut sc2);
+        let tail_ids_1: Vec<&str> = entries1[1..].iter().map(|e| e.id.as_str()).collect();
+        let tail_ids_2: Vec<&str> = entries2.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            tail_ids_1, tail_ids_2,
+            "surviving entry IDs MUST stay identical when earlier lines roll off the window"
+        );
     }
 }

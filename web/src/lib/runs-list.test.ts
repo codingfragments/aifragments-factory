@@ -292,7 +292,9 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			"git clone --branch 'factory/change-1-scaffold' --single-branch 'git@github.com:org/todoapp.git'"
 		);
 
-		// Two repositories sharing the EXACT same branch MUST produce distinct temp directories!
+		const extractTempDir = (cmd: string) => cmd.match(/\/tmp\/inspect-[^']+/)?.[0] ?? null;
+
+		// Two repositories sharing the EXACT same branch MUST produce distinct `/tmp/inspect-...` paths!
 		const repoA = buildWorktreeInspectCommands({
 			repoSlug: 'api',
 			branch: 'factory/shared-branch',
@@ -303,9 +305,13 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			branch: 'factory/shared-branch',
 			worktreePath: '/work/ch1/repos/web'
 		});
-		expect(repoA.isolatedCheckoutCmd).not.toBe(repoB.isolatedCheckoutCmd);
+		const destA = extractTempDir(repoA.isolatedCheckoutCmd);
+		const destB = extractTempDir(repoB.isolatedCheckoutCmd);
+		expect(destA).toBeTruthy();
+		expect(destB).toBeTruthy();
+		expect(destA).not.toBe(destB);
 
-		// Two branches sharing a long sanitized prefix MUST produce distinct temp directories!
+		// Two branches sharing a long sanitized prefix MUST produce distinct `/tmp/inspect-...` paths!
 		const br1 = buildWorktreeInspectCommands({
 			repoSlug: 'app',
 			branch: 'factory/very-long-shared-feature-prefix-alpha-111',
@@ -316,7 +322,11 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 			branch: 'factory/very-long-shared-feature-prefix-beta-222',
 			worktreePath: '/work/ch1/repos/app'
 		});
-		expect(br1.isolatedCheckoutCmd).not.toBe(br2.isolatedCheckoutCmd);
+		const dest1 = extractTempDir(br1.isolatedCheckoutCmd);
+		const dest2 = extractTempDir(br2.isolatedCheckoutCmd);
+		expect(dest1).toBeTruthy();
+		expect(dest2).toBeTruthy();
+		expect(dest1).not.toBe(dest2);
 		expect(br1.remoteCloneCmd).toBeNull();
 	});
 });

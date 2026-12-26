@@ -15,7 +15,17 @@ use factory_store::FactoryStore;
 use factory_transport::LocalTransport;
 use tower::ServiceExt;
 
-struct DummyMux;
+struct DummyMux {
+    exited_blocks: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl DummyMux {
+    fn new() -> Self {
+        Self {
+            exited_blocks: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        }
+    }
+}
 
 #[async_trait]
 impl MultiplexerAdapter for DummyMux {
@@ -43,8 +53,17 @@ impl MultiplexerAdapter for DummyMux {
             block_id: format!("blk-{}", uuid::Uuid::new_v4().simple()),
         })
     }
-    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
-        Ok(BlockStatus::Running)
+    async fn block_status(&self, handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        if self
+            .exited_blocks
+            .lock()
+            .unwrap()
+            .contains(&handle.block_id)
+        {
+            Ok(BlockStatus::Missing)
+        } else {
+            Ok(BlockStatus::Running)
+        }
     }
     async fn capture(
         &self,
@@ -102,16 +121,24 @@ fn init_git_repo(dir: &Path) -> String {
     run(&["rev-parse", "HEAD"])
 }
 
-fn build_test_app(tmp: &Path) -> (Arc<AppState>, axum::Router, std::path::PathBuf) {
+fn build_test_app(
+    tmp: &Path,
+) -> (
+    Arc<AppState>,
+    axum::Router,
+    std::path::PathBuf,
+    Arc<DummyMux>,
+) {
     let cfg_dir = tmp.join("cfg");
     config_dir::init_config_dir(&cfg_dir, &config_dir::ConfigInitOptions { empty: false }).unwrap();
     let work_root = cfg_dir.join("work");
     std::fs::create_dir_all(&work_root).unwrap();
     let store = FactoryStore::open(cfg_dir.join("state.db")).unwrap();
+    let mux = Arc::new(DummyMux::new());
     let state = AppState::new_with_pr_plugin(
         store,
         Arc::new(LocalTransport::new(NodeId::local())),
-        Arc::new(DummyMux),
+        mux.clone(),
         Arc::new(PiHarnessAdapter::new()),
         work_root.clone(),
         false,
@@ -120,7 +147,7 @@ fn build_test_app(tmp: &Path) -> (Arc<AppState>, axum::Router, std::path::PathBu
     state.configure_local_config_dir(cfg_dir).unwrap();
     state.ensure_live_defaults().unwrap();
     let router = build_app(state.clone());
-    (state, router, work_root)
+    (state, router, work_root, mux)
 }
 
 #[tokio::test]
@@ -132,7 +159,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
     ));
     let repo_dir = tmp.join("repo-app");
     let head_sha = init_git_repo(&repo_dir);
-    let (state, app, work_root) = build_test_app(&tmp);
+    let (state, app, work_root, mux) = build_test_app(&tmp);
     let now = chrono::Utc::now().timestamp_millis();
 
     let run_id = "run-ab-1".to_string();
@@ -437,6 +464,13 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
         store
             .update_run_status(&run_id, RunStatus::Running, Some("push_pr"), now + 100)
             .unwrap();
+        // Pass 1 P1 #2 & Pass 2 P1 #1: Prove THROUGH THE WATCHER (`reconcile_stage_dir` with
+        // `BlockStatus::Missing`) that a superseded STILL-RUNNING parent attempt with a mux_handle
+        // retires cleanly to `Aborted` (releasing node capacity!) while Run/Change stay `Running`!
+        mux.exited_blocks
+            .lock()
+            .unwrap()
+            .insert("blk-superseded-dead".into());
         store
             .upsert_stage_attempt(&StageAttempt {
                 id: "att-superseded-running".into(),
@@ -451,7 +485,14 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 harness_id: Some("pi-plain".into()),
                 node_id: Some(NodeId::local()),
                 status: StageAttemptStatus::Running,
-                mux_handle: None,
+                mux_handle: Some(MuxHandle {
+                    node_id: NodeId::local(),
+                    mux_kind: MuxKind::Rex,
+                    session_id: "sess-sup".into(),
+                    session_label: "lbl-sup".into(),
+                    window_id: "win-sup".into(),
+                    block_id: "blk-superseded-dead".into(),
+                }),
                 last_event_offset: 0,
                 verdict: None,
                 outcome_transition: None,
@@ -462,6 +503,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 ended_at_ms: None,
             })
             .unwrap();
+        std::fs::create_dir_all(work_root.join("stages/att-superseded-running")).unwrap();
         store
             .upsert_stage_attempt(&StageAttempt {
                 id: "att-new-queued".into(),
@@ -488,14 +530,20 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             })
             .unwrap();
 
-        // Fire `mark_attempt_process_exited_atomic` on BOTH `att-poisoned-1` (already ended) AND
-        // `att-superseded-running` (superseded while still Running)!
+        // Fire `mark_attempt_process_exited_atomic` on already-ended `att-poisoned-1`
         store
             .mark_attempt_process_exited_atomic(&run_id, "att-poisoned-1", now + 250)
             .unwrap();
-        store
-            .mark_attempt_process_exited_atomic(&run_id, "att-superseded-running", now + 260)
-            .unwrap();
+    }
+
+    // Exercise the REAL watcher path (`watcher::reconcile_stage_dir` seeing `BlockStatus::Missing`)
+    // on superseded `att-superseded-running`!
+    factory_daemon::watcher::reconcile_stage_dir(&state, "att-superseded-running", true)
+        .await
+        .unwrap();
+
+    {
+        let store = state.store.lock().unwrap();
         let run_after = store
             .list_runs()
             .unwrap()
@@ -505,7 +553,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
         assert_eq!(
             run_after.status,
             RunStatus::Running,
-            "Item #12: stale attempt exit MUST NOT clobber Run status back to NeedsIntervention!"
+            "Item #12: stale attempt exit through watcher MUST NOT clobber Run status back to NeedsIntervention!"
         );
         let sup_after = store
             .list_stage_attempts(Some(&run_id))
@@ -516,7 +564,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
         assert_eq!(
             sup_after.status,
             StageAttemptStatus::Aborted,
-            "Pass 1 P1 #2: dead superseded Running attempt MUST retire to Aborted to release capacity"
+            "Pass 2 P1 #1: watcher MUST retire dead superseded Running attempt to Aborted to release capacity!"
         );
         let ch_after = store
             .list_changes(Some(&run_id), Some(&plan_id))

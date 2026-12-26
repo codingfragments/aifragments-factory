@@ -72,7 +72,8 @@
 					</button>
 				</div>
 
-				{#each items as item (item.repoSlug + ':' + item.branch)}
+				{#each items as item (`${item.repoSlug}:${item.branch}:${item.worktreePath}`)}
+					{@const itemKey = `${item.repoSlug}:${item.branch}:${item.worktreePath}`}
 					<div class="rounded-md border border-ctp-surface0 bg-ctp-mantle p-2.5 space-y-2">
 						<div class="flex flex-wrap items-center justify-between gap-1.5">
 							<span class="font-mono text-[11px] font-semibold text-ctp-lavender">
@@ -89,10 +90,10 @@
 								</span>
 								<button
 									type="button"
-									onclick={() => void copyText(`${item.repoSlug}:iso`, item.isolatedCheckoutCmd)}
+									onclick={() => void copyText(`${itemKey}:iso`, item.isolatedCheckoutCmd)}
 									class="rounded border border-ctp-teal/50 bg-ctp-teal/15 hover:bg-ctp-teal/25 px-2 py-0.5 text-[10px] font-medium text-ctp-teal cursor-pointer"
 								>
-									{copiedKey === `${item.repoSlug}:iso` ? '✓ Copied' : 'Copy'}
+									{copiedKey === `${itemKey}:iso` ? '✓ Copied' : 'Copy'}
 								</button>
 							</div>
 							<pre class="overflow-x-auto rounded bg-ctp-crust/80 px-2 py-1.5 font-mono text-[10.5px] text-ctp-text">{item.isolatedCheckoutCmd}</pre>
@@ -100,10 +101,10 @@
 								<span class="truncate font-mono">Cleanup: {item.cleanupIsolatedCmd}</span>
 								<button
 									type="button"
-									onclick={() => void copyText(`${item.repoSlug}:clean`, item.cleanupIsolatedCmd)}
+									onclick={() => void copyText(`${itemKey}:clean`, item.cleanupIsolatedCmd)}
 									class="shrink-0 hover:text-ctp-text cursor-pointer"
 								>
-									{copiedKey === `${item.repoSlug}:clean` ? '✓' : 'Copy cleanup'}
+									{copiedKey === `${itemKey}:clean` ? '✓' : 'Copy cleanup'}
 								</button>
 							</div>
 						</div>
@@ -112,20 +113,20 @@
 						<div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-ctp-surface0/70">
 							<button
 								type="button"
-								onclick={() => void copyText(`${item.repoSlug}:cd`, item.directCdCmd)}
+								onclick={() => void copyText(`${itemKey}:cd`, item.directCdCmd)}
 								title={item.directCdCmd}
 								class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10.5px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 							>
-								{copiedKey === `${item.repoSlug}:cd` ? '✓ Copied cd' : 'Copy direct worktree cd'}
+								{copiedKey === `${itemKey}:cd` ? '✓ Copied cd' : 'Copy direct worktree cd'}
 							</button>
 							{#if item.remoteCloneCmd}
 								<button
 									type="button"
-									onclick={() => void copyText(`${item.repoSlug}:clone`, item.remoteCloneCmd!)}
+									onclick={() => void copyText(`${itemKey}:clone`, item.remoteCloneCmd!)}
 									title={item.remoteCloneCmd}
 									class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10.5px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 								>
-									{copiedKey === `${item.repoSlug}:clone` ? '✓ Copied clone' : 'Copy remote git clone'}
+									{copiedKey === `${itemKey}:clone` ? '✓ Copied clone' : 'Copy remote git clone'}
 								</button>
 							{/if}
 						</div>
