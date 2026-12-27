@@ -1468,8 +1468,7 @@ impl AppState {
         validate_safe_id(attempt_id, "attempt_id")?;
         validate_safe_id(gate_id, "gate_id")?;
         Ok(self
-            .stages_root()
-            .join(attempt_id)
+            .stage_dir(attempt_id)?
             .join("gates")
             .join(format!("{gate_id}.res.json")))
     }

@@ -2512,6 +2512,9 @@ export class FactoryMissionStore {
 			if (payload.strict_arch_blocking !== undefined) {
 				cur.strict_arch_blocking = payload.strict_arch_blocking;
 			}
+			if (payload.pr_auto_reply !== undefined) {
+				cur.pr_auto_reply = payload.pr_auto_reply;
+			}
 			if (payload.default_harness_id !== undefined) {
 				cur.default_harness_id = payload.default_harness_id;
 			}

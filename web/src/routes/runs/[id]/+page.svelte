@@ -282,15 +282,24 @@
 	let gateSteeringNote = $state<Record<string, string>>({});
 	let pollingRunPrs = $state(false);
 
-	const selectedAttemptPrFeedback = $derived(
-		run
-			? extractRunPrFeedbackEvents(
-					missionStore.snapshot,
-					run.id,
-					selectedSessionAttempt?.change_id ?? null
-				)
-			: []
-	);
+	const selectedAttemptPrFeedback = $derived.by(() => {
+		if (!run || !selectedSessionAttempt) return [];
+		const waits = (missionStore.snapshot.external_waits ?? []).filter((w) => w.run_id === run.id);
+		// Attribute feedback strictly to the originating wait that spawned this remediation attempt
+		// (or to this wait attempt itself), preventing earlier cycles from bleeding into later attempts!
+		const originatingWait =
+			selectedSessionAttempt.stage_kind === 'wait'
+				? waits.find((w) => w.attempt_id === selectedSessionAttempt.id)
+				: selectedSessionAttempt.parent_attempt_id
+					? waits.find((w) => w.attempt_id === selectedSessionAttempt.parent_attempt_id)
+					: undefined;
+		return extractRunPrFeedbackEvents(
+			missionStore.snapshot,
+			run.id,
+			selectedSessionAttempt.change_id ?? null,
+			originatingWait?.id ?? null
+		);
+	});
 
 	const hasPollableRunPr = $derived(
 		Boolean(

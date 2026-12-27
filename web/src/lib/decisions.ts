@@ -62,7 +62,8 @@ export interface ParsedPrFeedbackEvent {
 export function extractRunPrFeedbackEvents(
 	snapshot: FactorySnapshot,
 	runId: string,
-	changeId?: string | null
+	changeId?: string | null,
+	waitId?: string | null
 ): ParsedPrFeedbackEvent[] {
 	const runPrs = (snapshot.change_repo_prs ?? []).filter(
 		(pr) => pr.run_id === runId && (!changeId || pr.change_id === changeId)
@@ -75,22 +76,36 @@ export function extractRunPrFeedbackEvents(
 	);
 	const out: ParsedPrFeedbackEvent[] = [];
 	for (const row of snapshot.external_events ?? []) {
-		if (row.event_type !== 'pr_review_comment' && row.event_type !== 'pr_changes_requested') {
+		// Accept BOTH canonical ledger `event_type` (`review_comment` / `changes_requested` persisted
+		// by `sensor.rs` via `ExternalEvent::transition_key()`) AND payload-style discriminators!
+		const isFeedbackLedgerType =
+			row.event_type === 'review_comment' ||
+			row.event_type === 'changes_requested' ||
+			row.event_type === 'pr_review_comment' ||
+			row.event_type === 'pr_changes_requested';
+		if (!isFeedbackLedgerType) {
 			continue;
 		}
 		if (!prKeys.has(`${row.repo_id}#${row.pr_number}`)) continue;
+		if (waitId && row.consumed_by_wait_id !== waitId) continue;
 		try {
 			const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
 			const evChangeId = typeof parsed.change_id === 'string' ? parsed.change_id : '';
 			if (changeId && evChangeId && evChangeId !== changeId) continue;
 			const rawUrl = typeof parsed.comment_url === 'string' ? parsed.comment_url.trim() : '';
 			const safeUrl = rawUrl.startsWith('https://') ? rawUrl : null;
+			const canonicalType: 'pr_review_comment' | 'pr_changes_requested' =
+				parsed.type === 'pr_changes_requested' ||
+				row.event_type === 'changes_requested' ||
+				row.event_type === 'pr_changes_requested'
+					? 'pr_changes_requested'
+					: 'pr_review_comment';
 			out.push({
 				id: row.id,
 				changeId: evChangeId,
 				repoId: row.repo_id,
 				prNumber: row.pr_number,
-				eventType: row.event_type,
+				eventType: canonicalType,
 				author: typeof parsed.author === 'string' ? parsed.author : 'reviewer',
 				body: typeof parsed.body === 'string' ? parsed.body : '',
 				path: typeof parsed.path === 'string' ? parsed.path : null,

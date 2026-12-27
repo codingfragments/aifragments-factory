@@ -720,7 +720,7 @@ pub enum PrCommand {
         #[arg(long)]
         subject: Option<String>,
         /// Optional custom commit message body (`--body`, Phase D2 #16).
-        #[arg(long)]
+        #[arg(long = "body", alias = "message")]
         message: Option<String>,
     },
     /// Manually hide (or `--unhide`) a PR record from the default `/prs` view (Phase D2 #10).

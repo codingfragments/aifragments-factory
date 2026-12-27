@@ -336,6 +336,16 @@ async fn phase_d2_node_and_node_group_work_root_inheritance_conflict_rejection_a
         store.upsert_node(&n).unwrap();
     }
 
+    // 3b. Invalid relative / tilde / traversal node path MUST return 400 Bad Request (not 500)!
+    let (st, _) = json_req(
+        &app,
+        "PUT",
+        "/api/nodes/local/paths",
+        Some(serde_json::json!({ "work_root": "../relative/bad" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
     // 4. Start a Run -> `run.pinned_work_root` pins `node_override_wr`!
     {
         let store = state.store.lock().unwrap();
@@ -427,6 +437,50 @@ async fn phase_d2_node_and_node_group_work_root_inheritance_conflict_rejection_a
         run_after.pinned_work_root.as_deref(),
         Some(node_override_wr.as_str()),
         "existing Run pinned_work_root must NOT mutate when node paths change"
+    );
+
+    // 5. Verify daemon `stage_dir`, `gate_response_path`, and watcher `reconcile_stage_dir`
+    // read/write under the pinned `node_override_wr` EVEN AFTER node config changed back!
+    let att_id = started.initial_attempt.id.clone();
+    let expected_stage_dir = std::path::PathBuf::from(&node_override_wr)
+        .join("stages")
+        .join(&att_id);
+    assert_eq!(state.stage_dir(&att_id).unwrap(), expected_stage_dir);
+    assert_eq!(
+        state.gate_response_path(&att_id, "gate-test").unwrap(),
+        expected_stage_dir.join("gates").join("gate-test.res.json")
+    );
+    std::fs::create_dir_all(&expected_stage_dir).unwrap();
+    let takeover_ev = serde_json::to_string(&HarnessEvent::HumanTakeoverStarted {
+        ts_ms: now + 2000,
+        trigger: "operator typed in pane".into(),
+    })
+    .unwrap();
+    std::fs::write(
+        expected_stage_dir.join("events.jsonl"),
+        format!("{takeover_ev}\n"),
+    )
+    .unwrap();
+    let ingested = factory_daemon::watcher::reconcile_stage_dir(&state, &att_id, false)
+        .await
+        .expect("reconcile_stage_dir must read from pinned work_root");
+    assert_eq!(
+        ingested, 1,
+        "watcher must ingest events.jsonl from pinned work_root"
+    );
+    let run_paused = state
+        .store
+        .lock()
+        .unwrap()
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == started.run.id)
+        .unwrap();
+    assert_eq!(
+        run_paused.status,
+        RunStatus::PausedForTakeover,
+        "takeover event in pinned work_root must pause the run"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1007,7 +1061,8 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
         );
     }
 
-    // 4. Verify `pr_auto_reply` toggle persists via `PUT /api/projects/{id}`:
+    // 4. Verify `pr_auto_reply` opt-out PERSISTS to SQLite (`GET /api/state`) AND suppresses
+    // `pr.comment` auto-replies on subsequent PR feedback transitions!
     let (st, proj_resp) = json_req(
         &app,
         "PUT",
@@ -1017,6 +1072,19 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(proj_resp["project"]["pr_auto_reply"], false);
+
+    let (st, state_after) = json_req(&app, "GET", "/api/state", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let persisted_proj = state_after["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proj_id)
+        .unwrap();
+    assert_eq!(
+        persisted_proj["pr_auto_reply"], false,
+        "pr_auto_reply=false MUST persist in SQLite and appear in fresh GET /api/state"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

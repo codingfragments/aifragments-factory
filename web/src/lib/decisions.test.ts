@@ -301,7 +301,7 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		expect(okRes).toEqual({ state: 'ready', text: 'Build todo app', cacheable: true });
 	});
 
-	it('surfaces external PR review comments with clickable comment_url in Decision Trail (Phase D2 #9)', () => {
+	it('surfaces real canonical ledger PR review comments & changes_requested with clickable comment_url (Phase D2 #9)', () => {
 		const snap = createStaticDemoSnapshot();
 		const runId = 'run-atlas-stacked-v2';
 		snap.external_events = [
@@ -311,9 +311,11 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 				repo_id: 'repo-atlas-sdk',
 				pr_number: 102,
 				external_event_id: 'inline_comment:77',
-				event_type: 'pr_review_comment',
+				// Canonical ledger value written by `sensor.rs` (`ExternalEvent::transition_key()`)!
+				event_type: 'review_comment',
 				head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
 				payload_json: JSON.stringify({
+					type: 'pr_review_comment',
 					change_id: 'ch-gw-v2-sdk',
 					author: 'alice',
 					body: 'Check retry jitter bounds',
@@ -323,7 +325,26 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 					ts_ms: 1700000000000
 				}),
 				observed_at_ms: 1700000000000,
-				consumed_by_wait_id: null
+				consumed_by_wait_id: 'wait-cycle-1'
+			},
+			{
+				id: 'ev-2',
+				provider: 'github',
+				repo_id: 'repo-atlas-sdk',
+				pr_number: 102,
+				external_event_id: 'review:88',
+				event_type: 'changes_requested',
+				head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				payload_json: JSON.stringify({
+					type: 'pr_changes_requested',
+					change_id: 'ch-gw-v2-sdk',
+					author: 'bob',
+					body: 'Add timeout test',
+					comment_url: 'https://github.com/atlas-commerce/sdk/pull/102#pullrequestreview-88',
+					ts_ms: 1700000005000
+				}),
+				observed_at_ms: 1700000005000,
+				consumed_by_wait_id: 'wait-cycle-2'
 			}
 		];
 		const trail = buildDecisionTrail({
@@ -332,13 +353,17 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 			selectedAttemptId: null,
 			includeParents: true
 		});
-		const prItem = trail.find((i) => i.kind === 'pr_feedback');
-		expect(prItem).toBeDefined();
-		expect(prItem?.headline).toContain('PR #102');
-		expect(prItem?.headline).toContain('@alice');
-		expect(prItem?.headline).toContain('src/client.ts:44');
-		expect(prItem?.externalUrl).toBe(
+		const prItems = trail.filter((i) => i.kind === 'pr_feedback');
+		expect(prItems).toHaveLength(2);
+		expect(prItems[0].headline).toContain('PR #102');
+		expect(prItems[0].headline).toContain('@alice');
+		expect(prItems[0].headline).toContain('src/client.ts:44');
+		expect(prItems[0].externalUrl).toBe(
 			'https://github.com/atlas-commerce/sdk/pull/102#discussion_r77'
+		);
+		expect(prItems[1].kindLabel).toBe('PR Changes Requested');
+		expect(prItems[1].externalUrl).toBe(
+			'https://github.com/atlas-commerce/sdk/pull/102#pullrequestreview-88'
 		);
 	});
 });

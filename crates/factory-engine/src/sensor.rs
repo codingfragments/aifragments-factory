@@ -22,6 +22,13 @@ use crate::v2_runtime::{
 use crate::workflow_v2::{is_legacy_v1_yaml, parse_and_validate_workflow_v2};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackAckTarget {
+    pub repo_id: String,
+    pub pr_number: u32,
+    pub authors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SensorEvaluationOutcome {
     StaleWaitRejected {
         reason: String,
@@ -40,6 +47,7 @@ pub enum SensorEvaluationOutcome {
     TransitionTriggered {
         transition_key: String,
         coalesced_comments: usize,
+        feedback_targets: Vec<FeedbackAckTarget>,
     },
 }
 
@@ -236,103 +244,39 @@ pub async fn poll_and_evaluate_external_wait_on_node(
     )?;
 
     // Phase D2 #11: Vendor-neutral `pr.comment` auto-reply Ack on pickup!
-    // Fires ONLY when `commit_external_wait_evaluation_atomic` actually committed a fresh
-    // `review_comment` or `changes_requested` transition (never on duplicate polls!), and records
-    // `control/pending_pr_feedback_reply/{repo_id}` so `push_pr` posts the follow-up commit reply.
+    // Uses ONLY the exact deduplicated, validated `feedback_targets` that actually triggered this
+    // committed wait transition (including deferred ledger events replayed after handback, never
+    // re-acking historical comments on sibling repos; pending reply obligations were already
+    // persisted atomically inside `commit_external_wait_evaluation_with_extras_atomic`!).
     if let SensorEvaluationOutcome::TransitionTriggered {
-        ref transition_key, ..
+        ref feedback_targets,
+        ..
     } = outcome
-        && matches!(
-            transition_key.as_str(),
-            "review_comment" | "changes_requested"
-        )
     {
-        let pr_auto_reply = store
-            .lock()
-            .ok()
-            .and_then(|s| {
-                let run_rec = s.list_runs().ok()?.into_iter().find(|r| r.id == run_id)?;
-                let req_rec = s
-                    .list_requirements()
-                    .ok()?
-                    .into_iter()
-                    .find(|rq| rq.id == run_rec.requirement_id)?;
-                let proj = s
-                    .list_projects()
-                    .ok()?
-                    .into_iter()
-                    .find(|p| p.id == req_rec.project_id)?;
-                Some(proj.pr_auto_reply)
-            })
-            .unwrap_or(true);
-
-        if pr_auto_reply {
-            for (pr_id, resp) in &poll_results {
-                let mut authors: Vec<String> = Vec::new();
-                for ev in &resp.events {
-                    match ev {
-                        ExternalEvent::PrReviewComment { author, .. }
-                        | ExternalEvent::PrChangesRequested { author, .. } => {
-                            let clean = author.trim();
-                            if !clean.is_empty() && !authors.iter().any(|a| a == clean) {
-                                authors.push(clean.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if authors.is_empty() {
-                    continue;
-                }
-                let Some(pr) = repo_prs.iter().find(|p| &p.id == pr_id) else {
-                    continue;
-                };
-                let Some(pr_number) = pr.pr_number else {
-                    continue;
-                };
-                if let Ok(s) = store.lock() {
-                    let payload = serde_json::json!({
-                        "pr_number": pr_number,
-                        "repo_id": pr.repo_id,
-                        "authors": authors,
-                        "transition_key": transition_key,
+        for target in feedback_targets {
+            if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
+                &change,
+                &target.repo_id,
+                repos_by_id.get(&target.repo_id),
+                is_local_node,
+            ) {
+                let who = target
+                    .authors
+                    .iter()
+                    .map(|a| format!("@{a}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let body = format!(
+                    "Factory picked up PR review feedback from {who} and started remediation (run `{run_id}`).\n\n<!-- factory:bot-reply -->"
+                );
+                let _ = plugin
+                    .post_pr_comment(&factory_plugins::PrCommentRequest {
+                        repo_path,
+                        pr_number: target.pr_number,
+                        body,
+                        config: sensor_cfg.clone(),
                     })
-                    .to_string();
-                    let _ = s.upsert_task_memory_entry(&TaskMemoryEntry {
-                        id: format!("tm-prrep-{}", Uuid::new_v4().simple()),
-                        run_id: run_id.to_string(),
-                        change_id: Some(change.id.clone()),
-                        scope_kind: TaskMemoryScopeKind::Change,
-                        mem_key: format!("control/pending_pr_feedback_reply/{}", pr.repo_id),
-                        revision: 1,
-                        content_sha256: sha256_hex(payload.as_bytes()),
-                        content: payload,
-                        updated_at_ms: now_ms,
-                    });
-                }
-                if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
-                    &change,
-                    &pr.repo_id,
-                    repos_by_id.get(&pr.repo_id),
-                    is_local_node,
-                ) {
-                    let who = authors
-                        .iter()
-                        .map(|a| format!("@{a}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let body = format!(
-                        "Factory picked up PR review feedback from {who} and started remediation (run `{run_id}`).\n\n<!-- factory:bot-reply -->"
-                    );
-                    let _ = plugin
-                        .post_pr_comment(&factory_plugins::PrCommentRequest {
-                            repo_path,
-                            pr_number,
-                            body,
-                            config: sensor_cfg.clone(),
-                        })
-                        .await;
-                }
+                    .await;
             }
         }
     }
@@ -1290,8 +1234,97 @@ pub fn evaluate_poll_batch_in_store_on_node(
         None
     };
 
-    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control commit!
-    s.commit_external_wait_evaluation_atomic(
+    // Phase D2 #11: Derive exact deduplicated PR feedback auto-reply targets & durable pending
+    // push-reply obligations STRICTLY from the validated `actionable` feedback consumed by THIS wait!
+    let mut feedback_targets: Vec<FeedbackAckTarget> = Vec::new();
+    let mut pending_feedback_reply_entries: Vec<TaskMemoryEntry> = Vec::new();
+    if matches!(transition_key, "review_comment" | "changes_requested") {
+        let pr_auto_reply = s
+            .list_requirements()
+            .ok()
+            .and_then(|reqs| {
+                let req = reqs.into_iter().find(|rq| rq.id == run.requirement_id)?;
+                s.list_projects()
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.id == req.project_id)
+                    .map(|p| p.pr_auto_reply)
+            })
+            .unwrap_or(true);
+        if pr_auto_reply {
+            let mut by_repo_pr: BTreeMap<(String, u32), (Vec<String>, Option<String>)> =
+                BTreeMap::new();
+            for (_, ev) in &actionable {
+                match ev {
+                    ExternalEvent::PrReviewComment {
+                        repo_id,
+                        pr_number,
+                        head_sha,
+                        author,
+                        ..
+                    }
+                    | ExternalEvent::PrChangesRequested {
+                        repo_id,
+                        pr_number,
+                        head_sha,
+                        author,
+                        ..
+                    } => {
+                        let clean_author = author.trim();
+                        if clean_author.is_empty() {
+                            continue;
+                        }
+                        let entry = by_repo_pr
+                            .entry((repo_id.clone(), *pr_number))
+                            .or_insert_with(|| {
+                                let clean_sha = head_sha.trim();
+                                (
+                                    Vec::new(),
+                                    if clean_sha.is_empty() {
+                                        None
+                                    } else {
+                                        Some(clean_sha.to_string())
+                                    },
+                                )
+                            });
+                        if !entry.0.iter().any(|a| a == clean_author) {
+                            entry.0.push(clean_author.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for ((repo_id, pr_number), (authors, trigger_head_sha)) in by_repo_pr {
+                let payload = serde_json::json!({
+                    "pr_number": pr_number,
+                    "repo_id": repo_id,
+                    "trigger_head_sha": trigger_head_sha,
+                    "authors": authors,
+                    "transition_key": transition_key,
+                })
+                .to_string();
+                pending_feedback_reply_entries.push(TaskMemoryEntry {
+                    id: format!("tm-prrep-{}", Uuid::new_v4().simple()),
+                    run_id: run_id.to_string(),
+                    change_id: Some(change_id.to_string()),
+                    scope_kind: TaskMemoryScopeKind::Change,
+                    mem_key: format!("control/pending_pr_feedback_reply/{repo_id}"),
+                    revision: 1,
+                    content_sha256: sha256_hex(payload.as_bytes()),
+                    content: payload,
+                    updated_at_ms: now_ms,
+                });
+                feedback_targets.push(FeedbackAckTarget {
+                    repo_id,
+                    pr_number,
+                    authors,
+                });
+            }
+        }
+    }
+
+    // Single atomic `BEGIN IMMEDIATE` compare-and-consume + durable successor/control/reply commit!
+    s.commit_external_wait_evaluation_with_extras_atomic(
         run_id,
         wait_id,
         attempt_id,
@@ -1301,6 +1334,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
         &consumed_ledger_ids,
         review_tm.as_ref(),
         pending_control_entry.as_ref(),
+        &pending_feedback_reply_entries,
         Some(transition_key),
         successor_attempt.as_ref(),
         successor_gate.as_ref(),
@@ -1313,6 +1347,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
     Ok(SensorEvaluationOutcome::TransitionTriggered {
         transition_key: transition_key.to_string(),
         coalesced_comments,
+        feedback_targets,
     })
 }
 

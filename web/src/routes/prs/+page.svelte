@@ -78,6 +78,22 @@
 		}
 	}
 
+	// P1 #8 & Phase D2 P1 #10: Single helper resetting ALL merge draft fields so custom commit
+	// title/message can NEVER leak from PR A to PR B across switch/cancel/SSE invalidation!
+	function resetMergeConfirmation() {
+		confirmingMerge = null;
+		mergeModeOverride = '';
+		mergeCommitTitle = '';
+		mergeCommitMessage = '';
+	}
+
+	function openMergeConfirmation(pinned: PinnedMergeConfirmation) {
+		confirmingMerge = pinned;
+		mergeModeOverride = '';
+		mergeCommitTitle = '';
+		mergeCommitMessage = '';
+	}
+
 	// SSE-safe guard: automatically invalidate an open merge confirmation if the PR becomes
 	// ineligible OR its expected head / base branch changes (P1 #8)!
 	$effect(() => {
@@ -85,8 +101,7 @@
 		if (!cur) return;
 		const row = allRows.find((r) => r.pr.id === cur.prId);
 		if (!isConfirmingMergeStillValid(cur, row, missionStore.canMutate)) {
-			confirmingMerge = null;
-			mergeModeOverride = '';
+			resetMergeConfirmation();
 		}
 	});
 
@@ -163,8 +178,7 @@
 		const currentRow = allRows.find((r) => r.pr.id === prId);
 		if (!isConfirmingMergeStillValid(pinned, currentRow, missionStore.canMutate)) {
 			if (confirmingMerge?.prId === prId) {
-				confirmingMerge = null;
-				mergeModeOverride = '';
+				resetMergeConfirmation();
 			}
 			return;
 		}
@@ -181,10 +195,7 @@
 			const res = await missionStore.mergePr(prId, targetSha, mode, title, msg);
 			if (res.ok) {
 				if (confirmingMerge?.prId === prId && confirmingMerge.expectedHeadSha === targetSha) {
-					confirmingMerge = null;
-					mergeModeOverride = '';
-					mergeCommitTitle = '';
-					mergeCommitMessage = '';
+					resetMergeConfirmation();
 				}
 			} else {
 				mergeErrorByPr = { ...mergeErrorByPr, [prId]: res.error };
@@ -329,12 +340,11 @@
 										type="button"
 										disabled={!missionStore.canMutate || !prPluginActive || mergingPrIds.has(nextRow.pr.id)}
 										onclick={() => {
-											confirmingMerge = {
+											openMergeConfirmation({
 												prId: nextRow.pr.id,
 												expectedHeadSha: nextRow.mergeHeadSha!,
 												baseBranch: nextRow.pr.base_branch
-											};
-											mergeModeOverride = '';
+											});
 										}}
 										class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 									>
@@ -731,15 +741,14 @@
 													`Head-SHA-pinned Active Merge (${row.mergeHeadSha?.slice(0, 8)})`}
 												onclick={() => {
 													if (isConfirmingThis) {
-														confirmingMerge = null;
+														resetMergeConfirmation();
 													} else if (row.mergeHeadSha) {
-														confirmingMerge = {
+														openMergeConfirmation({
 															prId: row.pr.id,
 															expectedHeadSha: row.mergeHeadSha,
 															baseBranch: row.pr.base_branch
-														};
+														});
 													}
-													mergeModeOverride = '';
 												}}
 												class="rounded-md px-2.5 py-1 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed {row.canActiveMerge
 													? 'bg-ctp-green/85 hover:bg-ctp-green text-ctp-crust'

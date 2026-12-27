@@ -739,6 +739,7 @@ changes:
         SensorEvaluationOutcome::TransitionTriggered {
             transition_key: "ci_failed".into(),
             coalesced_comments: 0,
+            feedback_targets: Vec::new(),
         }
     );
     assert_eq!(
@@ -865,13 +866,14 @@ changes:
         142,
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         res_comment,
         SensorEvaluationOutcome::TransitionTriggered {
-            transition_key: "review_comment".into(),
+            ref transition_key,
             coalesced_comments: 1,
-        }
-    );
+            ..
+        } if transition_key == "review_comment"
+    ));
     // Verify `repo-atlas-sdk` STAYED Merged (never rolled back!)
     {
         let prs = store

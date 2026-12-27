@@ -486,9 +486,33 @@ async fn post_launch_stage(
     let attempt_id = format!("att-{short_id}-1");
     let session_id = format!("pi-{short_id}");
 
+    let effective_manual_work_root: std::path::PathBuf = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let default_wr = state.work_root.to_string_lossy().into_owned();
+        let maybe_local = store
+            .list_nodes()?
+            .into_iter()
+            .find(|n| n.id == NodeId::local());
+        let groups = store.list_node_groups()?;
+        let eff_str = match maybe_local {
+            Some(ref n) => resolve_effective_node_paths(n, &groups, &default_wr)
+                .map(|e| e.work_root)
+                .unwrap_or(default_wr),
+            None => default_wr,
+        };
+        if let Some(rest) = eff_str.trim().strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            std::path::PathBuf::from(home).join(rest)
+        } else {
+            std::path::PathBuf::from(eff_str)
+        }
+    };
     let workspace = RequirementWorkspace::new(
-        state
-            .work_root
+        effective_manual_work_root
             .join("workspaces")
             .join(&project_slug)
             .join(&req_id)
@@ -631,7 +655,7 @@ async fn post_launch_stage(
         harness_id: resolved_harness_profile.id.clone(),
         node_id: NodeId::local(),
         node_group_id: None,
-        pinned_work_root: None,
+        pinned_work_root: Some(effective_manual_work_root.to_string_lossy().into_owned()),
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         intervention_reason: None,
@@ -726,7 +750,9 @@ async fn post_launch_stage(
     // Resolve Pi trust from persisted project policy unless explicitly requested for a new project.
     let effective_trust = resolved_project.trust_project_pi;
     let stage_dir = state.stage_dir(&attempt_id)?;
-    let bundle_dir = state.work_root.join("bundles").join("m0-default");
+    let bundle_dir = effective_manual_work_root
+        .join("bundles")
+        .join("m0-default");
 
     let launch_cfg = StageLaunchConfig {
         stage_run_id: attempt_id.clone(),
@@ -1158,7 +1184,11 @@ async fn get_stage_session_transcript(
         (attempt, skills)
     };
 
-    let stages_root = state.stages_root();
+    let stage_dir = state.stage_dir(&attempt.id)?;
+    let stages_root = stage_dir
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| state.stages_root());
     let att_id_for_fallback = attempt.id.clone();
     let store_ref = &state.store;
     let resp = crate::session_parser::load_stage_session_transcript(
@@ -1261,11 +1291,11 @@ async fn get_stage_terminal(
         }
     }
 
-    // Fallback to archived `<stages_root>/<attempt_id>/terminal.ansi` strictly anchored at `stages_root`.
-    let rel_archive = format!("{}/terminal.ansi", attempt.id);
+    // Fallback to archived `<pinned_work_root>/stages/<attempt_id>/terminal.ansi`.
+    let stage_dir = state.stage_dir(&attempt.id)?;
     if let Ok(Some((bytes, _))) = state
         .transport
-        .read_bounded_contained_file(&state.stages_root(), &rel_archive, MAX_TERMINAL_READ_BYTES)
+        .read_bounded_contained_file(&stage_dir, "terminal.ansi", MAX_TERMINAL_READ_BYTES)
         .await
     {
         return Ok(Json(StageTerminalResponse {
@@ -5814,13 +5844,29 @@ async fn put_node_paths(
     validate_safe_id(&node_id, "node_id")?;
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
 
+    // Validate operator-supplied paths up front so invalid paths return 400 Bad Request (not 500)!
+    let validated_work_root = match req.work_root {
+        Some(opt) => Some(
+            normalize_optional_node_path(opt, "node.work_root").map_err(ApiError::BadRequest)?,
+        ),
+        None => None,
+    };
+    let validated_projects_root = match req.projects_root {
+        Some(opt) => Some(
+            normalize_optional_node_path(opt, "node.projects_root")
+                .map_err(ApiError::BadRequest)?,
+        ),
+        None => None,
+    };
+
     let default_wr = state.work_root.to_string_lossy().into_owned();
     let (updated, effective_paths) = {
         let store = state
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let node = store.update_node_paths(&node_id, req.work_root, req.projects_root)?;
+        let node =
+            store.update_node_paths(&node_id, validated_work_root, validated_projects_root)?;
         let groups = store.list_node_groups()?;
         let eff = resolve_effective_node_paths(&node, &groups, &default_wr)
             .map_err(ApiError::Conflict)?;
@@ -7693,18 +7739,24 @@ async fn post_poll_prs(
             }
         }
 
-        // Phase D2 #10: Include ALL open PRs (even from cancelled runs or superseded plans!)
-        // so externally closed/merged PRs sync cleanly instead of staying stuck as `Open`.
-        // Non-active/cancelled runs stay strictly read-only metadata sync (no transitions/auto-merge).
+        // Phase D2 #10: Include ALL open PRs PLUS locally superseded numbered PRs (which local
+        // plan supersession marked `ClosedWithoutMerge` without provider confirmation) so live
+        // remote state syncs truthfully without triggering transitions on non-active/cancelled runs.
+        let superseded_plan_ids: std::collections::BTreeSet<String> = plans
+            .iter()
+            .filter(|p| p.status == PlanStatus::Superseded)
+            .map(|p| p.id.clone())
+            .collect();
         let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for pr in all_prs {
-            if pr.pr_number.is_none()
-                || matches!(
-                    pr.state,
-                    ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
-                )
-            {
+            if pr.pr_number.is_none() || pr.state == ChangePrState::Merged {
+                continue;
+            }
+            let is_locally_superseded_unconfirmed = pr.state == ChangePrState::ClosedWithoutMerge
+                && pr.merge_commit_sha.is_none()
+                && superseded_plan_ids.contains(&pr.plan_id);
+            if pr.state == ChangePrState::ClosedWithoutMerge && !is_locally_superseded_unconfirmed {
                 continue;
             }
             let _ = &active_plan_by_run;
@@ -7917,6 +7969,18 @@ async fn post_hide_pr(
 ) -> ApiResult<Json<HidePrResponse>> {
     validate_safe_id(&pr_id, "pr_id")?;
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let run_id = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .get_change_repo_pr(&pr_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("PR `{pr_id}`")))?
+            .run_id
+    };
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let hidden_at = if req.hidden { Some(now_ms) } else { None };
     let pr = {

@@ -446,7 +446,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 ### 3.15 Configurable Node / Node-Group Work Paths & PR Feedback Lifecycle (Phase D2)
 - **3-Tier Node & Node-Group Local Work Path Configuration (`work_root` / `projects_root`):**
   - Configure where worktrees, managed bare mirrors (`<work_root>/mirrors/<project>/<repo>.git` when no project-level `local_path` is set), stage bundles (`<work_root>/stages/`), and scratch dirs live using **Hub → Nodes → Configure Paths…**, **Hub → Nodes → Node Groups**, or `factory node paths <node_id> --work-root <path> --projects-root <path>`.
-  - Resolution precedence: explicit **Node** override → **Node Group** definition *(conflicting `work_root` values across multiple groups sharing a node are rejected with `409 Conflict`)* → daemon `config.yaml` default (`<config_dir>/work`).
+  - Resolution precedence: explicit **Node** override → **Node Group** definition *(conflicting `work_root` values across multiple groups sharing a node are rejected with `409 Conflict`)* → daemon `config.yaml` default (`<config_dir>/work`). *(Upgrade note: existing installations whose `local` node already persisted an explicit `work_root` keep that override until cleared via **Hub → Nodes → Configure Paths…** or `factory node paths local --work-root ""` to inherit a Node Group.)*
   - Each `Run` pins its resolved `pinned_work_root` at creation so editing Node or Node Group paths never breaks active worktrees or stage bundles mid-flight.
 - **PR Review Feedback Visibility, Vendor-Neutral Auto-Replies & Lifecycle Controls:**
   - External PR review comments and change requests capture clickable provider permalinks (`comment_url`) and surface in `/runs/[id]` (Session banner + **Decisions & Q&A**).

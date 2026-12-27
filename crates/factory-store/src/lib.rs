@@ -773,8 +773,9 @@ impl FactoryStore {
                      trust_project_pi = ?5,
                      trust_project_workflows = ?6,
                      strict_arch_blocking = ?7,
-                     default_harness_id = ?8,
-                     workflow_param_defaults_json = ?9
+                     pr_auto_reply = ?8,
+                     default_harness_id = ?9,
+                     workflow_param_defaults_json = ?10
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -784,6 +785,7 @@ impl FactoryStore {
                     i64::from(project.trust_project_pi),
                     i64::from(project.trust_project_workflows),
                     i64::from(project.strict_arch_blocking),
+                    i64::from(project.pr_auto_reply),
                     project.default_harness_id,
                     params_json,
                 ],
@@ -5956,8 +5958,8 @@ impl FactoryStore {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, auto_merge_when_green, harness_id, node_id, node_group_id, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, auto_merge_when_green, harness_id, node_id, node_group_id, pinned_work_root, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -5969,6 +5971,7 @@ impl FactoryStore {
                     run.harness_id,
                     run.node_id.as_str(),
                     run.node_group_id,
+                    run.pinned_work_root,
                     run_status,
                     run.current_stage,
                     ws_json,

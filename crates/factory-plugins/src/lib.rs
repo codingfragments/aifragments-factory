@@ -685,16 +685,28 @@ case "$*" in
     printf '[]\n'
     ;;
   *"pr comment 102"*)
-    cat >/dev/null
-    printf 'https://github.com/org/repo/pull/102#issuecomment-555\n'
+    stdin_body="$(cat)"
+    case "$stdin_body" in
+      *"Factory picked up feedback."*"<!-- factory:bot-reply -->"*)
+        printf 'https://github.com/org/repo/pull/102#issuecomment-555\n'
+        exit 0
+        ;;
+      *)
+        printf 'missing expected comment body or bot-reply marker\n' >&2
+        exit 1
+        ;;
+    esac
     ;;
   *"pr edit 102 --base main"*)
     exit 0
     ;;
   *"pr merge 103"*)
     case "$*" in
-      *"--subject Custom Title"*"--body Custom Body"*) exit 0 ;;
-      *) exit 0 ;;
+      *"--subject Custom Title --body Custom Body"*) exit 0 ;;
+      *)
+        printf 'missing expected --subject/--body flags: %s\n' "$*" >&2
+        exit 1
+        ;;
     esac
     ;;
   *)

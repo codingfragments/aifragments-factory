@@ -390,6 +390,19 @@ impl FactoryEngine {
             .unwrap_or_else(|| self.work_root.join("stages").join(attempt_id))
     }
 
+    fn resolve_run_node_and_mappings(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<(Node, Vec<NodeProjectRoot>, Vec<NodeRepoOverride>, PathBuf)> {
+        let (mut node_rec, proj_roots, repo_overrides) =
+            self.resolve_executing_node_and_mappings(store, now_ms)?;
+        let pinned_wr = self.work_root_for_run_id(store, run_id);
+        node_rec.work_root = pinned_wr.to_string_lossy().into_owned();
+        Ok((node_rec, proj_roots, repo_overrides, pinned_wr))
+    }
+
     fn resolve_executing_node_and_mappings(
         &self,
         store: &Mutex<FactoryStore>,
@@ -1740,7 +1753,7 @@ impl FactoryEngine {
             };
 
         let bundle_builder =
-            BundleBuilder::new(self.work_root.clone(), self.local_registry_root.clone());
+            BundleBuilder::new(self.run_work_root(run), self.local_registry_root.clone());
         let published = bundle_builder
             .build_and_publish_with_provenance(
                 self.transport.as_ref(),
@@ -8395,8 +8408,8 @@ impl FactoryEngine {
             Ok((ch, target_repos, prs, pinned))
         })?;
 
-        let (node_rec, proj_roots, repo_overrides) =
-            self.resolve_executing_node_and_mappings(store, now_ms)?;
+        let (node_rec, proj_roots, repo_overrides, pinned_wr) =
+            self.resolve_run_node_and_mappings(store, &run.id, now_ms)?;
         let pr_plugin_active = self.pr_plugin.is_some();
 
         let mut local_targets: Vec<(Repository, String, DeliveryMode, Option<String>, u32)> =
@@ -8541,7 +8554,7 @@ impl FactoryEngine {
 
             match deliver_single_local_repo(
                 self.transport.as_ref(),
-                &self.work_root,
+                &pinned_wr,
                 &run.id,
                 &requirement.slug,
                 &change,
@@ -9831,9 +9844,10 @@ impl FactoryEngine {
             let parent_candidates = all_same_repo_parents;
 
             if parent_candidates.len() > 1 {
-                let (node_rec, proj_roots, repo_overrides) = self
-                    .resolve_executing_node_and_mappings(
+                let (node_rec, proj_roots, repo_overrides, _) = self
+                    .resolve_run_node_and_mappings(
                         store,
+                        &change.run_id,
                         chrono::Utc::now().timestamp_millis(),
                     )?;
                 let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
@@ -9980,9 +9994,10 @@ impl FactoryEngine {
                         })
                 };
                 if let Some(pref) = parent_ref {
-                    let (node_rec, proj_roots, repo_overrides) = self
-                        .resolve_executing_node_and_mappings(
+                    let (node_rec, proj_roots, repo_overrides, _) = self
+                        .resolve_run_node_and_mappings(
                             store,
+                            &change.run_id,
                             chrono::Utc::now().timestamp_millis(),
                         )?;
                     let resolved = crate::repo_resolver::NodeRepoResolver::resolve(
@@ -11598,6 +11613,7 @@ impl FactoryEngine {
                 Err(e) => return Err(e),
             };
             let topology = load_optional_topology(project)?;
+            let mut published_pr_entries: Vec<(String, u32, String)> = Vec::new();
             with_store(store, |s| {
                 let change = s
                     .list_changes(Some(&run.id), None)?
@@ -12003,6 +12019,13 @@ impl FactoryEngine {
                     }
                 }
 
+                for pr_up in &prs_to_upsert {
+                    if let (Some(pr_num), Some(hsha)) =
+                        (pr_up.pr_number, pr_up.expected_head_sha.as_ref())
+                    {
+                        published_pr_entries.push((pr_up.repo_id.clone(), pr_num, hsha.clone()));
+                    }
+                }
                 s.commit_pr_result_ingestion_atomic_with_outputs(
                     &run.id,
                     cid,
@@ -12024,10 +12047,11 @@ impl FactoryEngine {
             })?;
 
             // Phase D2 #11: Vendor-neutral `pr.comment` auto-reply on remediation push!
-            // If PR feedback was picked up earlier (`control/pending_pr_feedback_reply/{repo_id}`)
-            // and `project.pr_auto_reply` is enabled, post a concise follow-up comment stamped with
-            // `<!-- factory:bot-reply -->` (best-effort, never blocking workflow progress).
+            // Strictly scoped to PRs actually published in THIS `pr-result.json` whose PR number
+            // matches the durable pending obligation AND whose new `head_sha` advanced past the
+            // feedback's `trigger_head_sha`; clears the pending key ONLY on `Ok(_)` delivery!
             if project.pr_auto_reply
+                && !published_pr_entries.is_empty()
                 && let Some(ref plugin) = self.pr_plugin
             {
                 let reply_targets: Vec<(String, String, u32, String)> = with_store(store, |s| {
@@ -12038,7 +12062,6 @@ impl FactoryEngine {
                     let Some(change_now) = change_now else {
                         return Ok(Vec::new());
                     };
-                    let prs_now = s.list_change_repo_prs(Some(cid))?;
                     let repos_now = s.list_repositories()?;
                     let is_local = s
                         .list_nodes()?
@@ -12048,26 +12071,39 @@ impl FactoryEngine {
                         .unwrap_or_else(|| run.node_id == NodeId::local());
                     let tm_entries = s.list_task_memory_entries(&run.id, Some(cid))?;
                     let mut out = Vec::new();
-                    for pr in prs_now {
-                        let key = format!("control/pending_pr_feedback_reply/{}", pr.repo_id);
-                        if !tm_entries.iter().any(|e| e.mem_key == key) {
+                    for (pub_repo_id, pub_pr_number, pub_head_sha) in &published_pr_entries {
+                        let key = format!("control/pending_pr_feedback_reply/{pub_repo_id}");
+                        let Some(tm) = tm_entries.iter().find(|e| e.mem_key == key) else {
+                            continue;
+                        };
+                        let pending_val =
+                            serde_json::from_str::<serde_json::Value>(&tm.content).ok();
+                        let expected_pr_num = pending_val
+                            .as_ref()
+                            .and_then(|v| v.get("pr_number")?.as_u64())
+                            .and_then(|n| u32::try_from(n).ok());
+                        if let Some(exp_num) = expected_pr_num
+                            && exp_num != *pub_pr_number
+                        {
                             continue;
                         }
-                        let Some(pr_number) = pr.pr_number else {
+                        let trigger_sha = pending_val
+                            .as_ref()
+                            .and_then(|v| v.get("trigger_head_sha")?.as_str());
+                        if let Some(tsha) = trigger_sha
+                            && tsha == pub_head_sha.as_str()
+                        {
                             continue;
-                        };
-                        let Some(head_sha) = pr.expected_head_sha.as_deref() else {
-                            continue;
-                        };
-                        let repo_opt = repos_now.iter().find(|r| r.id == pr.repo_id);
+                        }
+                        let repo_opt = repos_now.iter().find(|r| r.id == *pub_repo_id);
                         if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
                             &change_now,
-                            &pr.repo_id,
+                            pub_repo_id,
                             repo_opt,
                             is_local,
                         ) {
-                            let short_sha: String = head_sha.chars().take(10).collect();
-                            out.push((key, repo_path, pr_number, short_sha));
+                            let short_sha: String = pub_head_sha.chars().take(10).collect();
+                            out.push((key, repo_path, *pub_pr_number, short_sha));
                         }
                     }
                     Ok(out)
@@ -12077,18 +12113,21 @@ impl FactoryEngine {
                         "Factory pushed updated changes in commit `{short_sha}` addressing the review feedback (run `{}`).\n\n<!-- factory:bot-reply -->",
                         run.id
                     );
-                    let _ = plugin
+                    if plugin
                         .post_pr_comment(&factory_plugins::PrCommentRequest {
                             repo_path,
                             pr_number,
                             body,
                             config: serde_json::json!({}),
                         })
-                        .await;
-                    let _ = with_store(store, |s| {
-                        s.delete_task_memory_entry_by_key(&run.id, Some(cid), &key)?;
-                        Ok(())
-                    });
+                        .await
+                        .is_ok()
+                    {
+                        let _ = with_store(store, |s| {
+                            s.delete_task_memory_entry_by_key(&run.id, Some(cid), &key)?;
+                            Ok(())
+                        });
+                    }
                 }
             }
         }

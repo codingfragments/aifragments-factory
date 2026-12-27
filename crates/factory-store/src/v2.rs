@@ -360,7 +360,6 @@ impl FactoryStore {
                     merge_commit_sha = COALESCE(excluded.merge_commit_sha, change_repo_prs.merge_commit_sha),
                     state = excluded.state,
                     cursor_json = excluded.cursor_json,
-                    hidden_at_ms = COALESCE(excluded.hidden_at_ms, change_repo_prs.hidden_at_ms),
                     updated_at_ms = excluded.updated_at_ms",
                 params![
                     pr.id,
@@ -3397,6 +3396,51 @@ impl FactoryStore {
         escalation_reason: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.commit_external_wait_evaluation_with_extras_atomic(
+            run_id,
+            wait_id,
+            attempt_id,
+            change_id,
+            updated_prs,
+            new_ledger_entries,
+            consumed_ledger_ids,
+            review_comments_task_entry,
+            pending_control_entry,
+            &[],
+            triggered_transition,
+            successor_attempt,
+            successor_gate,
+            successor_wait,
+            escalate_change_ids,
+            escalation_reason,
+            now_ms,
+        )
+    }
+
+    /// Variant of `commit_external_wait_evaluation_atomic` that also persists extra task-memory
+    /// obligations (e.g. `control/pending_pr_feedback_reply/{repo_id}`) inside the EXACT SAME
+    /// `BEGIN IMMEDIATE` wait-consumption transaction (Phase D2 #11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_external_wait_evaluation_with_extras_atomic(
+        &self,
+        run_id: &str,
+        wait_id: &str,
+        attempt_id: &str,
+        change_id: &str,
+        updated_prs: &[ChangeRepoPr],
+        new_ledger_entries: &[ExternalEventLedgerEntry],
+        consumed_ledger_ids: &[String],
+        review_comments_task_entry: Option<&TaskMemoryEntry>,
+        pending_control_entry: Option<&TaskMemoryEntry>,
+        extra_task_memory_entries: &[TaskMemoryEntry],
+        triggered_transition: Option<&str>,
+        successor_attempt: Option<&StageAttempt>,
+        successor_gate: Option<&GateRecord>,
+        successor_wait: Option<&ExternalWait>,
+        escalate_change_ids: &[String],
+        escalation_reason: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
         let clean_esc_reason = escalation_reason.map(str::trim).filter(|s| !s.is_empty());
         self.with_write_tx(|tx| {
             for pr in updated_prs {
@@ -3518,6 +3562,9 @@ impl FactoryStore {
                 }
                 if let Some(ctrl) = pending_control_entry {
                     self.upsert_task_memory_entry(ctrl)?;
+                }
+                for extra_tm in extra_task_memory_entries {
+                    self.upsert_task_memory_entry(extra_tm)?;
                 }
 
                 // P1: Terminal escalated sensor transition (e.g. `closed_without_merge -> $needs_intervention`
