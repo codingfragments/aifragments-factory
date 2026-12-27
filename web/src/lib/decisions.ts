@@ -1,4 +1,7 @@
 import type {
+	AskQuestion,
+	BriefChunk,
+	BriefTray,
 	FactorySnapshot,
 	GateRecord,
 	JsonValue,
@@ -7,6 +10,57 @@ import type {
 	StageSessionTranscriptResponse
 } from './generated';
 import { formatFriendlyStageName } from './task-display';
+
+/** Returns true when a `run_comments` body is a system-recorded live-steer or handback audit entry. */
+export function isStageAuditCommentBody(body: string): boolean {
+	const trimmed = body.trimStart();
+	return trimmed.startsWith('[steer:') || trimmed.startsWith('[handback]');
+}
+
+/** Shared full-briefing Markdown formatter including tray open questions, chunk questions, and summary questions (Phase D3 #1). */
+export function formatFullBriefMarkdown(req: {
+	title: string;
+	goal: string;
+	tray?: BriefTray | null;
+	chunks: BriefChunk[];
+	summary_questions?: AskQuestion[];
+}): string {
+	const lines: string[] = [`# ${req.title}`, '', req.goal, ''];
+	if (req.tray) {
+		if (req.tray.running_summary) lines.push(`> ${req.tray.running_summary}`, '');
+		if (req.tray.key_context.length > 0) {
+			lines.push('**Context:** ' + req.tray.key_context.join(' · '), '');
+		}
+		if (req.tray.open_questions.length > 0) {
+			lines.push('**Open Questions:** ' + req.tray.open_questions.join(' · '), '');
+		}
+	}
+	const renderQuestions = (qs: AskQuestion[], heading: string) => {
+		if (!qs || qs.length === 0) return;
+		lines.push(`### ${heading}`, '');
+		for (const q of qs) {
+			lines.push(`- **${q.question}**`);
+			for (const opt of q.options ?? []) {
+				lines.push(
+					`  - ${opt.label}${opt.recommended ? ' *(Recommended)*' : ''}${opt.description ? ` — ${opt.description}` : ''}`
+				);
+			}
+		}
+		lines.push('');
+	};
+	req.chunks.forEach((c, idx) => {
+		lines.push(`## ${idx + 1}. ${c.title}`, '');
+		if (c.purpose) lines.push(`*${c.purpose}*`, '');
+		lines.push(c.main_point, '');
+		for (const kp of c.key_points) lines.push(`- ${kp}`);
+		if (c.key_points.length > 0) lines.push('');
+		if (c.details) lines.push(c.details, '');
+		if (c.remember.length > 0) lines.push(`**Remember:** ${c.remember.join(' · ')}`, '');
+		renderQuestions(c.questions ?? [], 'Section Questions');
+	});
+	renderQuestions(req.summary_questions ?? [], 'Summary Questions');
+	return lines.join('\n');
+}
 
 export interface DecisionQaPair {
 	question: string;
@@ -26,7 +80,10 @@ export interface DecisionTrailItem {
 		| 'stage_approval'
 		| 'harness_selection'
 		| 'ai_verdict'
-		| 'pr_feedback';
+		| 'pr_feedback'
+		| 'operator_steer'
+		| 'operator_handback'
+		| 'operator_comment';
 	kindLabel: string;
 	attemptId: string;
 	stageId: string;
@@ -521,6 +578,60 @@ export function buildDecisionTrail(params: {
 			qaPairs: [],
 			note: null,
 			externalUrl: ev.commentUrl
+		});
+	}
+
+	// 4. Operator steerings, follow-ups, handback notes & run comments (Phase D3 #13)
+	for (const rc of snapshot.run_comments ?? []) {
+		if (rc.run_id !== runId) continue;
+		const linkedAtt = rc.attempt_id ? attemptById.get(rc.attempt_id) : undefined;
+		if (selectedAttemptId && (!linkedAtt || !scopeIds.has(linkedAtt.id))) {
+			continue;
+		}
+		const trimmed = rc.body.trim();
+		if (!trimmed) continue;
+		let kind: DecisionTrailItem['kind'] = 'operator_comment';
+		let kindLabel = 'Operator Comment';
+		let headline = 'Operator note recorded';
+		let detail = trimmed;
+		if (trimmed.startsWith('[steer:interrupt]')) {
+			kind = 'operator_steer';
+			kindLabel = 'Live Steer';
+			headline = 'Operator interrupted active turn with steering';
+			detail = trimmed.slice('[steer:interrupt]'.length).trim();
+		} else if (trimmed.startsWith('[steer:follow_up]')) {
+			kind = 'operator_steer';
+			kindLabel = 'Follow-Up Steer';
+			headline = 'Operator queued follow-up steering';
+			detail = trimmed.slice('[steer:follow_up]'.length).trim();
+		} else if (trimmed.startsWith('[handback]')) {
+			kind = 'operator_handback';
+			kindLabel = 'Handback Note';
+			headline = 'Operator handed control back with note';
+			detail = trimmed.slice('[handback]'.length).trim();
+		}
+		const stId = linkedAtt?.stage_id ?? rc.stage_id ?? 'run';
+		const stName = formatFriendlyStageName(stId, linkedAtt?.stage_label);
+		const chSlug = linkedAtt?.change_id
+			? (changeSlugById.get(linkedAtt.change_id) ?? linkedAtt.change_id)
+			: null;
+		items.push({
+			id: `comment:${rc.id}`,
+			actor: 'human',
+			kind,
+			kindLabel,
+			attemptId: linkedAtt?.id ?? selectedAttempt?.id ?? runAttempts[0]?.id ?? '',
+			stageId: stId,
+			stageName: stName,
+			attemptNo: linkedAtt?.attempt_no ?? 1,
+			changeSlug: chSlug,
+			isFromParentStage: Boolean(selectedAttemptId && linkedAtt && linkedAtt.id !== selectedAttemptId),
+			status: 'recorded',
+			tsMs: rc.created_at_ms,
+			headline,
+			detail: detail || null,
+			qaPairs: [],
+			note: null
 		});
 	}
 

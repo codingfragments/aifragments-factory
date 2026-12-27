@@ -432,9 +432,30 @@
 					</marker>
 				{/snippet}
 
-				<!-- Swimlane bands with inline Collapse/Expand controls -->
-				{#each dag.lanes as lane (lane.id)}
+				<!-- Swimlane bands with inline Collapse/Expand controls & clipped header text (Phase D3 #5) -->
+				{#each dag.lanes as lane, laneIdx (lane.id)}
+					{@const titleX = lane.collapsible ? (lane.collapsed ? 160 : 108) : 22}
+					{@const hasSubtitle = Boolean(lane.subtitle?.trim())}
+					{@const subtitleReserve = hasSubtitle ? Math.min(240, Math.max(120, dag.width * 0.32)) : 0}
+					{@const titleMaxW = Math.max(80, dag.width - titleX - subtitleReserve - 32)}
+					{@const titleClipId = `dag-lane-title-${instanceUid}-${laneIdx}`}
+					{@const subClipId = `dag-lane-sub-${instanceUid}-${laneIdx}`}
 					<g opacity={lane.superseded ? 0.62 : 1}>
+						<defs>
+							<clipPath id={titleClipId}>
+								<rect x={titleX} y={lane.y + 2} width={titleMaxW} height="20" />
+							</clipPath>
+							{#if hasSubtitle}
+								<clipPath id={subClipId}>
+									<rect
+										x={dag.width - 22 - subtitleReserve}
+										y={lane.y + 2}
+										width={subtitleReserve}
+										height="20"
+									/>
+								</clipPath>
+							{/if}
+						</defs>
 						<rect
 							x="8"
 							y={lane.y}
@@ -488,29 +509,35 @@
 							</g>
 						{/if}
 						<text
-							x={lane.collapsible ? (lane.collapsed ? 160 : 108) : 22}
+							x={titleX}
 							y={lane.y + 16.5}
+							clip-path={`url(#${titleClipId})`}
 							fill="var(--ctp-subtext0)"
 							font-size="10.5"
 							font-weight="600"
 							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 						>
-							{lane.title}
+							<title>{lane.title}</title>
+							{truncateLabel(lane.title, Math.max(14, Math.floor(titleMaxW / 6.5)))}
 						</text>
-						<text
-							x={dag.width - 22}
-							y={lane.y + 16.5}
-							text-anchor="end"
-							fill="var(--ctp-overlay1)"
-							font-size="10"
-							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-						>
-							{lane.subtitle}
-						</text>
+						{#if hasSubtitle}
+							<text
+								x={dag.width - 22}
+								y={lane.y + 16.5}
+								text-anchor="end"
+								clip-path={`url(#${subClipId})`}
+								fill="var(--ctp-overlay1)"
+								font-size="10"
+								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+							>
+								<title>{lane.subtitle}</title>
+								{truncateLabel(lane.subtitle, Math.max(14, Math.floor(subtitleReserve / 6.2)))}
+							</text>
+						{/if}
 					</g>
 				{/each}
 
-				<!-- Edges -->
+				<!-- Edges with subtle readable label pills (Phase D3 #5) -->
 				{#each dag.edges as edge (edge.id)}
 					<g>
 						<path
@@ -523,6 +550,26 @@
 							opacity={edge.kind === 'contains' ? 0.7 : 0.92}
 						/>
 						{#if edge.label}
+							{@const shortEdgeLabel = truncateLabel(edge.label, 22)}
+							{@const pillW = Math.max(36, shortEdgeLabel.length * 6 + 12)}
+							{@const pillX =
+								edge.labelAnchor === 'middle'
+									? edge.labelX - pillW / 2
+									: edge.labelAnchor === 'end'
+										? edge.labelX - pillW + 4
+										: edge.labelX - 4}
+							<rect
+								x={pillX}
+								y={edge.labelY - 10.5}
+								width={pillW}
+								height="14"
+								rx="7"
+								fill="var(--ctp-crust)"
+								fill-opacity="0.92"
+								stroke={edgeStroke(edge)}
+								stroke-opacity="0.45"
+								stroke-width="0.8"
+							/>
 							<text
 								x={edge.labelX}
 								y={edge.labelY}
@@ -531,7 +578,8 @@
 								font-size="9.5"
 								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 							>
-								{truncateLabel(edge.label, 22)}
+								<title>{edge.label}</title>
+								{shortEdgeLabel}
 							</text>
 						{/if}
 					</g>

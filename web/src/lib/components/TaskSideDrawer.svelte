@@ -14,14 +14,18 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
+	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
 	import GateSubmittingBanner from './GateSubmittingBanner.svelte';
+	import MarkdownPopupModal from './MarkdownPopupModal.svelte';
 	import MarkdownView from './MarkdownView.svelte';
+	import StructuredDataPopupModal from './StructuredDataPopupModal.svelte';
 	import WorktreeInspectPanel from './WorktreeInspectPanel.svelte';
+	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import type {
 		AskQuestion,
 		GateRecord,
@@ -147,7 +151,7 @@
 	const runComments = $derived(
 		run
 			? (missionStore.snapshot.run_comments ?? [])
-					.filter((c) => c.run_id === run.id)
+					.filter((c) => c.run_id === run.id && !isStageAuditCommentBody(c.body))
 					.sort((a, b) => a.created_at_ms - b.created_at_ms)
 			: []
 	);
@@ -504,6 +508,43 @@
 	}
 
 	let pollingRunPrs = $state(false);
+	// Phase D3 #2: Controlled briefing `<details>` state so SSE refreshes never collapse open chunks!
+	let briefChunkOpenState = $state<Record<string, boolean>>({});
+	let fullBriefReader = $state<{ title: string; subtitle: string; markdown: string } | null>(null);
+	let drawerStructuredModal = $state<{
+		title: string;
+		subtitle: string;
+		data: ParsedStructuredData;
+	} | null>(null);
+
+	function briefChunkKey(gateId: string, idx: number): string {
+		return `${gateId}:${idx}`;
+	}
+
+	function isBriefChunkOpen(gateId: string, idx: number): boolean {
+		const k = briefChunkKey(gateId, idx);
+		return k in briefChunkOpenState ? briefChunkOpenState[k] : idx === 0;
+	}
+
+	const latestPlanForRun = $derived.by(() => {
+		if (!run) return null;
+		const runPlans = (missionStore.snapshot.plans ?? [])
+			.filter((p) => p.run_id === run.id)
+			.sort((a, b) => b.version - a.version);
+		return runPlans[0] ?? null;
+	});
+
+	function inspectPlanYamlInDrawer() {
+		const rawYaml = latestPlanForRun?.plan_yaml?.trim();
+		if (!rawYaml) return;
+		const parsed = parseStructuredData(rawYaml, 'yaml');
+		if (!parsed) return;
+		drawerStructuredModal = {
+			title: `plan.yaml (v${latestPlanForRun!.version})`,
+			subtitle: latestPlanForRun!.summary || run?.id || '',
+			data: parsed
+		};
+	}
 	const hasPollableRunPr = $derived(
 		Boolean(
 			run &&
@@ -689,10 +730,13 @@
 				</div>
 			{/if}
 
-			{#if drawerInspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || changePrs.length > 0)}
+			{#if drawerInspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || changePrs.length > 0 || run.status === 'completed')}
 				<WorktreeInspectPanel
 					worktrees={drawerInspectWorktrees}
 					repositories={missionStore.snapshot.repositories}
+					projectId={project?.id ?? ''}
+					projectName={project?.name ?? ''}
+					runId={run.id}
 					compact
 				/>
 			{/if}
@@ -929,8 +973,19 @@
 							{#if gate.request.type === 'human_stage_decision'}
 								{@const ctx = gateChangeContext(gate)}
 								<div class="space-y-1.5">
-									<div class="font-semibold text-ctp-text">
-										{formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label)}
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<div class="font-semibold text-ctp-text">
+											{formatFriendlyStageName(gate.request.stage_id, gate.request.stage_label)}
+										</div>
+										{#if gate.request.allow_plan_edit && latestPlanForRun?.plan_yaml}
+											<button
+												type="button"
+												onclick={inspectPlanYamlInDrawer}
+												class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-0.5 font-mono text-[10px] font-medium text-ctp-lavender cursor-pointer"
+											>
+												Inspect YAML ⤢
+											</button>
+										{/if}
 									</div>
 									{#if ctx?.change}
 										<div class="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -1111,9 +1166,25 @@
 								{@const briefChunkQs = gate.request.chunks.flatMap((c) => c.questions ?? [])}
 								{@const allBriefQs = [...briefChunkQs, ...(gate.request.summary_questions ?? [])]}
 								<div class="space-y-3">
-									<div class="space-y-1">
-										<div class="font-semibold text-ctp-text">{gate.request.title}</div>
-										<p class="text-[11px] text-ctp-subtext0">{gate.request.goal}</p>
+									<div class="flex items-start justify-between gap-2">
+										<div class="space-y-1 min-w-0">
+											<div class="font-semibold text-ctp-text">{gate.request.title}</div>
+											<p class="text-[11px] text-ctp-subtext0">{gate.request.goal}</p>
+										</div>
+										<button
+											type="button"
+											onclick={() => {
+												if (gate.request.type !== 'brief') return;
+												fullBriefReader = {
+													title: gate.request.title,
+													subtitle: gate.request.goal,
+													markdown: formatFullBriefMarkdown(gate.request)
+												};
+											}}
+											class="shrink-0 rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-0.5 text-[10px] font-medium text-ctp-lavender cursor-pointer"
+										>
+											Read Full ⤢
+										</button>
 									</div>
 
 									{#if gate.request.tray}
@@ -1137,7 +1208,15 @@
 									{/if}
 
 									{#each gate.request.chunks as chunk, idx (chunk.title + idx)}
-										<details class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2" open={idx === 0}>
+										<details
+											class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2"
+											open={isBriefChunkOpen(gate.id, idx)}
+											ontoggle={(e) => {
+												briefChunkOpenState[briefChunkKey(gate.id, idx)] = (
+													e.currentTarget as HTMLDetailsElement
+												).open;
+											}}
+										>
 											<summary class="cursor-pointer font-medium text-ctp-text">
 												{idx + 1}. {chunk.title}
 											</summary>
@@ -1410,10 +1489,19 @@
 
 			<!-- Quick Steer (strictly for live, handle-bearing, verdict-free harness attempts while NOT in takeover!) -->
 			{#if steerableAttempts.length > 0}
+				{@const targetSteerAttempt =
+					steerableAttempts.find((a) => a.id === selectedSteerAttemptId) ?? steerableAttempts[0]}
 				<form onsubmit={sendQuickSteer} class="space-y-1.5">
-					<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
-						Quick Steer Agent
-					</h3>
+					<div class="flex flex-wrap items-center justify-between gap-1.5">
+						<h3 class="text-[11px] font-semibold uppercase tracking-wider text-ctp-overlay1">
+							Quick Steer Agent
+						</h3>
+						{#if targetSteerAttempt}
+							<span class="rounded border border-ctp-peach/45 bg-ctp-peach/12 px-1.5 py-0.2 font-mono text-[10px] text-ctp-peach">
+								Target: {attemptLabel(targetSteerAttempt)} #{targetSteerAttempt.attempt_no}
+							</span>
+						{/if}
+					</div>
 					{#if steerableAttempts.length > 1}
 						<label class="block">
 							<span class="sr-only">Choose target agent pane to steer</span>
@@ -1569,3 +1657,19 @@
 		</header>
 	{/if}
 </aside>
+
+<MarkdownPopupModal
+	open={fullBriefReader !== null}
+	title={fullBriefReader?.title ?? 'Briefing'}
+	subtitle={fullBriefReader?.subtitle ?? ''}
+	content={fullBriefReader?.markdown ?? ''}
+	onClose={() => (fullBriefReader = null)}
+/>
+
+<StructuredDataPopupModal
+	open={drawerStructuredModal !== null}
+	title={drawerStructuredModal?.title ?? 'Structured Data'}
+	subtitle={drawerStructuredModal?.subtitle ?? ''}
+	data={drawerStructuredModal?.data ?? null}
+	onClose={() => (drawerStructuredModal = null)}
+/>

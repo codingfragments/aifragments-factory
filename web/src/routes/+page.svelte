@@ -9,10 +9,13 @@
 		shouldShowSubtasksForRun,
 		type SubtaskDisplayMode
 	} from '$lib/board';
+	import ProjectReadmeModal from '$lib/components/ProjectReadmeModal.svelte';
 	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
+	import TestThisModal from '$lib/components/TestThisModal.svelte';
 	import WorkflowParamsPicker from '$lib/components/WorkflowParamsPicker.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
+	import { getAttemptTerminalState } from '$lib/task-display';
 	import type {
 		EffectiveRepoDeliveryInfo,
 		PatchRequirementRequest,
@@ -83,6 +86,8 @@
 	// Feedback fb-6fa47fc4 + PR 3 (#28): archived tasks & archived DONE runs leave the board by default (toggleable).
 	let showArchived = $state(false);
 	let subtaskMode = $state<SubtaskDisplayMode>('selected');
+	let readmeModalProject = $state<{ id: string; name: string } | null>(null);
+	let testThisModalProject = $state<{ id: string; name: string } | null>(null);
 	let manuallyExpandedRunIds = $state<Set<string>>(new Set());
 	let manuallyCollapsedRunIds = $state<Set<string>>(new Set());
 
@@ -1000,6 +1005,21 @@
 							{/each}
 						</select>
 					</label>
+					<button
+						type="button"
+						onclick={() => (readmeModalProject = { id: lane.project.id, name: lane.project.name })}
+						class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+					>
+						README
+					</button>
+					<button
+						type="button"
+						onclick={() =>
+							(testThisModalProject = { id: lane.project.id, name: lane.project.name })}
+						class="rounded border border-ctp-teal/50 bg-ctp-teal/12 hover:bg-ctp-teal/22 px-2 py-0.5 text-[11px] font-medium text-ctp-teal cursor-pointer"
+					>
+						Test This ↗
+					</button>
 					<a
 						href={`/hub?tab=projects&project=${encodeURIComponent(lane.project.id)}`}
 						class="text-[11px] text-ctp-lavender hover:underline"
@@ -1311,14 +1331,16 @@
 							</div>
 						{/each}
 
-						<!-- Phase C2 (Item #7 / fb-59f4c4b2): Slanted / chamfered Change sub-cards in their real columns -->
+						<!-- Phase C2 (Item #7 / fb-59f4c4b2) + Phase D3 (#17): Slanted / chamfered Change sub-cards with subtask-level Rex ↗ -->
 						{#each subCards as sub (sub.change.id)}
 							{@const isParentSelected = activeDrawerRunId === sub.parentRunId}
-							<button
-								type="button"
-								onclick={() => openTaskDrawer(sub.parentRunId)}
+							{@const liveSubAttempt =
+								sub.latestAttempt && getAttemptTerminalState(sub.latestAttempt) === 'live'
+									? sub.latestAttempt
+									: null}
+							<div
 								style="clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);"
-								class="w-full text-left border-l-[3px] border border-ctp-surface1/90 px-2.5 py-2 space-y-1 transition cursor-pointer {sub.hasConflict || sub.change.status === 'needs_intervention'
+								class="w-full text-left border-l-[3px] border border-ctp-surface1/90 px-2.5 py-2 space-y-1 transition {sub.hasConflict || sub.change.status === 'needs_intervention'
 									? 'border-l-ctp-red bg-ctp-red/8 hover:bg-ctp-red/14'
 									: sub.change.status === 'merged'
 										? 'border-l-ctp-green bg-ctp-green/8 hover:bg-ctp-green/14'
@@ -1328,18 +1350,37 @@
 												? 'border-l-ctp-teal bg-ctp-teal/12 hover:bg-ctp-teal/18'
 												: 'border-l-ctp-teal/70 bg-ctp-base/80 hover:bg-ctp-base'}"
 							>
-								<div class="flex items-center justify-between gap-1 text-[9.5px] font-mono text-ctp-overlay1">
-									<span class="truncate">↳ {sub.parentRunTitle}</span>
-									<span class="shrink-0 text-ctp-teal font-semibold">
-										{sub.index}/{sub.totalChanges}
-									</span>
-								</div>
-								<div class="text-[11px] font-semibold text-ctp-text leading-snug line-clamp-2">
-									{sub.change.title}
-								</div>
+								<button
+									type="button"
+									onclick={() => openTaskDrawer(sub.parentRunId)}
+									class="w-full text-left space-y-1 cursor-pointer"
+								>
+									<div class="flex items-center justify-between gap-1 text-[9.5px] font-mono text-ctp-overlay1">
+										<span class="truncate">↳ {sub.parentRunTitle}</span>
+										<span class="shrink-0 text-ctp-teal font-semibold">
+											{sub.index}/{sub.totalChanges}
+										</span>
+									</div>
+									<div class="text-[11px] font-semibold text-ctp-text leading-snug line-clamp-2">
+										{sub.change.title}
+									</div>
+								</button>
 								<div class="flex flex-wrap items-center justify-between gap-1 text-[10px]">
 									<span class="font-mono text-ctp-subtext0 truncate">{sub.stageLabel}</span>
 									<div class="flex items-center gap-1 shrink-0">
+										{#if liveSubAttempt}
+											<button
+												type="button"
+												onclick={(e) => {
+													e.stopPropagation();
+													void missionStore.focusRex(liveSubAttempt.id);
+												}}
+												title={`Focus Rex pane for ${sub.change.slug} (${liveSubAttempt.stage_id})`}
+												class="rounded border border-ctp-lavender/50 bg-ctp-lavender/15 hover:bg-ctp-lavender/28 px-1.5 py-0.2 font-mono text-[9.5px] font-semibold text-ctp-lavender cursor-pointer"
+											>
+												Rex ↗
+											</button>
+										{/if}
 										{#if sub.isQueued}
 											<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-subtext0">
 												queued
@@ -1360,7 +1401,7 @@
 										{/each}
 									</div>
 								</div>
-							</button>
+							</div>
 						{/each}
 					</div>
 				{/each}
@@ -1375,6 +1416,24 @@
 		onClose={closeTaskDrawer}
 		onSelectRun={openTaskDrawer}
 		onResubmit={openResubmitModal}
+	/>
+{/if}
+
+{#if readmeModalProject}
+	<ProjectReadmeModal
+		open={true}
+		projectId={readmeModalProject.id}
+		projectName={readmeModalProject.name}
+		onClose={() => (readmeModalProject = null)}
+	/>
+{/if}
+
+{#if testThisModalProject}
+	<TestThisModal
+		open={true}
+		projectId={testThisModalProject.id}
+		projectName={testThisModalProject.name}
+		onClose={() => (testThisModalProject = null)}
 	/>
 {/if}
 </div>

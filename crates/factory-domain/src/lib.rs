@@ -694,6 +694,11 @@ mod tests {
         UpdateNodePathsResponse::export_all_to(&out_dir).expect("export UpdateNodePathsResponse");
         HidePrRequest::export_all_to(&out_dir).expect("export HidePrRequest");
         HidePrResponse::export_all_to(&out_dir).expect("export HidePrResponse");
+        ProjectReadmeEntry::export_all_to(&out_dir).expect("export ProjectReadmeEntry");
+        ProjectReadmeResponse::export_all_to(&out_dir).expect("export ProjectReadmeResponse");
+        TestThisRequest::export_all_to(&out_dir).expect("export TestThisRequest");
+        TestThisWorktreeEntry::export_all_to(&out_dir).expect("export TestThisWorktreeEntry");
+        TestThisResponse::export_all_to(&out_dir).expect("export TestThisResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -939,6 +944,11 @@ mod tests {
             "UpdateNodePathsResponse",
             "HidePrRequest",
             "HidePrResponse",
+            "ProjectReadmeEntry",
+            "ProjectReadmeResponse",
+            "TestThisRequest",
+            "TestThisWorktreeEntry",
+            "TestThisResponse",
             "serde_json/JsonValue",
         ];
         stems.sort();

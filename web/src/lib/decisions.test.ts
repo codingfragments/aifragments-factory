@@ -4,6 +4,8 @@ import {
 	buildDecisionTrail,
 	classifyInteractiveSessionEntry,
 	collectAttemptAncestry,
+	formatFullBriefMarkdown,
+	isStageAuditCommentBody,
 	resolveStep1PromptFromTranscript
 } from './decisions';
 import type { SessionTranscriptEntry } from './generated';
@@ -463,5 +465,90 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 			includeParents: true
 		}).filter((i) => i.kind === 'pr_feedback');
 		expect(runWideAll).toHaveLength(3);
+	});
+
+	it('surfaces persisted UI steerings, follow-ups, and handback notes in Decision Trail (Phase D3 #13)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		const firstAtt = snap.stage_attempts.find((a) => a.run_id === runId)!;
+		snap.run_comments = [
+			...(snap.run_comments ?? []),
+			{
+				id: 'rc-steer-1',
+				run_id: runId,
+				requirement_id: 'req-atlas-gw',
+				stage_id: firstAtt.stage_id,
+				attempt_id: firstAtt.id,
+				body: '[steer:interrupt] Keep API backwards compatible',
+				created_at_ms: 1700000010000
+			},
+			{
+				id: 'rc-hb-1',
+				run_id: runId,
+				requirement_id: 'req-atlas-gw',
+				stage_id: firstAtt.stage_id,
+				attempt_id: firstAtt.id,
+				body: '[handback] Resolved local port conflict',
+				created_at_ms: 1700000020000
+			}
+		];
+		const trail = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: firstAtt.id,
+			includeParents: false
+		});
+		const steer = trail.find((i) => i.kind === 'operator_steer');
+		const handback = trail.find((i) => i.kind === 'operator_handback');
+		expect(steer?.kindLabel).toBe('Live Steer');
+		expect(steer?.detail).toBe('Keep API backwards compatible');
+		expect(handback?.kindLabel).toBe('Handback Note');
+		expect(handback?.detail).toBe('Resolved local port conflict');
+		expect(isStageAuditCommentBody('[steer:interrupt] hi')).toBe(true);
+		expect(isStageAuditCommentBody('[handback] done')).toBe(true);
+		expect(isStageAuditCommentBody('Regular operator comment')).toBe(false);
+
+		const briefMd = formatFullBriefMarkdown({
+			title: 'Architecture Brief',
+			goal: 'Align on schema',
+			tray: {
+				running_summary: 'Summary line',
+				key_context: ['ctx-1'],
+				open_questions: ['Open Q1']
+			},
+			chunks: [
+				{
+					title: 'Storage',
+					main_point: 'Use SQLite',
+					purpose: null,
+					key_points: ['WAL mode'],
+					details: null,
+					remember: ['Atomic writes'],
+					questions: [
+						{
+							id: 'q1',
+							question: 'Keep SQLite?',
+							context: null,
+							multi_select: false,
+							options: [
+								{ label: 'Yes', description: 'Local first', recommended: true, tradeoffs: [] }
+							]
+						}
+					]
+				}
+			],
+			summary_questions: [
+				{
+					id: 'sq1',
+					question: 'Proceed?',
+					context: null,
+					multi_select: false,
+					options: []
+				}
+			]
+		});
+		expect(briefMd).toContain('Open Q1');
+		expect(briefMd).toContain('Keep SQLite?');
+		expect(briefMd).toContain('Proceed?');
 	});
 });

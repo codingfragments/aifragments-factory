@@ -8,6 +8,8 @@
 	} from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
+	import ProjectReadmeModal from './ProjectReadmeModal.svelte';
+	import TestThisModal from './TestThisModal.svelte';
 	import WorkflowParamsPicker from './WorkflowParamsPicker.svelte';
 	import { resolveWorkflowParams } from '$lib/workflow-params';
 	import {
@@ -54,6 +56,8 @@
 	let conflictedFields = $state<ProjectDraftField[]>([]);
 	let savingProject = $state(false);
 	let projectError = $state<string | null>(null);
+	let readmeModalOpen = $state(false);
+	let testThisModalOpen = $state(false);
 
 	// Track which project ID + remote snapshot signature was last reconciled into `baseline`/`draft`.
 	let loadedProjectId = $state<string>('');
@@ -442,13 +446,42 @@
 						>
 							Effective Config Explorer
 						</button>
-						<a
-							href="/prs?project={encodeURIComponent(selectedProject.id)}"
-							class="ml-auto rounded-md border border-ctp-blue/40 bg-ctp-blue/10 hover:bg-ctp-blue/20 px-3 py-1.5 font-medium text-ctp-blue"
-						>
-							Project PRs →
-						</a>
+						<div class="ml-auto flex flex-wrap items-center gap-1.5">
+							<button
+								type="button"
+								onclick={() => (readmeModalOpen = true)}
+								class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1.5 font-medium text-ctp-text cursor-pointer"
+							>
+								README
+							</button>
+							<button
+								type="button"
+								onclick={() => (testThisModalOpen = true)}
+								class="rounded-md border border-ctp-teal/50 bg-ctp-teal/12 hover:bg-ctp-teal/22 px-3 py-1.5 font-medium text-ctp-teal cursor-pointer"
+							>
+								Test This ↗
+							</button>
+							<a
+								href="/prs?project={encodeURIComponent(selectedProject.id)}"
+								class="rounded-md border border-ctp-blue/40 bg-ctp-blue/10 hover:bg-ctp-blue/20 px-3 py-1.5 font-medium text-ctp-blue"
+							>
+								Project PRs →
+							</a>
+						</div>
 					</div>
+
+					<ProjectReadmeModal
+						open={readmeModalOpen}
+						projectId={selectedProject.id}
+						projectName={selectedProject.name}
+						onClose={() => (readmeModalOpen = false)}
+					/>
+					<TestThisModal
+						open={testThisModalOpen}
+						projectId={selectedProject.id}
+						projectName={selectedProject.name}
+						onClose={() => (testThisModalOpen = false)}
+					/>
 
 					{#if projectViewMode === 'explorer'}
 						<ProjectConfigExplorer projectId={selectedProject.id} />

@@ -8,6 +8,7 @@
 		subtitle?: string;
 		compact?: boolean;
 		allowPopup?: boolean;
+		forcePopup?: boolean;
 		maxHeightClass?: string;
 	}
 
@@ -17,11 +18,22 @@
 		subtitle = '',
 		compact = false,
 		allowPopup = true,
+		forcePopup = false,
 		maxHeightClass = ''
 	}: Props = $props();
 
 	let popupOpen = $state(false);
 	const blocks = $derived(parseSafeMarkdownBlocks(content));
+	// Phase D3 #1: Smart expand threshold so short 1–3 line blurbs aren't cluttered with `⤢ Expand`!
+	const showExpandButton = $derived.by(() => {
+		if (!allowPopup) return false;
+		const trimmed = content.trim();
+		if (!trimmed) return false;
+		if (forcePopup) return true;
+		if (trimmed.length > 240) return true;
+		if (trimmed.split('\n').length > 5) return true;
+		return blocks.some((b) => b.kind === 'code' || b.kind === 'table' || b.kind === 'heading');
+	});
 </script>
 
 {#snippet renderInlines(inlines: InlineRun[])}
@@ -48,7 +60,7 @@
 {/snippet}
 
 <div class="relative group/md">
-	{#if allowPopup && content.trim().length > 0}
+	{#if showExpandButton}
 		<div class="flex justify-end mb-1">
 			<button
 				type="button"
