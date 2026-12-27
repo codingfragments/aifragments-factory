@@ -696,6 +696,9 @@ impl FactoryEngine {
                     &run,
                     &prior_attempts,
                     &completed_attempt,
+                    llm_arch_report,
+                    docs_diff_artifact,
+                    memory_proposals_json,
                 )
                 .await;
         }
@@ -854,11 +857,22 @@ impl FactoryEngine {
         run_id: &str,
         gate_id: &str,
     ) -> EngineResult<StageAdvanceOutcome> {
-        let (approved, project, requirement, run, prior_attempts, gated_attempt) =
+        let (approved, operator_note, project, requirement, run, prior_attempts, gated_attempt) =
             with_store(store, |s| {
                 let (gate, approved) = s.load_consumable_stage_approval_gate(run_id, gate_id)?;
+                let note = gate
+                    .response
+                    .as_ref()
+                    .and_then(|resp| {
+                        resp.get("note")
+                            .or_else(|| resp.get("feedback"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let (p, req, r, prior, att) = load_run_context(s, run_id, &gate.attempt_id)?;
-                Ok((approved, p, req, r, prior, att))
+                Ok((approved, note, p, req, r, prior, att))
             })?;
 
         if run.status == RunStatus::PausedForTakeover
@@ -928,7 +942,7 @@ impl FactoryEngine {
                     Ok((persona, next_attempt))
                 })?;
 
-                let prompt = format!(
+                let mut prompt = format!(
                     "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
                     target_stage_id,
                     next_attempt_no,
@@ -936,6 +950,30 @@ impl FactoryEngine {
                     requirement.title,
                     requirement.description
                 );
+                if let Some(ref note_text) = operator_note {
+                    let decision_lbl = if approved {
+                        "approved"
+                    } else {
+                        "request_changes"
+                    };
+                    prompt.push_str(&format!(
+                        "\n\n## Operator Guidance from Stage Approval (`{}` · {decision_lbl})\n{note_text}\n",
+                        gated_attempt.stage_id
+                    ));
+                    let _ = with_store(store, |s| {
+                        s.set_attempt_recovery_prompt(&next_attempt.id, &prompt)?;
+                        s.insert_run_comment(&RunComment {
+                            id: format!("rc-gate-{}", Uuid::new_v4().simple()),
+                            run_id: run.id.clone(),
+                            requirement_id: requirement.id.clone(),
+                            stage_id: Some(gated_attempt.stage_id.clone()),
+                            attempt_id: Some(gated_attempt.id.clone()),
+                            body: format!("[stage_approval:{decision_lbl}] {note_text}"),
+                            created_at_ms: now_ms,
+                        })?;
+                        Ok(())
+                    });
+                }
                 let launched = match self
                     .launch_stage_attempt(
                         store,
@@ -2729,6 +2767,7 @@ impl FactoryEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn advance_after_stage_completion_v2(
         &self,
         store: &Mutex<FactoryStore>,
@@ -2737,6 +2776,9 @@ impl FactoryEngine {
         run: &Run,
         prior_attempts: &[StageAttempt],
         completed_attempt: &StageAttempt,
+        llm_arch_report: Option<ArchCheckReport>,
+        docs_diff_artifact: Option<&str>,
+        memory_proposals_json: Option<&str>,
     ) -> EngineResult<StageAdvanceOutcome> {
         let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2746,6 +2788,238 @@ impl FactoryEngine {
         let (ingested_draft_plan, next_serialized_conflict) = self
             .ingest_v2_stage_artifacts(store, project, run, &workflow, completed_attempt, now_ms)
             .await?;
+
+        // Phase D1 #24 & #27: Run declared Workflow v2 deterministic checks (`cross-arch`,
+        // `living-docs`) AND ingest verified `memory-proposals.json` proposals into SQLite!
+        let completed_stage_spec_pre = find_stage_v2(
+            &workflow,
+            &completed_attempt.stage_id,
+            completed_attempt.change_id.is_some(),
+        )
+        .ok();
+        let mut evaluated_v2_arch: Option<ArchCheckReport> = None;
+        let mut evaluated_v2_docs: Option<DocsCheckSummary> = None;
+        if let Some(st_spec) = completed_stage_spec_pre {
+            let wants_arch = st_spec.checks.iter().any(|c| c == "cross-arch");
+            let wants_docs = st_spec.checks.iter().any(|c| c == "living-docs");
+            if (wants_arch || wants_docs) && completed_attempt.verdict == Some(StageVerdict::Pass) {
+                let target_ws: RequirementWorkspace =
+                    if let Some(ref cid) = completed_attempt.change_id {
+                        with_store(store, |s| {
+                            Ok(s.list_changes(Some(&run.id), None)?
+                                .into_iter()
+                                .find(|c| c.id == *cid)
+                                .map(|c| c.workspace)
+                                .unwrap_or_else(|| run.workspace.clone()))
+                        })?
+                    } else {
+                        run.workspace.clone()
+                    };
+                let wt_mgr = WorktreeManager::new(self.work_root.clone());
+                let (changed_files, changed_entries, incomplete_reasons) = match wt_mgr
+                    .collect_workspace_diffs(self.transport.as_ref(), &target_ws)
+                    .await
+                {
+                    Ok(diffs) => (
+                        diffs.all_changed_files(),
+                        diffs.all_changed_entries(),
+                        diffs.incomplete_coverage_reasons(),
+                    ),
+                    Err(err) => (
+                        Vec::new(),
+                        Vec::new(),
+                        vec![format!("workspace diff collection error: {err}")],
+                    ),
+                };
+                let topology = load_optional_topology(project)?;
+                let stage_artifacts_dir = self
+                    .work_root
+                    .join("stages")
+                    .join(&completed_attempt.id)
+                    .join("artifacts");
+                let _ = self.transport.ensure_dir(&stage_artifacts_dir).await;
+
+                if wants_arch {
+                    let report = run_cross_arch_check(
+                        topology.as_ref(),
+                        &changed_files,
+                        &incomplete_reasons,
+                        llm_arch_report,
+                    );
+                    let bytes = serde_json::to_vec_pretty(&report)?;
+                    let sha = sha256_hex(&bytes);
+                    let file_name = format!("engine-arch-check-{}.json", &sha[..16]);
+                    let rel_path = format!("artifacts/{file_name}");
+                    let art_id = format!(
+                        "art-arch-{}",
+                        &sha256_hex(format!("{}:{sha}", completed_attempt.id).as_bytes())[..16]
+                    );
+                    self.transport
+                        .write_file_atomic(&stage_artifacts_dir.join(&file_name), &bytes)
+                        .await?;
+                    with_store(store, |s| {
+                        s.upsert_artifact(&ArtifactRecord {
+                            id: art_id,
+                            attempt_id: completed_attempt.id.clone(),
+                            name: "engine-arch-check.json".into(),
+                            sha256: sha,
+                            rel_path,
+                            mime_type: "application/json".into(),
+                            created_at_ms: now_ms,
+                        })?;
+                        Ok(())
+                    })?;
+                    evaluated_v2_arch = Some(report);
+                }
+                if wants_docs {
+                    let summary = evaluate_living_docs(&changed_entries, docs_diff_artifact);
+                    let bytes = serde_json::to_vec_pretty(&summary)?;
+                    let sha = sha256_hex(&bytes);
+                    let file_name = format!("engine-docs-check-{}.json", &sha[..16]);
+                    let rel_path = format!("artifacts/{file_name}");
+                    let art_id = format!(
+                        "art-docs-{}",
+                        &sha256_hex(format!("{}:{sha}", completed_attempt.id).as_bytes())[..16]
+                    );
+                    self.transport
+                        .write_file_atomic(&stage_artifacts_dir.join(&file_name), &bytes)
+                        .await?;
+                    with_store(store, |s| {
+                        s.upsert_artifact(&ArtifactRecord {
+                            id: art_id,
+                            attempt_id: completed_attempt.id.clone(),
+                            name: "docs-check.json".into(),
+                            sha256: sha,
+                            rel_path,
+                            mime_type: "application/json".into(),
+                            created_at_ms: now_ms,
+                        })?;
+                        Ok(())
+                    })?;
+                    evaluated_v2_docs = Some(summary);
+                }
+            }
+
+            // Phase D1 #24: Ingest verified `memory-proposals.json` in Workflow v2 whenever this
+            // stage passed AND declared `memory-proposals.json` in `outputs` OR `propose_promotions`!
+            let allows_proposals = st_spec
+                .outputs
+                .iter()
+                .any(|o| o.trim().trim_start_matches("artifacts/") == "memory-proposals.json")
+                || st_spec
+                    .memory
+                    .as_ref()
+                    .is_some_and(|m| !m.propose_promotions.is_empty());
+            if completed_attempt.verdict == Some(StageVerdict::Pass) && allows_proposals {
+                let raw_mem_json: Option<String> = match memory_proposals_json
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(s) => Some(s.to_string()),
+                    None => {
+                        let recorded_art: Option<(String, String)> = with_store(store, |s| {
+                            Ok(s.list_artifacts()?
+                                .into_iter()
+                                .rev()
+                                .find(|a| {
+                                    a.attempt_id == completed_attempt.id
+                                        && a.name == "memory-proposals.json"
+                                })
+                                .map(|a| (a.rel_path, a.sha256)))
+                        })?;
+                        let stage_dir = self.work_root.join("stages").join(&completed_attempt.id);
+                        let mem_path = match recorded_art.as_ref() {
+                            Some((rel, _)) => stage_dir.join(rel),
+                            None => stage_dir.join("artifacts").join("memory-proposals.json"),
+                        };
+                        if self.transport.path_exists(&mem_path).await.unwrap_or(false) {
+                            let (_, bytes) = self.transport.read_from_offset(&mem_path, 0).await?;
+                            if let Some((_, expected_sha)) = recorded_art {
+                                let actual_sha = sha256_hex(&bytes);
+                                if actual_sha != expected_sha {
+                                    return Err(EngineError::InvalidState(format!(
+                                        "memory-proposals.json SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+                                    )));
+                                }
+                            }
+                            let text = String::from_utf8(bytes).map_err(|e| {
+                                EngineError::InvalidArtifactSchema {
+                                    artifact: "memory-proposals.json",
+                                    reason: format!("invalid UTF-8: {e}"),
+                                }
+                            })?;
+                            if text.trim().is_empty() {
+                                None
+                            } else {
+                                Some(text)
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(raw_json) = raw_mem_json {
+                    let allowed_layers: Option<&[MemoryLayer]> = st_spec
+                        .memory
+                        .as_ref()
+                        .filter(|m| !m.propose_promotions.is_empty())
+                        .map(|m| m.propose_promotions.as_slice());
+                    let proposals =
+                        parse_memory_proposals(&raw_json, &run.id, &completed_attempt.id, now_ms)?;
+                    with_store(store, |s| {
+                        for prop in proposals {
+                            if let Some(allow) = allowed_layers
+                                && !allow.contains(&prop.target_layer)
+                            {
+                                continue;
+                            }
+                            s.register_memory_proposal_idempotent(&prop)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        let mut outcome = self
+            .advance_after_stage_completion_v2_transition(
+                store,
+                project,
+                requirement,
+                run,
+                &workflow,
+                prior_attempts,
+                completed_attempt,
+                ingested_draft_plan,
+                next_serialized_conflict,
+                evaluated_v2_arch.as_ref(),
+                now_ms,
+            )
+            .await?;
+        if outcome.arch_report.is_none() {
+            outcome.arch_report = evaluated_v2_arch;
+        }
+        if outcome.docs_summary.is_none() {
+            outcome.docs_summary = evaluated_v2_docs;
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_after_stage_completion_v2_transition(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        workflow: &WorkflowSpecV2,
+        prior_attempts: &[StageAttempt],
+        completed_attempt: &StageAttempt,
+        ingested_draft_plan: Option<(String, String)>,
+        next_serialized_conflict: Option<(StageAttempt, Option<GateRecord>)>,
+        evaluated_v2_arch: Option<&ArchCheckReport>,
+        now_ms: i64,
+    ) -> EngineResult<StageAdvanceOutcome> {
+        let workflow = workflow.clone();
 
         // P0 #2: If verified conflict completion for Repo A atomically consumed `completed_attempt`
         // and queued the NEXT serialized conflicted repository (Repo B) on this Change, launch
@@ -2797,6 +3071,40 @@ impl FactoryEngine {
 
         let mut target =
             resolve_attempt_v2_transition_target(store, &workflow, &run.id, &completed_attempt.id)?;
+
+        // Phase D1 #27: Enforce strict cross-arch blocking on Workflow v2 stages just like v1!
+        if let Some(arch_rep) = evaluated_v2_arch
+            && arch_rep.should_auto_backtrack(project.strict_arch_blocking)
+        {
+            let backtrack_key = completed_stage_spec.and_then(|st| {
+                if st.transitions.contains_key("backtrack_implement") {
+                    Some("backtrack_implement")
+                } else if st.transitions.contains_key("fail") {
+                    Some("fail")
+                } else {
+                    None
+                }
+            });
+            target = if let Some(key) = backtrack_key {
+                resolve_transition_target_from_key(
+                    &workflow,
+                    prior_attempts,
+                    &completed_attempt.stage_id,
+                    completed_attempt.change_id.as_deref(),
+                    Some(key),
+                    Some(StageVerdict::BacktrackImplement),
+                    completed_attempt.transition_reason.as_deref(),
+                )?
+            } else {
+                V2TransitionTarget::NeedsIntervention {
+                    reason: format!(
+                        "cross_arch_blocker: {} violation(s)",
+                        arch_rep.violations.len()
+                    ),
+                    auto_recoverable: false,
+                }
+            };
+        }
 
         // P1 #3: When a revised `implement` completes inside an active conflict chain (after
         // `test_review -> backtrack_implement` or `pr_signoff -> revise`), route the newly
@@ -3531,6 +3839,7 @@ impl FactoryEngine {
             gated_attempt,
             gate_request,
             chosen_transition,
+            operator_note,
             edited_plan_yaml,
             edited_target_repo_ids,
             edited_delivery_override,
@@ -3557,6 +3866,13 @@ impl FactoryEngine {
                     )
                 })?
                 .to_string();
+            let note = resp
+                .get("note")
+                .or_else(|| resp.get("feedback"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let edited_plan = resp
                 .get("plan_yaml")
                 .and_then(|v| v.as_str())
@@ -3590,6 +3906,7 @@ impl FactoryEngine {
                 att,
                 gate.request,
                 chosen,
+                note,
                 edited_plan,
                 edited_repos,
                 edited_delivery,
@@ -4528,12 +4845,37 @@ impl FactoryEngine {
                             )?;
                         }
 
-                        let prompt = build_v2_stage_prompt(
+                        let mut prompt = build_v2_stage_prompt(
                             &requirement,
                             next_stage,
                             Some(&format!("human:{chosen_transition}")),
                             &run.workspace,
                         );
+                        // Phase D1 #6: Inject operator steering/guidance note directly into the
+                        // launched next stage's prompt, persist in `recovery_context_json` (survives
+                        // admission-queue deferrals), AND persist it as a RunComment!
+                        if let Some(ref note_text) = operator_note {
+                            prompt.push_str(&format!(
+                                "\n\n## Operator Guidance from `{}` ({chosen_transition})\n{note_text}\n",
+                                gated_attempt.stage_id
+                            ));
+                            let _ = with_store(store, |s| {
+                                s.set_attempt_recovery_prompt(&next_att.id, &prompt)?;
+                                s.insert_run_comment(&RunComment {
+                                    id: format!("rc-hsd-{}", Uuid::new_v4().simple()),
+                                    run_id: run.id.clone(),
+                                    requirement_id: requirement.id.clone(),
+                                    stage_id: Some(gated_attempt.stage_id.clone()),
+                                    attempt_id: Some(gated_attempt.id.clone()),
+                                    body: format!(
+                                        "[{}:{chosen_transition}] {note_text}",
+                                        gated_attempt.stage_id
+                                    ),
+                                    created_at_ms: now_ms,
+                                })?;
+                                Ok(())
+                            });
+                        }
                         let (launched, _) = self
                             .launch_stage_attempt(
                                 store,
@@ -4701,6 +5043,52 @@ impl FactoryEngine {
                             )?;
                             Ok(())
                         })?;
+
+                        // Phase D1 #6: If the operator attached steering guidance on `plan_signoff`
+                        // (or any ChangeLoop-entering gate), record a RunComment and attach the
+                        // enriched prompt to every initial Change attempt before FIFO launch!
+                        if let Some(ref note_text) = operator_note {
+                            let _ = with_store(store, |s| {
+                                s.insert_run_comment(&RunComment {
+                                    id: format!("rc-hsd-{}", Uuid::new_v4().simple()),
+                                    run_id: run.id.clone(),
+                                    requirement_id: requirement.id.clone(),
+                                    stage_id: Some(gated_attempt.stage_id.clone()),
+                                    attempt_id: Some(gated_attempt.id.clone()),
+                                    body: format!(
+                                        "[{}:{chosen_transition}] {note_text}",
+                                        gated_attempt.stage_id
+                                    ),
+                                    created_at_ms: now_ms,
+                                })?;
+                                for att in &fanout_attempts {
+                                    let mut base = if let Ok(st_spec) = find_stage_v2(
+                                        &workflow,
+                                        &att.stage_id,
+                                        att.change_id.is_some(),
+                                    ) {
+                                        build_v2_stage_prompt(
+                                            &requirement,
+                                            st_spec,
+                                            att.transition_reason.as_deref(),
+                                            &run.workspace,
+                                        )
+                                    } else {
+                                        build_v2_stage_prompt_fallback(
+                                            &requirement,
+                                            &att.stage_id,
+                                            att.transition_reason.as_deref(),
+                                        )
+                                    };
+                                    base.push_str(&format!(
+                                        "\n\n## Operator Guidance from `{}` ({chosen_transition})\n{note_text}\n",
+                                        gated_attempt.stage_id
+                                    ));
+                                    s.set_attempt_recovery_prompt(&att.id, &base)?;
+                                }
+                                Ok(())
+                            });
+                        }
 
                         let mut first_launched = None;
                         for att in &fanout_attempts {
@@ -14286,7 +14674,7 @@ fn build_v2_stage_prompt(
     }
     if !stage.outputs.is_empty() {
         out.push_str(
-            "\n\n## Expected Artifacts\nWrite under this stage's `artifacts/` directory: ",
+            "\n\n## Expected Artifacts\nEmit via `factory_emit_artifact(name=..., content=...)` (writes to the stage's managed `artifacts/` directory — do NOT look for an `artifacts/` folder inside the git repo working directory): ",
         );
         out.push_str(
             &stage

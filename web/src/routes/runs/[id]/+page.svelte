@@ -279,6 +279,7 @@
 	let customText = $state<Record<string, string>>({});
 	let briefNotes = $state<Record<string, string>>({});
 	let editedPlanYaml = $state<Record<string, string>>({});
+	let gateSteeringNote = $state<Record<string, string>>({});
 	let planEditSeq = $state<Record<string, number>>({});
 	let acknowledgeBlockers = $state<Record<string, boolean>>({});
 	let acknowledgedForYaml = $state<Record<string, string>>({});
@@ -1561,17 +1562,40 @@
 										{/each}
 									</div>
 								{/if}
+								<label class="block space-y-1 text-xs">
+									<span class="text-[11px] font-semibold text-ctp-subtext0">
+										Steering / Additional Instructions (passed directly into the next stage's prompt):
+									</span>
+									<textarea
+										rows="2"
+										bind:value={gateSteeringNote[gate.id]}
+										placeholder="Optional guidance for Request Changes or Approval…"
+										class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+									></textarea>
+								</label>
 								<div class="flex gap-2">
 									<button
 										type="button"
-										onclick={() => void missionStore.resolveGate(gate.id, { approved: true })}
+										onclick={() => {
+											const note = (gateSteeringNote[gate.id] ?? '').trim();
+											void missionStore.resolveGate(gate.id, {
+												approved: true,
+												...(note ? { note } : {})
+											});
+										}}
 										class="rounded-md bg-ctp-action-success hover:bg-ctp-action-success-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-success-text cursor-pointer"
 									>
 										Record Stage Approval
 									</button>
 									<button
 										type="button"
-										onclick={() => void missionStore.resolveGate(gate.id, { approved: false })}
+										onclick={() => {
+											const note = (gateSteeringNote[gate.id] ?? '').trim();
+											void missionStore.resolveGate(gate.id, {
+												approved: false,
+												...(note ? { note } : {})
+											});
+										}}
 										class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-xs text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
 									>
 										Request Changes
@@ -1823,14 +1847,30 @@
 									</label>
 								{/if}
 
+								<label class="block space-y-1 text-xs">
+									<span class="text-[11px] font-semibold text-ctp-subtext0">
+										Steering / Additional Instructions (injected into the next stage's prompt on Revise or Approve):
+									</span>
+									<textarea
+										rows="2"
+										bind:value={gateSteeringNote[gate.id]}
+										placeholder="Optional instructions for the agent (e.g. specific changes to make on Revise)…"
+										class="w-full rounded border border-ctp-surface1 bg-ctp-base p-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
+									></textarea>
+								</label>
+
 								<div class="flex flex-wrap gap-2">
 									{#each hsd.transitions as tr, idx (tr)}
 										<button
 											type="button"
 											onclick={() => {
 												const yaml = (editedPlanYaml[gate.id] ?? '').trim();
+												const note = (gateSteeringNote[gate.id] ?? '').trim();
 												const effectiveYamlKey = hsd.allow_plan_edit ? yaml : '';
 												const payload: Record<string, JsonValue> = { transition: tr };
+												if (note) {
+													payload.note = note;
+												}
 												if (hsd.allow_plan_edit && yaml.length > 0) {
 													payload.plan_yaml = yaml;
 												}

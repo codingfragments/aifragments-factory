@@ -7,6 +7,27 @@ use rusqlite::{ErrorCode, OptionalExtension, params};
 
 use crate::{FactoryStore, StoreError, StoreResult, collect_rows, decode_enum, encode_enum};
 
+/// Returns `true` when `att` enters an `implement` remediation cycle (backtrack, human revise,
+/// PR review comment, requested changes, or CI failure) so `changes.review_cycle_count` increments
+/// accurately (Phase D1 #28).
+pub(crate) fn is_remediation_implement_attempt(att: &StageAttempt) -> bool {
+    if att.stage_id != "implement" {
+        return false;
+    }
+    let Some(raw) = att.transition_reason.as_deref() else {
+        return false;
+    };
+    let norm = raw.strip_prefix("sensor:").unwrap_or(raw);
+    matches!(
+        norm,
+        "backtrack_implement"
+            | "human:revise"
+            | "review_comment"
+            | "changes_requested"
+            | "ci_failed"
+    )
+}
+
 impl FactoryStore {
     // ---- Plans ----
 
@@ -2329,8 +2350,8 @@ impl FactoryStore {
                 let changes = self.list_changes(Some(run_id), None)?;
                 let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![agg_s, now_ms, run_id],
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![agg_s, next_attempt.stage_id, now_ms, run_id],
                 )?;
                 if record_schedule_loop_intent {
                     let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
@@ -2387,8 +2408,8 @@ impl FactoryStore {
                 let changes = self.list_changes(Some(run_id), None)?;
                 let agg_s = encode_enum(&aggregate_run_status_from_changes(&changes))?;
                 tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![agg_s, now_ms, run_id],
+                    "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![agg_s, next_attempt.stage_id, now_ms, run_id],
                 )?;
                 if record_schedule_loop_intent {
                     let payload = serde_json::json!({ "kind": "schedule_loop" }).to_string();
@@ -2973,16 +2994,21 @@ impl FactoryStore {
                         _ => ChangeStatus::Queued,
                     };
                     let ch_s_str = encode_enum(&ch_s)?;
+                    let rev_inc = i64::from(is_remediation_implement_attempt(next_att));
                     tx.execute(
-                        "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                        "UPDATE changes
+                         SET status = ?1,
+                             current_stage = ?2,
+                             review_cycle_count = review_cycle_count + ?6,
+                             updated_at_ms = ?3
                          WHERE id = ?4 AND run_id = ?5",
-                        params![ch_s_str, next_att.stage_id, now_ms, cid, run_id],
+                        params![ch_s_str, next_att.stage_id, now_ms, cid, run_id, rev_inc],
                     )?;
                     let changes = self.list_changes(Some(run_id), None)?;
                     let agg = encode_enum(&aggregate_run_status_from_changes(&changes))?;
                     tx.execute(
-                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                        params![agg, now_ms, run_id],
+                        "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                        params![agg, next_att.stage_id, now_ms, run_id],
                     )?;
                 } else {
                     tx.execute(
@@ -3306,10 +3332,15 @@ impl FactoryStore {
                             _ => ChangeStatus::Queued,
                         };
                         let next_ch_s = encode_enum(&next_ch_status)?;
+                        let rev_inc = i64::from(is_remediation_implement_attempt(succ));
                         tx.execute(
-                            "UPDATE changes SET status = ?1, current_stage = ?2, updated_at_ms = ?3
+                            "UPDATE changes
+                             SET status = ?1,
+                                 current_stage = ?2,
+                                 review_cycle_count = review_cycle_count + ?6,
+                                 updated_at_ms = ?3
                              WHERE id = ?4 AND run_id = ?5",
-                            params![next_ch_s, succ.stage_id, now_ms, change_id, run_id],
+                            params![next_ch_s, succ.stage_id, now_ms, change_id, run_id, rev_inc],
                         )?;
                     } else if succ.change_id.is_none() {
                         // Outer successor (e.g. `all_merged -> doc`): update Run stage & keep Running/Waiting!
@@ -3335,10 +3366,17 @@ impl FactoryStore {
                     agg = RunStatus::Running;
                 }
                 let agg_s = encode_enum(&agg)?;
-                tx.execute(
-                    "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                    params![agg_s, now_ms, run_id],
-                )?;
+                if let Some(succ) = successor_attempt {
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                        params![agg_s, succ.stage_id, now_ms, run_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE runs SET status = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                        params![agg_s, now_ms, run_id],
+                    )?;
+                }
             }
 
             Ok(())

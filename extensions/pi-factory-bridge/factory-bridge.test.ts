@@ -1139,4 +1139,61 @@ describe("factory-bridge runtime invariants", () => {
     expect(eventsAfter).toContain('"transition":"pass"');
     await h.fire("session_shutdown", {});
   });
+
+  test("Phase D1 #26 & #29: resolves model-family fallback rates when gateway reports cost=0 and skips post-complete 0-token aborted turns", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-aigw-cost-fallback",
+      models: [{ provider: "ai-gw-anthropic-1m", id: "claude-opus-5-5", thinking: "high" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: 10.0,
+      fallback_rates: {
+        "claude-opus": {
+          input_per_million: 15.0,
+          output_per_million: 75.0,
+          cache_read_per_million: 1.5,
+        },
+      },
+    });
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    h.availableModels.push({ provider: "ai-gw-anthropic-1m", id: "claude-opus-5-5" });
+    h.ctx.model = { provider: "ai-gw-anthropic-1m", id: "claude-opus-5-5" };
+    factoryBridgeExtension(h.api() as never);
+    await h.fire("session_start", {});
+
+    // Simulate AI Gateway reporting cost.total = 0 alongside real token counts!
+    await h.fire("turn_end", {
+      turnIndex: 1,
+      outcome: "success",
+      message: {
+        usage: {
+          input: 100_000,
+          output: 10_000,
+          cacheRead: 1_000_000,
+          cost: { total: 0 },
+        },
+      },
+    });
+
+    // Complete stage, then fire synthetic 0-token trailing turn_end (should be suppressed!)
+    await h.tools
+      .get("factory_complete_stage")!
+      .execute("c-done", { verdict: "pass", summary: "done" }, undefined, undefined, h.ctx);
+    await h.fire("turn_end", {
+      turnIndex: 2,
+      outcome: "aborted",
+      message: { usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0 } } },
+    });
+
+    const events = fs
+      .readFileSync(path.join(stageDir, "events.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const turnEnds = events.filter((e) => e.kind === "turn_ended");
+    expect(turnEnds).toHaveLength(1);
+    // 0.1M * 15 + 0.01M * 75 + 1.0M * 1.5 = 1.5 + 0.75 + 1.5 = 3.75 USD
+    expect(turnEnds[0].cost_usd).toBeCloseTo(3.75, 5);
+    await h.fire("session_shutdown", {});
+  });
 });

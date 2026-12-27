@@ -4273,6 +4273,20 @@ impl FactoryStore {
             .map(ToOwned::to_owned))
     }
 
+    /// Persist a custom prompt payload in `stage_attempts.recovery_context_json` so queued /
+    /// deferred FIFO launches preserve operator steering notes across admission & restarts
+    /// (Phase D1 #6).
+    pub fn set_attempt_recovery_prompt(&self, attempt_id: &str, prompt: &str) -> StoreResult<()> {
+        let payload = serde_json::json!({ "prompt": prompt }).to_string();
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                params![payload, attempt_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Atomically create a `factory-controller-recover` attempt for a currently stuck `NeedsIntervention`
     /// attempt, restoring Change (if Change-scoped and on the active Plan) and Run to `Running`
     /// inside ONE `BEGIN IMMEDIATE` transaction (PR 0 P0 #2 & P0 #4 & P1 #10).
@@ -6088,6 +6102,17 @@ impl FactoryStore {
                     next_attempt.started_at_ms,
                 ],
             )?;
+            if let Some(ref cid) = next_attempt.change_id {
+                let rev_inc = i64::from(crate::v2::is_remediation_implement_attempt(next_attempt));
+                tx.execute(
+                    "UPDATE changes
+                     SET current_stage = ?1,
+                         review_cycle_count = review_cycle_count + ?4,
+                         updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?5",
+                    params![next_attempt.stage_id, now_ms, cid, rev_inc, run_id],
+                )?;
+            }
             if let Some(ref pj) = pr_json {
                 tx.execute(
                     "UPDATE runs SET status = ?1, current_stage = ?2, pr_set_json = ?3, updated_at_ms = ?4 WHERE id = ?5",

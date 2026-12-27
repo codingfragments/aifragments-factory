@@ -384,15 +384,23 @@ pub async fn reconcile_unconsumed_human_stage_decisions(state: &AppState) -> Res
                 });
             }
             Err(err) => {
-                let retry_in = state.record_gate_reconcile_failure(
-                    "human_stage_decision",
-                    &gate_id,
-                    std::time::Instant::now(),
-                );
-                warn!(
-                    "human stage decision reconciliation failed for {run_id}/{gate_id} (retrying in {}s): {err}",
-                    retry_in.as_secs()
-                );
+                let err_str = err.to_string();
+                if err_str.contains("already consumed") {
+                    state.clear_gate_reconcile_backoff("human_stage_decision", &gate_id);
+                    tracing::debug!(
+                        "human stage decision gate {run_id}/{gate_id} was already consumed concurrently"
+                    );
+                } else {
+                    let retry_in = state.record_gate_reconcile_failure(
+                        "human_stage_decision",
+                        &gate_id,
+                        std::time::Instant::now(),
+                    );
+                    warn!(
+                        "human stage decision reconciliation failed for {run_id}/{gate_id} (retrying in {}s): {err_str}",
+                        retry_in.as_secs()
+                    );
+                }
             }
         }
     }
