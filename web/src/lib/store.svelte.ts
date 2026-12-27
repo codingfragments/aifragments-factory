@@ -46,6 +46,7 @@ import type {
 	PollPrResponse,
 	PromoteRunToStackedResponse,
 	Project,
+	ProjectReadmeResponse,
 	RefreshHarnessCatalogRequest,
 	RefreshHarnessCatalogResponse,
 	Repository,
@@ -55,6 +56,8 @@ import type {
 	StartHarnessTestRequest,
 	StartRequirementRequest,
 	SteerMode,
+	TestThisRequest,
+	TestThisResponse,
 	UpdateProjectRequest,
 	UpdateRepositorySettingsRequest,
 	UpdateRunAutoMergeResponse,
@@ -2235,6 +2238,75 @@ export class FactoryMissionStore {
 			this.showNotice('error', msg);
 			return { ok: false, error: msg };
 		}
+	}
+
+	/** Phase D3 #23: Mode-aware Project README fetch (browser-memory preview in Static Demo!). */
+	async getProjectReadme(projectId: string): Promise<ProjectReadmeResponse> {
+		if (this.staticMode) {
+			const proj = this.snapshot.projects.find((p) => p.id === projectId);
+			const repos = this.snapshot.repositories.filter((r) => r.project_id === projectId);
+			return {
+				project_id: projectId,
+				project_name: proj?.name ?? projectId,
+				readmes: repos.map((r) => ({
+					repo_id: r.id,
+					repo_slug: r.slug,
+					filename: 'README.md',
+					content: `# ${proj?.name ?? projectId} (${r.slug})\n\nStatic Demo Mode README preview (no live daemon network call).\n\n- Default branch: \`${r.default_branch}\`\n- Arch role: \`${r.arch_role}\`\n`,
+					truncated: false
+				}))
+			};
+		}
+		if (!this.connected) {
+			throw new Error('Coordinator daemon is disconnected — reconnect to read project README.');
+		}
+		return factoryApi.getProjectReadme(
+			projectId,
+			DEFAULT_API_BASE,
+			this.modeAbortController?.signal
+		);
+	}
+
+	/** Phase D3 #21 & #22: Mode-aware non-destructive scratch worktree launcher (no network in Static Demo!). */
+	async launchProjectTestThis(
+		projectId: string,
+		req: TestThisRequest = {}
+	): Promise<TestThisResponse> {
+		if (this.staticMode) {
+			const proj = this.snapshot.projects.find((p) => p.id === projectId);
+			const repos = this.snapshot.repositories.filter(
+				(r) => r.project_id === projectId && (!req.repo_id || r.id === req.repo_id)
+			);
+			const wr = this.snapshot.default_work_root || '~/.aifragments-factory/work';
+			return {
+				ok: true,
+				project_id: projectId,
+				entries: repos.map((r) => {
+					const scratch = `${wr}/tmp/test-${proj?.slug ?? projectId}-${r.slug}-demo`;
+					return {
+						repo_id: r.id,
+						repo_slug: r.slug,
+						git_ref: req.git_ref?.trim() || r.default_branch,
+						scratch_path: scratch,
+						fish_cd_cmd: `cd '${scratch}'`,
+						cleanup_cmd: '',
+						fallback_note:
+							'Static Demo preview — connect to a live factoryd to create a real scratch worktree.'
+					};
+				})
+			};
+		}
+		if (!this.connected) {
+			throw new Error(
+				'Coordinator daemon is disconnected — reconnect to create a scratch worktree.'
+			);
+		}
+		return factoryApi.launchProjectTestThis(
+			projectId,
+			req,
+			DEFAULT_API_BASE,
+			this.modeAbortController?.signal
+		);
 	}
 
 	async updateNodeHarnesses(

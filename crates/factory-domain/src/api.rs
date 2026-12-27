@@ -1326,6 +1326,10 @@ pub struct TestThisWorktreeEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub manual_focus_command: Option<String>,
+    /// Disclosed fallback note whenever the requested merged commit was unavailable locally and the default branch was used instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

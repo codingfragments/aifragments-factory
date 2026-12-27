@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { factoryApi } from '$lib/api';
+	import { missionStore } from '$lib/store.svelte';
 	import type { TestThisResponse } from '$lib/generated';
 	import CopyPill from './CopyPill.svelte';
 
@@ -20,13 +20,16 @@
 	let launching = $state(false);
 	let error = $state<string | null>(null);
 	let result = $state<TestThisResponse | null>(null);
+	let reqSeq = 0;
 
 	$effect(() => {
 		if (!dialogEl) return;
 		if (open) {
+			reqSeq += 1;
 			gitRef = initialRef;
 			error = null;
 			result = null;
+			launching = false;
 			if (!dialogEl.open) dialogEl.showModal();
 		} else if (dialogEl.open) {
 			dialogEl.close();
@@ -34,18 +37,26 @@
 	});
 
 	async function handleCreateScratch() {
+		const seq = ++reqSeq;
+		const targetProjectId = projectId;
+		const targetRunId = runId;
 		launching = true;
 		error = null;
+		result = null;
 		try {
-			result = await factoryApi.launchProjectTestThis(projectId, {
-				...(runId ? { run_id: runId } : {}),
+			const res = await missionStore.launchProjectTestThis(targetProjectId, {
+				...(targetRunId ? { run_id: targetRunId } : {}),
 				...(gitRef.trim() ? { git_ref: gitRef.trim() } : {}),
 				launch_rex: launchRex
 			});
+			if (seq !== reqSeq || targetProjectId !== projectId || targetRunId !== runId) return;
+			result = res;
 		} catch (err) {
+			if (seq !== reqSeq || targetProjectId !== projectId || targetRunId !== runId) return;
+			result = null;
 			error = err instanceof Error ? err.message : String(err);
 		} finally {
-			launching = false;
+			if (seq === reqSeq) launching = false;
 		}
 	}
 </script>
@@ -102,10 +113,14 @@
 				<div class="flex items-center gap-2">
 					<button
 						type="submit"
-						disabled={launching}
+						disabled={launching || (!missionStore.staticMode && !missionStore.connected)}
 						class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
 					>
-						{launching ? 'Creating scratch worktree…' : 'Create Scratch Worktree'}
+						{launching
+							? 'Creating scratch worktree…'
+							: missionStore.staticMode
+								? 'Preview Scratch Worktree (Demo)'
+								: 'Create Scratch Worktree'}
 					</button>
 				</div>
 			</form>
@@ -131,12 +146,17 @@
 									detached @ {entry.git_ref}
 								</span>
 							</div>
+							{#if entry.fallback_note}
+								<p class="text-[11px] text-ctp-status-yellow">{entry.fallback_note}</p>
+							{/if}
 							<div class="flex flex-wrap items-center gap-1.5">
 								<CopyPill label="cd" value={entry.fish_cd_cmd} compact />
 								{#if entry.manual_focus_command}
 									<CopyPill label="rex" value={entry.manual_focus_command} compact />
 								{/if}
-								<CopyPill label="cleanup" value={entry.cleanup_cmd} compact />
+								{#if entry.cleanup_cmd}
+									<CopyPill label="cleanup" value={entry.cleanup_cmd} compact />
+								{/if}
 							</div>
 						</div>
 					{/each}

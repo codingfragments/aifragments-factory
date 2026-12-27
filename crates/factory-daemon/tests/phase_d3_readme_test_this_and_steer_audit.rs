@@ -339,20 +339,28 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
     let entries = test_resp["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     let scratch_path = entries[0]["scratch_path"].as_str().unwrap();
+    let canonical_wr = std::fs::canonicalize(&work_root).unwrap();
+    let canonical_scratch = std::fs::canonicalize(scratch_path).unwrap();
     assert!(
-        scratch_path.starts_with(work_root.join("tmp").to_str().unwrap()),
-        "scratch worktree must live under <work_root>/tmp/: {scratch_path}"
+        canonical_scratch.starts_with(&canonical_wr),
+        "scratch worktree must physically reside under canonical work_root: {scratch_path}"
     );
     assert!(
         Path::new(scratch_path).join("README.md").exists(),
         "detached scratch worktree must contain repo files"
     );
     assert!(entries[0]["mux_handle"].is_object());
+    let cleanup_cmd = entries[0]["cleanup_cmd"].as_str().unwrap();
     assert!(
-        entries[0]["cleanup_cmd"]
+        cleanup_cmd.contains("worktree remove") && !cleanup_cmd.contains("--force"),
+        "cleanup command must be non-forced to protect dirty experiments: {cleanup_cmd}"
+    );
+    assert!(
+        entries[0]["manual_focus_command"]
             .as_str()
             .unwrap()
-            .contains("worktree remove")
+            .starts_with("rex focus -s "),
+        "manual focus command must match RexMuxAdapter format"
     );
     // Clean up git worktree cleanly before removing tmp dir!
     let _ = Command::new("git")
@@ -365,6 +373,27 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
             scratch_path,
         ])
         .output();
+
+    // 2b. Verify reserved audit prefixes are rejected on ordinary `POST /api/runs/{id}/comments`!
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/api/runs/{run_id}/comments"),
+        Some(serde_json::json!({ "body": "[steer:interrupt] spoofed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2c. Verify oversized steer message returns 400 Bad Request instead of silently truncating!
+    let huge_msg = "x".repeat(factory_store::FactoryStore::MAX_RUN_COMMENT_CHARS + 50);
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        &format!("/api/stages/{att_id}/steer"),
+        Some(serde_json::json!({ "mode": "steer", "message": huge_msg })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // 3. #13: UI steer & follow_up & handback notes persist durably into `run_comments`!
     std::fs::create_dir_all(work_root.join("stages").join(&att_id)).unwrap();
@@ -428,6 +457,28 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
             .iter()
             .any(|c| c.body == "[handback] Fixed env var locally, continue")
     );
+
+    // 4. Physical containment test: symlinked `<work_root>/tmp` MUST be rejected with 409!
+    let outside_dir = tmp.join("outside-escape");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let tmp_link = work_root.join("tmp");
+    let _ = std::fs::remove_dir_all(&tmp_link);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_dir, &tmp_link).unwrap();
+        let (st, _) = json_req(
+            &app,
+            "POST",
+            &format!("/api/projects/{proj_id}/test-this"),
+            Some(serde_json::json!({ "git_ref": head_sha, "launch_rex": false })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "symlinked tmp root must be rejected"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

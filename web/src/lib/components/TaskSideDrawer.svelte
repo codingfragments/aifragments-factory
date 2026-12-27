@@ -14,6 +14,7 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
+	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
@@ -150,7 +151,7 @@
 	const runComments = $derived(
 		run
 			? (missionStore.snapshot.run_comments ?? [])
-					.filter((c) => c.run_id === run.id)
+					.filter((c) => c.run_id === run.id && !isStageAuditCommentBody(c.body))
 					.sort((a, b) => a.created_at_ms - b.created_at_ms)
 			: []
 	);
@@ -523,42 +524,6 @@
 	function isBriefChunkOpen(gateId: string, idx: number): boolean {
 		const k = briefChunkKey(gateId, idx);
 		return k in briefChunkOpenState ? briefChunkOpenState[k] : idx === 0;
-	}
-
-	function formatFullBriefMarkdown(req: {
-		title: string;
-		goal: string;
-		tray?: {
-			running_summary?: string | null;
-			key_context: string[];
-			open_questions: string[];
-		} | null;
-		chunks: Array<{
-			title: string;
-			purpose?: string | null;
-			main_point: string;
-			key_points: string[];
-			details?: string | null;
-			remember: string[];
-		}>;
-	}): string {
-		const lines: string[] = [`# ${req.title}`, '', req.goal, ''];
-		if (req.tray) {
-			if (req.tray.running_summary) lines.push(`> ${req.tray.running_summary}`, '');
-			if (req.tray.key_context.length > 0) {
-				lines.push('**Context:** ' + req.tray.key_context.join(' · '), '');
-			}
-		}
-		req.chunks.forEach((c, idx) => {
-			lines.push(`## ${idx + 1}. ${c.title}`, '');
-			if (c.purpose) lines.push(`*${c.purpose}*`, '');
-			lines.push(c.main_point, '');
-			for (const kp of c.key_points) lines.push(`- ${kp}`);
-			if (c.key_points.length > 0) lines.push('');
-			if (c.details) lines.push(c.details, '');
-			if (c.remember.length > 0) lines.push(`**Remember:** ${c.remember.join(' · ')}`, '');
-		});
-		return lines.join('\n');
 	}
 
 	const latestPlanForRun = $derived.by(() => {
@@ -1533,7 +1498,7 @@
 						</h3>
 						{#if targetSteerAttempt}
 							<span class="rounded border border-ctp-peach/45 bg-ctp-peach/12 px-1.5 py-0.2 font-mono text-[10px] text-ctp-peach">
-								Target: {attemptLabel(targetSteerAttempt)}
+								Target: {attemptLabel(targetSteerAttempt)} #{targetSteerAttempt.attempt_no}
 							</span>
 						{/if}
 					</div>

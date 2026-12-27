@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { factoryApi } from '$lib/api';
 	import MarkdownView from './MarkdownView.svelte';
+	import { missionStore } from '$lib/store.svelte';
 	import type { ProjectReadmeResponse } from '$lib/generated';
 
 	interface Props {
@@ -18,12 +18,17 @@
 	let data = $state<ProjectReadmeResponse | null>(null);
 	let selectedRepoId = $state<string>('');
 	let loadedForProject = $state<string>('');
+	let reqSeq = 0;
 
 	$effect(() => {
 		if (!dialogEl) return;
 		if (open) {
 			if (!dialogEl.open) dialogEl.showModal();
 			if (projectId && loadedForProject !== projectId) {
+				// Clear prior project's content immediately so stale README never flashes across switches!
+				data = null;
+				error = null;
+				selectedRepoId = '';
 				void loadReadme(projectId);
 			}
 		} else if (dialogEl.open) {
@@ -32,17 +37,21 @@
 	});
 
 	async function loadReadme(pid: string) {
+		const seq = ++reqSeq;
 		loading = true;
 		error = null;
 		try {
-			const res = await factoryApi.getProjectReadme(pid);
+			const res = await missionStore.getProjectReadme(pid);
+			if (seq !== reqSeq || pid !== projectId) return;
 			data = res;
 			loadedForProject = pid;
 			selectedRepoId = res.readmes[0]?.repo_id ?? '';
 		} catch (err) {
+			if (seq !== reqSeq || pid !== projectId) return;
+			data = null;
 			error = err instanceof Error ? err.message : String(err);
 		} finally {
-			loading = false;
+			if (seq === reqSeq) loading = false;
 		}
 	}
 
@@ -101,7 +110,7 @@
 
 		<div class="flex-1 overflow-y-auto p-5">
 			{#if loading && !data}
-				<p class="text-xs text-ctp-subtext0">Loading README via Coordinator API…</p>
+				<p class="text-xs text-ctp-subtext0">Loading README…</p>
 			{:else if error}
 				<div class="rounded-lg border border-ctp-red/45 bg-ctp-red/12 p-3 text-xs text-ctp-status-red">
 					{error}

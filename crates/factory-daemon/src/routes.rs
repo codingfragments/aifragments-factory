@@ -956,10 +956,21 @@ async fn post_steer_stage(
         HarnessCommand::Abort { .. } => None,
         _ => None,
     };
+    if let Some(ref audit_body) = steer_audit_body
+        && audit_body.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS
+    {
+        return Err(ApiError::BadRequest(format!(
+            "steer message exceeds {} characters",
+            FactoryStore::MAX_RUN_COMMENT_CHARS.saturating_sub(20)
+        )));
+    }
 
     if state.demo_mode {
-        if let Some(ref audit_body) = steer_audit_body {
-            record_stage_audit_comment(&state, &attempt, audit_body);
+        let mut audit_failures = Vec::new();
+        if let Some(ref audit_body) = steer_audit_body
+            && let Err(err) = record_stage_audit_comment(&state, &attempt, audit_body)
+        {
+            audit_failures.push(format!("audit log persistence failed: {err}"));
         }
         state.broadcast(DaemonSseEvent::StateUpdated {
             reason: "demo_steer".into(),
@@ -968,7 +979,7 @@ async fn post_steer_stage(
         return Ok(Json(CommandAck {
             ok: true,
             seq: 1,
-            dispatch_failures: Vec::new(),
+            dispatch_failures: audit_failures,
         }));
     }
 
@@ -1044,19 +1055,27 @@ async fn post_steer_stage(
         .dispatch_inbox_command(&attempt_id, &handle, command)
         .await?;
 
-    // Phase D3 #13: Persist UI steer / follow-up note durably so Decisions & Q&A surfaces it!
+    // Phase D3 #13: Persist UI steer / follow-up note durably (reporting any persistence failure in
+    // `dispatch_failures` rather than failing the already-dispatched command or losing it silently!).
+    let mut dispatch_failures = Vec::new();
     if let Some(ref audit_body) = steer_audit_body {
-        record_stage_audit_comment(&state, &attempt, audit_body);
-        state.broadcast(DaemonSseEvent::StateUpdated {
-            reason: "stage_steered".into(),
-            ts_ms: chrono::Utc::now().timestamp_millis(),
-        });
+        match record_stage_audit_comment(&state, &attempt, audit_body) {
+            Ok(()) => {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "stage_steered".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            Err(err) => {
+                dispatch_failures.push(format!("steer audit persistence failed: {err}"));
+            }
+        }
     }
 
     Ok(Json(CommandAck {
         ok: true,
         seq,
-        dispatch_failures: Vec::new(),
+        dispatch_failures,
     }))
 }
 
@@ -1080,6 +1099,14 @@ async fn post_handback_stage(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("[handback] {s}"));
+    if let Some(ref body) = handback_note
+        && body.chars().count() > FactoryStore::MAX_RUN_COMMENT_CHARS
+    {
+        return Err(ApiError::BadRequest(format!(
+            "handback note exceeds {} characters",
+            FactoryStore::MAX_RUN_COMMENT_CHARS.saturating_sub(12)
+        )));
+    }
 
     if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1106,8 +1133,11 @@ async fn post_handback_stage(
             store.upsert_stage_attempt(&attempt)?;
             store.update_run_status(&attempt.run_id, next_run, None, now_ms)?;
         }
-        if let Some(ref body) = handback_note {
-            record_stage_audit_comment(&state, &attempt, body);
+        let mut audit_failures = Vec::new();
+        if let Some(ref body) = handback_note
+            && let Err(err) = record_stage_audit_comment(&state, &attempt, body)
+        {
+            audit_failures.push(format!("handback audit persistence failed: {err}"));
         }
         state.broadcast(DaemonSseEvent::StateUpdated {
             reason: "demo_handback".into(),
@@ -1116,7 +1146,7 @@ async fn post_handback_stage(
         return Ok(Json(CommandAck {
             ok: true,
             seq: 1,
-            dispatch_failures: Vec::new(),
+            dispatch_failures: audit_failures,
         }));
     }
 
@@ -1134,44 +1164,59 @@ async fn post_handback_stage(
         .await?;
 
     // Phase D3 #13: Persist non-empty handback note durably for Decisions & Q&A!
+    let mut dispatch_failures = Vec::new();
     if let Some(ref body) = handback_note {
-        record_stage_audit_comment(&state, &attempt, body);
-        state.broadcast(DaemonSseEvent::StateUpdated {
-            reason: "stage_handback".into(),
-            ts_ms: chrono::Utc::now().timestamp_millis(),
-        });
+        match record_stage_audit_comment(&state, &attempt, body) {
+            Ok(()) => {
+                state.broadcast(DaemonSseEvent::StateUpdated {
+                    reason: "stage_handback".into(),
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            Err(err) => {
+                dispatch_failures.push(format!("handback audit persistence failed: {err}"));
+            }
+        }
     }
 
     Ok(Json(CommandAck {
         ok: true,
         seq,
-        dispatch_failures: Vec::new(),
+        dispatch_failures,
     }))
 }
 
-fn record_stage_audit_comment(state: &AppState, attempt: &StageAttempt, raw_body: &str) {
-    let trimmed = raw_body.trim();
-    if trimmed.is_empty() {
-        return;
+fn record_stage_audit_comment(
+    state: &AppState,
+    attempt: &StageAttempt,
+    raw_body: &str,
+) -> Result<(), String> {
+    let body = raw_body.trim();
+    if body.is_empty() {
+        return Ok(());
     }
-    let body: String = trimmed
-        .chars()
-        .take(factory_store::FactoryStore::MAX_RUN_COMMENT_CHARS)
-        .collect();
-    if let Ok(store) = state.store.lock()
-        && let Ok(runs) = store.list_runs()
-        && let Some(run) = runs.into_iter().find(|r| r.id == attempt.run_id)
-    {
-        let _ = store.insert_run_comment(&RunComment {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store mutex poisoned".to_string())?;
+    let run = store
+        .list_runs()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.id == attempt.run_id)
+        .ok_or_else(|| format!("run `{}` not found", attempt.run_id))?;
+    store
+        .insert_run_comment(&RunComment {
             id: format!("rc-{}", Uuid::new_v4().simple()),
             run_id: attempt.run_id.clone(),
             requirement_id: run.requirement_id,
             stage_id: Some(attempt.stage_id.clone()),
             attempt_id: Some(attempt.id.clone()),
-            body,
+            body: body.to_string(),
             created_at_ms: chrono::Utc::now().timestamp_millis(),
-        });
-    }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn post_focus_rex(
@@ -3245,6 +3290,11 @@ async fn post_run_comment(
             "comment body exceeds {} characters",
             FactoryStore::MAX_RUN_COMMENT_CHARS
         )));
+    }
+    if body.starts_with("[steer:") || body.starts_with("[handback]") {
+        return Err(ApiError::BadRequest(
+            "prefixes `[steer:` and `[handback]` are reserved for system-recorded steering/handback audit entries".into(),
+        ));
     }
     if let Some(ref attempt_id) = req.attempt_id
         && !attempt_id.trim().is_empty()
@@ -8367,9 +8417,64 @@ async fn get_project_readme(
                     break;
                 }
             }
-        } else {
+        } else if StdPath::new(&resolved.git_dir).join("HEAD").exists() {
+            // Bounded bare-mirror read: inspect object type (`blob`) & exact byte size BEFORE
+            // calling `git show` so multi-MB files are NEVER buffered into memory!
             for candidate in ["README.md", "readme.md", "README.MD", "README"] {
                 let spec = format!("{}:{candidate}", resolved.base_ref);
+                let Ok(type_out) = state
+                    .transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            resolved.git_dir.clone(),
+                            "cat-file".into(),
+                            "-t".into(),
+                            spec.clone(),
+                        ],
+                        None,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if type_out.exit_code != 0 || type_out.stdout.trim() != "blob" {
+                    continue;
+                }
+                let Ok(size_out) = state
+                    .transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            resolved.git_dir.clone(),
+                            "cat-file".into(),
+                            "-s".into(),
+                            spec.clone(),
+                        ],
+                        None,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(blob_bytes) = size_out.stdout.trim().parse::<usize>() else {
+                    continue;
+                };
+                if blob_bytes > MAX_README_BYTES {
+                    found = Some((
+                        candidate.to_string(),
+                        format!(
+                            "*{candidate} in `{}` is {} bytes (exceeds the 256 KiB preview limit).*",
+                            repo.slug, blob_bytes
+                        ),
+                        true,
+                    ));
+                    break;
+                }
                 if let Ok(out) = state
                     .transport
                     .exec(
@@ -8386,16 +8491,7 @@ async fn get_project_readme(
                     .await
                     && out.exit_code == 0
                 {
-                    let mut text = out.stdout;
-                    let truncated = text.len() > MAX_README_BYTES;
-                    if truncated {
-                        let mut end = MAX_README_BYTES;
-                        while end > 0 && !text.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        text.truncate(end);
-                    }
-                    found = Some((candidate.to_string(), text, truncated));
+                    found = Some((candidate.to_string(), out.stdout, false));
                     break;
                 }
             }
@@ -8522,20 +8618,55 @@ async fn post_project_test_this(
             if !rids.is_empty() {
                 run_repo_filter = Some(rids);
             }
-            // Prefer the latest merged commit SHA recorded for each repo in this Run!
-            let mut prs: Vec<ChangeRepoPr> = store
+            // Deterministic Done-Story revision selection (Phase D3 P1 #3):
+            // Restrict strictly to the Run's Active/latest non-superseded Plan and `Merged` PRs
+            // carrying a confirmed `merge_commit_sha`, ordered by actual `Change.merged_at_ms`
+            // (NEVER `pr.updated_at_ms`, which Hide/Unhide mutates!).
+            let plans_for_run = store.list_plans(Some(run_id_clean))?;
+            let target_plan_id = plans_for_run
+                .iter()
+                .filter(|p| p.status == PlanStatus::Active)
+                .max_by_key(|p| p.version)
+                .or_else(|| {
+                    plans_for_run
+                        .iter()
+                        .filter(|p| p.status != PlanStatus::Superseded)
+                        .max_by_key(|p| p.version)
+                })
+                .map(|p| p.id.clone());
+            let changes_by_id: std::collections::BTreeMap<String, Change> = store
+                .list_changes(Some(run_id_clean), target_plan_id.as_deref())?
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect();
+            let mut merged_prs: Vec<(i64, ChangeRepoPr)> = store
                 .list_change_repo_prs(None)?
                 .into_iter()
-                .filter(|p| p.run_id == run_id_clean)
+                .filter(|p| {
+                    p.run_id == run_id_clean
+                        && target_plan_id.as_deref().is_none_or(|pid| p.plan_id == pid)
+                        && p.state == ChangePrState::Merged
+                        && p.merge_commit_sha
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+                .map(|p| {
+                    let merged_ts = changes_by_id
+                        .get(&p.change_id)
+                        .and_then(|c| c.merged_at_ms)
+                        .unwrap_or(0);
+                    (merged_ts, p)
+                })
                 .collect();
-            prs.sort_by_key(|p| std::cmp::Reverse(p.updated_at_ms));
-            for pr in prs {
+            merged_prs.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.merge_order.cmp(&a.1.merge_order))
+            });
+            for (_, pr) in merged_prs {
                 if !run_merge_refs.contains_key(&pr.repo_id)
                     && let Some(sha) = pr
                         .merge_commit_sha
                         .as_deref()
-                        .or(pr.remote_head_sha.as_deref())
-                        .or(pr.expected_head_sha.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     && let Ok(clean) = validate_safe_test_git_ref(sha)
@@ -8598,10 +8729,11 @@ async fn post_project_test_this(
                 repo_slug: repo.slug,
                 git_ref: target_ref,
                 fish_cd_cmd: format!("cd {}", shell_quote_single(&scratch)),
-                cleanup_cmd: format!("rm -rf {}", shell_quote_single(&scratch)),
+                cleanup_cmd: String::new(),
                 scratch_path: scratch,
                 mux_handle: None,
                 manual_focus_command: None,
+                fallback_note: Some("Demo preview only — no filesystem worktree created.".into()),
             });
         }
         return Ok(Json(TestThisResponse {
@@ -8611,13 +8743,63 @@ async fn post_project_test_this(
         }));
     }
 
+    // Physical containment check (Phase D3 P1 #2): verify `<work_root>/tmp` physically resides
+    // beneath canonicalized `<work_root>` (refusing symlinked escapes!).
+    let work_root_path = std::path::PathBuf::from(&node_rec.work_root);
+    state
+        .transport
+        .ensure_dir(&work_root_path)
+        .await
+        .map_err(|e| {
+            ApiError::Internal(format!(
+                "failed to create work_root `{}`: {e}",
+                work_root_path.display()
+            ))
+        })?;
+    if std::fs::symlink_metadata(&tmp_root)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::Conflict(format!(
+            "refusing scratch worktree: `{}` is a symlink",
+            tmp_root.display()
+        )));
+    }
     state.transport.ensure_dir(&tmp_root).await.map_err(|e| {
         ApiError::Internal(format!(
             "failed to create scratch tmp dir `{}`: {e}",
             tmp_root.display()
         ))
     })?;
+    let canonical_work_root = std::fs::canonicalize(&work_root_path).map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to canonicalize work_root `{}`: {e}",
+            work_root_path.display()
+        ))
+    })?;
+    let canonical_tmp_root = std::fs::canonicalize(&tmp_root).map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to canonicalize scratch tmp dir `{}`: {e}",
+            tmp_root.display()
+        ))
+    })?;
+    if !canonical_tmp_root.starts_with(&canonical_work_root) {
+        return Err(ApiError::Conflict(format!(
+            "refusing scratch worktree: `{}` escapes canonical work_root `{}`",
+            canonical_tmp_root.display(),
+            canonical_work_root.display()
+        )));
+    }
 
+    // Preflight ALL target repos BEFORE creating any worktree (failure-atomic multi-repo setup!).
+    struct PreparedTestTarget {
+        repo: Repository,
+        git_dir: String,
+        effective_ref: String,
+        scratch_path: String,
+        fallback_note: Option<String>,
+    }
+    let mut prepared: Vec<PreparedTestTarget> = Vec::with_capacity(target_repos.len());
     for repo in target_repos {
         let resolved = factory_engine::NodeRepoResolver::resolve(
             &node_rec,
@@ -8641,62 +8823,154 @@ async fn post_project_test_this(
             .or_else(|| run_merge_refs.get(&repo.id).cloned())
             .unwrap_or_else(|| resolved.base_ref.clone());
         let safe_ref = validate_safe_test_git_ref(&requested_ref).map_err(ApiError::BadRequest)?;
-        let scratch_dir = tmp_root.join(format!("test-{}-{}-{short_tag}", project.slug, repo.slug));
-        let scratch_str = scratch_dir.to_string_lossy().into_owned();
 
-        let mut effective_ref = safe_ref.clone();
-        let mut wt_out = state
+        // Verify the requested commit exists locally; ONLY fall back to default branch when a
+        // run-derived merge SHA isn't fetched yet in this local checkout (disclosing the fallback!).
+        let verify_out = state
             .transport
             .exec(
                 &[
                     "git".into(),
                     "-C".into(),
                     resolved.git_dir.clone(),
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--quiet".into(),
+                    format!("{safe_ref}^{{commit}}"),
+                ],
+                None,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let (effective_ref, fallback_note) = if verify_out.exit_code == 0 {
+            (safe_ref, None)
+        } else if explicit_ref.is_none() && safe_ref != resolved.base_ref {
+            (
+                resolved.base_ref.clone(),
+                Some(format!(
+                    "Merged commit `{safe_ref}` is not fetched locally; checked out `{}` instead.",
+                    resolved.base_ref
+                )),
+            )
+        } else {
+            return Err(ApiError::Conflict(format!(
+                "git ref `{safe_ref}` does not exist in repository `{}`",
+                repo.slug
+            )));
+        };
+
+        let scratch_dir =
+            canonical_tmp_root.join(format!("test-{}-{}-{short_tag}", project.slug, repo.slug));
+        if scratch_dir.exists() {
+            return Err(ApiError::Conflict(format!(
+                "scratch worktree path `{}` already exists",
+                scratch_dir.display()
+            )));
+        }
+        prepared.push(PreparedTestTarget {
+            repo,
+            git_dir: resolved.git_dir,
+            effective_ref,
+            scratch_path: scratch_dir.to_string_lossy().into_owned(),
+            fallback_note,
+        });
+    }
+
+    // Create ALL detached scratch worktrees atomically — rolling back every newly created
+    // worktree on failure BEFORE spawning any Rex terminal panes!
+    let mut created_worktrees: Vec<(String, String)> = Vec::new();
+    for item in &prepared {
+        let wt_out = state
+            .transport
+            .exec(
+                &[
+                    "git".into(),
+                    "-C".into(),
+                    item.git_dir.clone(),
                     "worktree".into(),
                     "add".into(),
                     "--detach".into(),
-                    scratch_str.clone(),
-                    effective_ref.clone(),
+                    item.scratch_path.clone(),
+                    item.effective_ref.clone(),
                 ],
                 None,
                 std::time::Duration::from_secs(30),
             )
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        if wt_out.exit_code != 0 && explicit_ref.is_none() && effective_ref != resolved.base_ref {
-            effective_ref = resolved.base_ref.clone();
-            wt_out = state
-                .transport
-                .exec(
-                    &[
-                        "git".into(),
-                        "-C".into(),
-                        resolved.git_dir.clone(),
-                        "worktree".into(),
-                        "add".into(),
-                        "--detach".into(),
-                        scratch_str.clone(),
-                        effective_ref.clone(),
-                    ],
-                    None,
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(|e| ApiError::Internal(e.to_string()))?;
-        }
-        if wt_out.exit_code != 0 {
-            return Err(ApiError::Conflict(format!(
-                "failed to create isolated scratch worktree for `{}` at `{effective_ref}`: {}",
-                repo.slug,
-                wt_out.stderr.trim()
-            )));
-        }
+            .await;
 
+        let failed_msg = match wt_out {
+            Ok(out) if out.exit_code == 0 => {
+                created_worktrees.push((item.git_dir.clone(), item.scratch_path.clone()));
+                None
+            }
+            Ok(out) => {
+                if StdPath::new(&item.scratch_path).exists() {
+                    created_worktrees.push((item.git_dir.clone(), item.scratch_path.clone()));
+                }
+                Some(format!(
+                    "failed to create isolated scratch worktree for `{}` at `{}`: {}",
+                    item.repo.slug,
+                    item.effective_ref,
+                    out.stderr.trim()
+                ))
+            }
+            Err(err) => {
+                if StdPath::new(&item.scratch_path).exists() {
+                    created_worktrees.push((item.git_dir.clone(), item.scratch_path.clone()));
+                }
+                Some(format!(
+                    "transport error creating scratch worktree for `{}`: {err}",
+                    item.repo.slug
+                ))
+            }
+        };
+
+        if let Some(msg) = failed_msg {
+            let mut rollback_errs = Vec::new();
+            for (gd, sp) in created_worktrees.iter().rev() {
+                let rm = state
+                    .transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            gd.clone(),
+                            "worktree".into(),
+                            "remove".into(),
+                            "--force".into(),
+                            sp.clone(),
+                        ],
+                        None,
+                        std::time::Duration::from_secs(15),
+                    )
+                    .await;
+                if !matches!(rm, Ok(ref o) if o.exit_code == 0)
+                    && let Err(e) = std::fs::remove_dir_all(sp)
+                {
+                    rollback_errs.push(format!("{sp}: {e}"));
+                }
+            }
+            let detail = if rollback_errs.is_empty() {
+                msg
+            } else {
+                format!("{msg} (incomplete rollback: {})", rollback_errs.join("; "))
+            };
+            return Err(ApiError::Conflict(detail));
+        }
+    }
+
+    // All scratch worktrees succeeded — NOW spawn optional Rex shell panes!
+    for item in prepared {
         let mut mux_handle = None;
         let mut manual_focus_command = None;
         if want_rex {
             let sess_label = format!("test-{}", project.slug);
-            if let Ok(sess_id) = state.mux.ensure_session(&sess_label, &scratch_str).await {
+            if let Ok(sess_id) = state
+                .mux
+                .ensure_session(&sess_label, &item.scratch_path)
+                .await
+            {
                 let shell_cmd = std::env::var("SHELL")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
@@ -8707,9 +8981,9 @@ async fn post_project_test_this(
                         &sess_id,
                         SpawnSpec {
                             session_label: sess_label.clone(),
-                            window_label: format!("test-{}", repo.slug),
-                            block_label: format!("test-{}", repo.slug),
-                            cwd: scratch_str.clone(),
+                            window_label: format!("test-{}", item.repo.slug),
+                            block_label: format!("test-{}", item.repo.slug),
+                            cwd: item.scratch_path.clone(),
                             command: vec![shell_cmd],
                             env: std::collections::BTreeMap::new(),
                             keep_open: true,
@@ -8717,30 +8991,32 @@ async fn post_project_test_this(
                     )
                     .await
                 {
+                    // Match `RexMuxAdapter::manual_focus_command` (`rex focus -s ...`)!
                     manual_focus_command = Some(format!(
-                        "rex attach {} --block {}",
-                        shell_quote_single(&handle.session_id),
-                        shell_quote_single(&handle.block_id)
+                        "rex focus -s {}",
+                        shell_quote_single(&handle.session_id)
                     ));
                     mux_handle = Some(handle);
                 }
             }
         }
 
+        // Non-forced `git worktree remove` preserves Git's dirty-worktree protection!
         let cleanup_cmd = format!(
-            "git -C {} worktree remove --force {}",
-            shell_quote_single(&resolved.git_dir),
-            shell_quote_single(&scratch_str)
+            "git -C {} worktree remove {}",
+            shell_quote_single(&item.git_dir),
+            shell_quote_single(&item.scratch_path)
         );
         entries.push(TestThisWorktreeEntry {
-            repo_id: repo.id,
-            repo_slug: repo.slug,
-            git_ref: effective_ref,
-            fish_cd_cmd: format!("cd {}", shell_quote_single(&scratch_str)),
+            repo_id: item.repo.id,
+            repo_slug: item.repo.slug,
+            git_ref: item.effective_ref,
+            fish_cd_cmd: format!("cd {}", shell_quote_single(&item.scratch_path)),
             cleanup_cmd,
-            scratch_path: scratch_str,
+            scratch_path: item.scratch_path,
             mux_handle,
             manual_focus_command,
+            fallback_note: item.fallback_note,
         });
     }
 

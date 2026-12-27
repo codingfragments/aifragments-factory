@@ -4,6 +4,8 @@ import {
 	buildDecisionTrail,
 	classifyInteractiveSessionEntry,
 	collectAttemptAncestry,
+	formatFullBriefMarkdown,
+	isStageAuditCommentBody,
 	resolveStep1PromptFromTranscript
 } from './decisions';
 import type { SessionTranscriptEntry } from './generated';
@@ -502,5 +504,51 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		expect(steer?.detail).toBe('Keep API backwards compatible');
 		expect(handback?.kindLabel).toBe('Handback Note');
 		expect(handback?.detail).toBe('Resolved local port conflict');
+		expect(isStageAuditCommentBody('[steer:interrupt] hi')).toBe(true);
+		expect(isStageAuditCommentBody('[handback] done')).toBe(true);
+		expect(isStageAuditCommentBody('Regular operator comment')).toBe(false);
+
+		const briefMd = formatFullBriefMarkdown({
+			title: 'Architecture Brief',
+			goal: 'Align on schema',
+			tray: {
+				running_summary: 'Summary line',
+				key_context: ['ctx-1'],
+				open_questions: ['Open Q1']
+			},
+			chunks: [
+				{
+					title: 'Storage',
+					main_point: 'Use SQLite',
+					purpose: null,
+					key_points: ['WAL mode'],
+					details: null,
+					remember: ['Atomic writes'],
+					questions: [
+						{
+							id: 'q1',
+							question: 'Keep SQLite?',
+							context: null,
+							multi_select: false,
+							options: [
+								{ label: 'Yes', description: 'Local first', recommended: true, tradeoffs: [] }
+							]
+						}
+					]
+				}
+			],
+			summary_questions: [
+				{
+					id: 'sq1',
+					question: 'Proceed?',
+					context: null,
+					multi_select: false,
+					options: []
+				}
+			]
+		});
+		expect(briefMd).toContain('Open Q1');
+		expect(briefMd).toContain('Keep SQLite?');
+		expect(briefMd).toContain('Proceed?');
 	});
 });

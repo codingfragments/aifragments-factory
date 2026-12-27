@@ -21,7 +21,12 @@
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
-	import { buildDecisionTrail, extractRunPrFeedbackEvents } from '$lib/decisions';
+	import {
+		buildDecisionTrail,
+		extractRunPrFeedbackEvents,
+		formatFullBriefMarkdown,
+		isStageAuditCommentBody
+	} from '$lib/decisions';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
@@ -213,7 +218,7 @@
 	const pendingGates = $derived(gates.filter((g) => g.status === 'pending'));
 	const runComments = $derived(
 		(missionStore.snapshot.run_comments ?? [])
-			.filter((c) => c.run_id === runId)
+			.filter((c) => c.run_id === runId && !isStageAuditCommentBody(c.body))
 			.sort((a, b) => a.created_at_ms - b.created_at_ms)
 	);
 	const project = $derived(
@@ -283,42 +288,7 @@
 	let gateSteeringNote = $state<Record<string, string>>({});
 	let pollingRunPrs = $state(false);
 	let fullBriefPopup = $state<{ title: string; subtitle: string; markdown: string } | null>(null);
-
-	function formatRunBriefMarkdown(req: {
-		title: string;
-		goal: string;
-		tray?: {
-			running_summary?: string | null;
-			key_context: string[];
-			open_questions: string[];
-		} | null;
-		chunks: Array<{
-			title: string;
-			purpose?: string | null;
-			main_point: string;
-			key_points: string[];
-			details?: string | null;
-			remember: string[];
-		}>;
-	}): string {
-		const lines: string[] = [`# ${req.title}`, '', req.goal, ''];
-		if (req.tray) {
-			if (req.tray.running_summary) lines.push(`> ${req.tray.running_summary}`, '');
-			if (req.tray.key_context.length > 0) {
-				lines.push('**Context:** ' + req.tray.key_context.join(' · '), '');
-			}
-		}
-		req.chunks.forEach((c, idx) => {
-			lines.push(`## ${idx + 1}. ${c.title}`, '');
-			if (c.purpose) lines.push(`*${c.purpose}*`, '');
-			lines.push(c.main_point, '');
-			for (const kp of c.key_points) lines.push(`- ${kp}`);
-			if (c.key_points.length > 0) lines.push('');
-			if (c.details) lines.push(c.details, '');
-			if (c.remember.length > 0) lines.push(`**Remember:** ${c.remember.join(' · ')}`, '');
-		});
-		return lines.join('\n');
-	}
+	let planYamlInspectError = $state<Record<string, string | null>>({});
 
 	const latestRunPlan = $derived.by(() => {
 		if (!run) return null;
@@ -328,9 +298,16 @@
 		return list[0] ?? null;
 	});
 
-	function inspectPlanYaml(rawYaml: string, label: string) {
+	function inspectPlanYaml(gateId: string, rawYaml: string, label: string) {
 		const parsed = parseStructuredData(rawYaml, 'yaml');
-		if (!parsed) return;
+		if (!parsed) {
+			planYamlInspectError = {
+				...planYamlInspectError,
+				[gateId]: 'Could not parse YAML — fix syntax errors to inspect the structured tree.'
+			};
+			return;
+		}
+		planYamlInspectError = { ...planYamlInspectError, [gateId]: null };
 		openStructuredModal(label, run?.id ?? '', parsed);
 	}
 
@@ -1404,7 +1381,7 @@
 											fullBriefPopup = {
 												title: briefReq.title,
 												subtitle: briefReq.goal,
-												markdown: formatRunBriefMarkdown(briefReq)
+												markdown: formatFullBriefMarkdown(briefReq)
 											};
 										}}
 										class="shrink-0 rounded border border-ctp-lavender/50 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
@@ -1918,6 +1895,7 @@
 													type="button"
 													onclick={() =>
 														inspectPlanYaml(
+															gate.id,
 															draftPlanYaml,
 															(editedPlanYaml[gate.id] ?? '').trim()
 																? 'Edited plan.yaml'
@@ -1929,6 +1907,11 @@
 												</button>
 											{/if}
 										</div>
+										{#if planYamlInspectError[gate.id]}
+											<p class="text-[11px] text-ctp-status-red">
+												{planYamlInspectError[gate.id]}
+											</p>
+										{/if}
 										<label class="block space-y-1 text-xs">
 											<span class="sr-only">Optional plan.yaml override</span>
 											<textarea

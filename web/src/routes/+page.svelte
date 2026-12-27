@@ -15,6 +15,7 @@
 	import WorkflowParamsPicker from '$lib/components/WorkflowParamsPicker.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
+	import { getAttemptTerminalState } from '$lib/task-display';
 	import type {
 		EffectiveRepoDeliveryInfo,
 		PatchRequirementRequest,
@@ -1333,7 +1334,10 @@
 						<!-- Phase C2 (Item #7 / fb-59f4c4b2) + Phase D3 (#17): Slanted / chamfered Change sub-cards with subtask-level Rex ↗ -->
 						{#each subCards as sub (sub.change.id)}
 							{@const isParentSelected = activeDrawerRunId === sub.parentRunId}
-							{@const liveSubAttempt = sub.latestAttempt?.mux_handle ? sub.latestAttempt : null}
+							{@const liveSubAttempt =
+								sub.latestAttempt && getAttemptTerminalState(sub.latestAttempt) === 'live'
+									? sub.latestAttempt
+									: null}
 							<div
 								style="clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);"
 								class="w-full text-left border-l-[3px] border border-ctp-surface1/90 px-2.5 py-2 space-y-1 transition {sub.hasConflict || sub.change.status === 'needs_intervention'
