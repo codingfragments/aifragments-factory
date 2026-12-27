@@ -208,6 +208,7 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 				merge_commit_sha: null,
 				state: 'open',
 				cursor_json: '{}',
+				hidden_at_ms: null,
 				updated_at_ms: 100
 			},
 			{
@@ -237,6 +238,7 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 				merge_commit_sha: null,
 				state: 'open',
 				cursor_json: '{}',
+				hidden_at_ms: null,
 				updated_at_ms: 200
 			}
 		];

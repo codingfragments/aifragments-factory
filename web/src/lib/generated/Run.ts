@@ -33,7 +33,12 @@ node_id: NodeId,
  * `provided_harnesses` allowlist remains enforced alongside `node_id`'s allowlist for the
  * entire lifetime of the Run (Phase C).
  */
-node_group_id: string | null, status: RunStatus, current_stage: string, 
+node_group_id: string | null, 
+/**
+ * Effective `work_root` pinned to this Run at creation/materialization so changing Node or
+ * NodeGroup path settings never breaks active worktrees or stage bundles mid-flight (Phase D2).
+ */
+pinned_work_root?: string, status: RunStatus, current_stage: string, 
 /**
  * Durable plain-English explanation persisted whenever the Run enters `NeedsIntervention`
  * (cleared automatically when the Run resumes or completes — PR 0).

@@ -425,6 +425,7 @@ where
                 merge_commit_sha: Some(change_head_sha),
                 state: ChangePrState::Merged,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 updated_at_ms: now_ms,
             }),
         });
@@ -909,6 +910,7 @@ fn build_local_merged_record(
         merge_commit_sha: Some(merged_sha.to_string()),
         state: ChangePrState::Merged,
         cursor_json: "{}".into(),
+        hidden_at_ms: None,
         updated_at_ms: now_ms,
     }
 }

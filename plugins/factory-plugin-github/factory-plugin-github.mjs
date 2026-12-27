@@ -29,6 +29,29 @@ const ISO_8601_PARTS_RE =
 const MAX_URL_BYTES = 400;
 const FIXED_UPSTREAM_PER_PAGE = 100;
 const MAX_PAGES_PER_POLL = 10;
+const FACTORY_BOT_REPLY_MARKER = '<!-- factory:bot-reply -->';
+const FACTORY_PR_LINK_MARKER_PREFIX = '<!-- aifragments-factory:pr-link:';
+
+function isFactoryBotComment(body) {
+	if (typeof body !== 'string') return false;
+	return body.includes(FACTORY_BOT_REPLY_MARKER) || body.includes(FACTORY_PR_LINK_MARKER_PREFIX);
+}
+
+function sanitizeOptionalCommentUrl(raw) {
+	if (typeof raw !== 'string') return null;
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith('https://') || Buffer.byteLength(trimmed, 'utf8') > 600) {
+		return null;
+	}
+	if (/[\x00-\x1f\x7f\s]/.test(trimmed)) return null;
+	try {
+		const u = new URL(trimmed);
+		if (u.protocol !== 'https:' || u.username || u.password || !u.hostname) return null;
+		return trimmed;
+	} catch {
+		return null;
+	}
+}
 
 function runGh(args, cwd, stdinText) {
 	return execFileSync('gh', args, {
@@ -665,6 +688,7 @@ function handlePoll(params) {
 	for (const rev of pr.reviews || []) {
 		const author = rev.author?.login || '';
 		if (!author || ignoreAuthors.has(author)) continue;
+		if (isFactoryBotComment(rev.body)) continue;
 		if (rev.state === 'CHANGES_REQUESTED') {
 			events.push({
 				type: 'pr_changes_requested',
@@ -675,15 +699,17 @@ function handlePoll(params) {
 				head_sha: headSha,
 				author,
 				body: rev.body || '',
+				comment_url: sanitizeOptionalCommentUrl(rev.url),
 				ts_ms: Date.parse(rev.submittedAt || '') || nowMs
 			});
 		}
 	}
 
-	// Conversation comments
+	// Conversation comments (skip Factory bot auto-replies to prevent self-trigger loops!)
 	for (const c of pr.comments || []) {
 		const author = c.author?.login || '';
 		if (!author || ignoreAuthors.has(author)) continue;
+		if (isFactoryBotComment(c.body)) continue;
 		events.push({
 			type: 'pr_review_comment',
 			change_id,
@@ -695,14 +721,16 @@ function handlePoll(params) {
 			body: c.body || '',
 			path: null,
 			line: null,
+			comment_url: sanitizeOptionalCommentUrl(c.url),
 			ts_ms: Date.parse(c.createdAt || '') || nowMs
 		});
 	}
 
-	// Inline PR review comments (preserving exact `path` and `line` — P1 #11!)
+	// Inline PR review comments (preserving exact `path`, `line`, and `comment_url`!)
 	for (const ic of fetchInlineReviewComments(pr_number, repo_path)) {
 		const author = ic.user?.login || '';
 		if (!author || ignoreAuthors.has(author)) continue;
+		if (isFactoryBotComment(ic.body)) continue;
 		const lineNum = typeof ic.line === 'number' ? ic.line : typeof ic.original_line === 'number' ? ic.original_line : null;
 		events.push({
 			type: 'pr_review_comment',
@@ -715,6 +743,7 @@ function handlePoll(params) {
 			body: ic.body || '',
 			path: ic.path || null,
 			line: lineNum,
+			comment_url: sanitizeOptionalCommentUrl(ic.html_url),
 			ts_ms: Date.parse(ic.created_at || '') || nowMs
 		});
 	}
@@ -848,8 +877,32 @@ function handleRetargetBase(params) {
 	return { ok: true };
 }
 
+function handleComment(params) {
+	const { repo_path, pr_number, body } = params || {};
+	if (!Number.isInteger(pr_number) || pr_number <= 0) {
+		throw new Error('pr.comment requires a positive integer pr_number');
+	}
+	if (typeof body !== 'string' || !body.trim()) {
+		throw new Error('pr.comment requires a non-empty body');
+	}
+	const trimmed = body.trim();
+	const stampedBody = trimmed.includes(FACTORY_BOT_REPLY_MARKER)
+		? `${trimmed}\n`
+		: `${trimmed}\n\n${FACTORY_BOT_REPLY_MARKER}\n`;
+	const out = runGh(
+		['pr', 'comment', String(pr_number), '--body-file', '-'],
+		repo_path,
+		stampedBody
+	).trim();
+	const commentUrl = sanitizeOptionalCommentUrl(out.split(/\s+/)[0]);
+	return {
+		commented: true,
+		comment_url: commentUrl
+	};
+}
+
 function handleMerge(params) {
-	const { repo_path, pr_number, merge_mode, expected_head_sha } = params;
+	const { repo_path, pr_number, merge_mode, expected_head_sha, commit_title, commit_message } = params;
 	const viewRaw = runGh(
 		['pr', 'view', String(pr_number), '--json', 'state,mergeCommit,baseRefName,headRefOid'],
 		repo_path
@@ -869,18 +922,24 @@ function handleMerge(params) {
 
 	const modeFlag =
 		merge_mode === 'rebase' ? '--rebase' : merge_mode === 'merge' ? '--merge' : '--squash';
-	runGh(
-		[
-			'pr',
-			'merge',
-			String(pr_number),
-			modeFlag,
-			'--delete-branch',
-			'--match-head-commit',
-			expected_head_sha
-		],
-		repo_path
-	);
+	const mergeArgs = [
+		'pr',
+		'merge',
+		String(pr_number),
+		modeFlag,
+		'--delete-branch',
+		'--match-head-commit',
+		expected_head_sha
+	];
+	if (typeof commit_title === 'string' && commit_title.trim()) {
+		const cleanTitle = commit_title.trim().replace(/[\x00-\x1f\x7f]/g, ' ');
+		mergeArgs.push('--subject', cleanTitle);
+	}
+	if (typeof commit_message === 'string' && commit_message.trim()) {
+		const cleanBody = commit_message.trim().replace(/\x00/g, '');
+		mergeArgs.push('--body', cleanBody);
+	}
+	runGh(mergeArgs, repo_path);
 
 	// P1 #12: Re-read full live state to confirm merge actually landed (vs queued/deferred)!
 	const afterRaw = runGh(
@@ -908,6 +967,7 @@ function main() {
 		if (req.method === 'pr.poll') result = handlePoll(req.params);
 		else if (req.method === 'pr.retarget_base') result = handleRetargetBase(req.params);
 		else if (req.method === 'pr.merge') result = handleMerge(req.params);
+		else if (req.method === 'pr.comment') result = handleComment(req.params);
 		else if (req.method === 'tracker.poll_issues') result = handleTrackerPollIssues(req.params);
 		else if (req.method === 'tracker.comment_pr_link') {
 			result = handleTrackerCommentPrLink(req.params);

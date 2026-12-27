@@ -363,6 +363,7 @@ fn seed_stacked_fixture(
             trust_project_pi: false,
             trust_project_workflows: false,
             strict_arch_blocking: false,
+            pr_auto_reply: true,
             default_harness_id: None,
             created_at_ms: now,
             workflow_param_defaults: BTreeMap::new(),
@@ -416,6 +417,7 @@ fn seed_stacked_fixture(
             harness_id: "pi-plain".into(),
             node_id: NodeId::local(),
             node_group_id: None,
+            pinned_work_root: None,
             status: RunStatus::WaitingForExternal,
             current_stage: "pr_review_wait".into(),
             intervention_reason: None,
@@ -533,6 +535,7 @@ fn seed_stacked_fixture(
             merge_commit_sha: None,
             state: ChangePrState::Approved,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             delivery_mode: DeliveryMode::RemotePr,
             updated_at_ms: now,
         })
@@ -827,6 +830,7 @@ async fn track2c_auto_merge_stack_enforces_opt_in_parent_order_and_pause_guards(
                 merge_commit_sha: None,
                 state: ChangePrState::Approved,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 delivery_mode: DeliveryMode::RemotePr,
                 updated_at_ms: 1_700_000_000_200,
             })
@@ -1074,6 +1078,7 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
                 merge_commit_sha: None,
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 delivery_mode: DeliveryMode::RemotePr,
                 updated_at_ms: 1_700_000_000_200,
             })
@@ -1155,6 +1160,7 @@ async fn track2c_watcher_auto_merge_blocks_on_new_review_comment_and_owns_approv
                 body: "Please rename this helper before merging".into(),
                 path: Some("f1.txt".into()),
                 line: Some(1),
+                comment_url: None,
                 ts_ms: 1_700_000_000_999,
             }],
             emit_approved_and_green_event: true,
@@ -1370,6 +1376,7 @@ async fn track2c_auto_merge_never_skips_blocked_queue_head_on_multirepo_change()
                 merge_commit_sha: None,
                 state: ChangePrState::Approved,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 delivery_mode: DeliveryMode::RemotePr,
                 updated_at_ms: 1_700_000_000_100,
             })
@@ -1727,6 +1734,7 @@ async fn track2c_post_restack_verify_invariants_explicit_backtrack_scoped_auth_a
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             delivery_mode: DeliveryMode::RemotePr,
             updated_at_ms: 1_700_000_001_700,
         };
@@ -2227,6 +2235,7 @@ stages:
                 merge_commit_sha: None,
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 delivery_mode: DeliveryMode::RemotePr,
                 updated_at_ms: 1_700_000_000_500,
             })
@@ -2346,6 +2355,7 @@ stages:
                 merge_commit_sha: None,
                 state: ChangePrState::Open,
                 cursor_json: "{}".into(),
+                hidden_at_ms: None,
                 delivery_mode: DeliveryMode::RemotePr,
                 updated_at_ms: 1_700_000_004_000,
             })

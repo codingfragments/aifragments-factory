@@ -372,6 +372,7 @@ stages:
         merge_commit_sha: None,
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
+        hidden_at_ms: None,
         updated_at_ms: 1,
         pr_title: None,
         checks_summary: None,
@@ -571,6 +572,7 @@ changes:
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 115,
             pr_title: None,
             checks_summary: None,
@@ -601,6 +603,7 @@ changes:
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 115,
             pr_title: None,
             checks_summary: None,
@@ -736,6 +739,7 @@ changes:
         SensorEvaluationOutcome::TransitionTriggered {
             transition_key: "ci_failed".into(),
             coalesced_comments: 0,
+            feedback_targets: Vec::new(),
         }
     );
     assert_eq!(
@@ -809,6 +813,7 @@ changes:
         body: "Please handle empty cart.".into(),
         path: Some("src/checkout.ts".into()),
         line: Some(42),
+        comment_url: None,
         ts_ms: 140,
     };
     let comment_batch = vec![(
@@ -861,13 +866,14 @@ changes:
         142,
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         res_comment,
         SensorEvaluationOutcome::TransitionTriggered {
-            transition_key: "review_comment".into(),
+            ref transition_key,
             coalesced_comments: 1,
-        }
-    );
+            ..
+        } if transition_key == "review_comment"
+    ));
     // Verify `repo-atlas-sdk` STAYED Merged (never rolled back!)
     {
         let prs = store
@@ -989,6 +995,7 @@ changes:
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 154,
             pr_title: None,
             checks_summary: None,
@@ -1019,6 +1026,7 @@ changes:
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 155,
             pr_title: None,
             checks_summary: None,
@@ -1486,6 +1494,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             merge_commit_sha: Some("sq".into()),
             state: ChangePrState::Merged,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
@@ -1516,6 +1525,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
@@ -1546,6 +1556,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             merge_commit_sha: None,
             state: ChangePrState::Open,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,

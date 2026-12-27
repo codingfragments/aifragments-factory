@@ -300,4 +300,168 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		});
 		expect(okRes).toEqual({ state: 'ready', text: 'Build todo app', cacheable: true });
 	});
+
+	it('surfaces real canonical ledger PR review comments & changes_requested with clickable comment_url (Phase D2 #9)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		snap.external_events = [
+			{
+				id: 'ev-1',
+				provider: 'github',
+				repo_id: 'repo-atlas-sdk',
+				pr_number: 102,
+				external_event_id: 'inline_comment:77',
+				// Canonical ledger value written by `sensor.rs` (`ExternalEvent::transition_key()`)!
+				event_type: 'review_comment',
+				head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				payload_json: JSON.stringify({
+					type: 'pr_review_comment',
+					change_id: 'ch-gw-v2-sdk',
+					author: 'alice',
+					body: 'Check retry jitter bounds',
+					path: 'src/client.ts',
+					line: 44,
+					comment_url: 'https://github.com/atlas-commerce/sdk/pull/102#discussion_r77',
+					ts_ms: 1700000000000
+				}),
+				observed_at_ms: 1700000000000,
+				consumed_by_wait_id: 'wait-cycle-1'
+			},
+			{
+				id: 'ev-2',
+				provider: 'github',
+				repo_id: 'repo-atlas-sdk',
+				pr_number: 102,
+				external_event_id: 'review:88',
+				event_type: 'changes_requested',
+				head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				payload_json: JSON.stringify({
+					type: 'pr_changes_requested',
+					change_id: 'ch-gw-v2-sdk',
+					author: 'bob',
+					body: 'Add timeout test',
+					comment_url: 'https://github.com/atlas-commerce/sdk/pull/102#pullrequestreview-88',
+					ts_ms: 1700000005000
+				}),
+				observed_at_ms: 1700000005000,
+				consumed_by_wait_id: 'wait-cycle-2'
+			}
+		];
+		const trail = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: null,
+			includeParents: true
+		});
+		const prItems = trail.filter((i) => i.kind === 'pr_feedback');
+		expect(prItems).toHaveLength(2);
+		expect(prItems[0].headline).toContain('PR #102');
+		expect(prItems[0].headline).toContain('@alice');
+		expect(prItems[0].headline).toContain('src/client.ts:44');
+		expect(prItems[0].externalUrl).toBe(
+			'https://github.com/atlas-commerce/sdk/pull/102#discussion_r77'
+		);
+		expect(prItems[1].kindLabel).toBe('PR Changes Requested');
+		expect(prItems[1].externalUrl).toBe(
+			'https://github.com/atlas-commerce/sdk/pull/102#pullrequestreview-88'
+		);
+
+		// Stage-only scoping: selecting an earlier wait attempt must NOT include cycle 2's feedback!
+		const baseAtt = snap.stage_attempts.find((a) => a.run_id === runId)!;
+		snap.stage_attempts.push(
+			{
+				...baseAtt,
+				id: 'att-wait-c1',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'pr_review_wait',
+				stage_kind: 'wait',
+				attempt_no: 1,
+				parent_attempt_id: null
+			},
+			{
+				...baseAtt,
+				id: 'att-wait-c2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'pr_review_wait',
+				stage_kind: 'wait',
+				attempt_no: 2,
+				parent_attempt_id: 'att-wait-c1'
+			}
+		);
+		snap.external_waits = [
+			{
+				id: 'wait-cycle-1',
+				run_id: runId,
+				attempt_id: 'att-wait-c1',
+				plugin_id: 'github',
+				status: 'resolved',
+				sensor_config_json: '{}',
+				created_at_ms: 1700000000000,
+				resolved_at_ms: 1700000001000,
+				consumed_at_ms: 1700000001000
+			},
+			{
+				id: 'wait-cycle-2',
+				run_id: runId,
+				attempt_id: 'att-wait-c2',
+				plugin_id: 'github',
+				status: 'resolved',
+				sensor_config_json: '{}',
+				created_at_ms: 1700000004000,
+				resolved_at_ms: 1700000006000,
+				consumed_at_ms: 1700000006000
+			}
+		];
+		const c1Only = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c1',
+			includeParents: false
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c1Only).toHaveLength(1);
+		expect(c1Only[0].headline).toContain('@alice');
+
+		const c2WithParents = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c2',
+			includeParents: true
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c2WithParents).toHaveLength(2);
+
+		// Unconsumed feedback (consumed_by_wait_id: null) appears in run-wide trail, NOT unrelated stage-only trails!
+		snap.external_events.push({
+			id: 'ev-unconsumed',
+			provider: 'github',
+			repo_id: 'repo-atlas-sdk',
+			pr_number: 102,
+			external_event_id: 'comment:99',
+			event_type: 'review_comment',
+			head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+			payload_json: JSON.stringify({
+				type: 'pr_review_comment',
+				change_id: 'ch-gw-v2-sdk',
+				author: 'carol',
+				body: 'Observed during takeover',
+				comment_url: null,
+				ts_ms: 1700000009000
+			}),
+			observed_at_ms: 1700000009000,
+			consumed_by_wait_id: null
+		});
+		const c1StillScoped = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c1',
+			includeParents: false
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c1StillScoped).toHaveLength(1);
+		const runWideAll = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: null,
+			includeParents: true
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(runWideAll).toHaveLength(3);
+	});
 });

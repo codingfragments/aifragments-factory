@@ -20,6 +20,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 		trust_project_pi: true,
 		trust_project_workflows: false,
 		strict_arch_blocking: false,
+		pr_auto_reply: true,
 		workflow_param_defaults: {},
 		default_harness_id: 'pi-plain',
 		created_at_ms: 1000,

@@ -435,6 +435,11 @@ pub enum RunCommand {
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
     },
+    /// Poll open PRs & active external waits for a Run immediately (Phase D2 #12).
+    PollPr {
+        /// Run ID.
+        run_id: String,
+    },
     /// Archive (or `--unarchive` restore) a finished Run from the Board DONE column (PR 3 / #28).
     Archive {
         /// Terminal Run ID.
@@ -640,6 +645,17 @@ pub enum MemoryCommand {
 pub enum NodeCommand {
     /// List compute worker nodes and their toolchain probes.
     List,
+    /// Configure per-Node `work_root` and/or `projects_root` paths (empty string clears override to inherit NodeGroup/default — Phase D2).
+    Paths {
+        /// Target Node ID (e.g. `local`).
+        id: String,
+        /// Explicit per-Node `work_root` override (pass `""` to inherit NodeGroup / daemon default).
+        #[arg(long)]
+        work_root: Option<String>,
+        /// Explicit per-Node `projects_root` override (pass `""` to inherit NodeGroup / none).
+        #[arg(long)]
+        projects_root: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -700,6 +716,20 @@ pub enum PrCommand {
         /// Optional merge mode override (`squash`, `merge`, `rebase`).
         #[arg(long, value_enum)]
         mode: Option<CliMergeMode>,
+        /// Optional custom commit subject (`--subject`, Phase D2 #16).
+        #[arg(long)]
+        subject: Option<String>,
+        /// Optional custom commit message body (`--body`, Phase D2 #16).
+        #[arg(long = "body", alias = "message")]
+        message: Option<String>,
+    },
+    /// Manually hide (or `--unhide`) a PR record from the default `/prs` view (Phase D2 #10).
+    Hide {
+        /// Factory PR record ID (`pr-...`).
+        id: String,
+        /// Restore a previously hidden PR record.
+        #[arg(long, default_value_t = false)]
+        unhide: bool,
     },
 }
 
@@ -2728,6 +2758,21 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         println!("{}", resp.message);
                     }
                 }
+                RunCommand::PollPr { run_id } => {
+                    let resp = client.poll_run_prs(&run_id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Polled {} PR(s) for run `{run_id}`, advanced={}",
+                            resp.polled_count,
+                            resp.advanced_runs > 0
+                        );
+                    }
+                    if !resp.ok {
+                        return Ok(1);
+                    }
+                }
                 RunCommand::Archive { run_id, unarchive } => {
                     let resp = client.archive_run(&run_id, unarchive).await?;
                     if json {
@@ -3203,6 +3248,42 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                         }
                     }
                 }
+                NodeCommand::Paths {
+                    id,
+                    work_root,
+                    projects_root,
+                } => {
+                    let req = UpdateNodePathsRequest {
+                        work_root: work_root.map(|s| {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            }
+                        }),
+                        projects_root: projects_root.map(|s| {
+                            let t = s.trim();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            }
+                        }),
+                    };
+                    let resp = client.update_node_paths(&id, &req).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        println!(
+                            "Node `{}` effective work_root={} ({:?}), projects_root={:?}",
+                            resp.node.id.as_str(),
+                            resp.effective_paths.work_root,
+                            resp.effective_paths.work_root_source,
+                            resp.effective_paths.projects_root
+                        );
+                    }
+                }
             }
             Ok(0)
         }
@@ -3301,6 +3382,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                     id,
                     expected_head_sha,
                     mode,
+                    subject,
+                    message,
                 } => {
                     let sha = match expected_head_sha {
                         Some(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -3326,6 +3409,8 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             &MergePrRequest {
                                 expected_head_sha: sha,
                                 merge_mode: mode.map(Into::into),
+                                commit_title: subject,
+                                commit_message: message,
                             },
                         )
                         .await?;
@@ -3339,6 +3424,16 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                             resp.run_advanced,
                             resp.restacks_triggered
                         );
+                    }
+                }
+                PrCommand::Hide { id, unhide } => {
+                    let resp = client.hide_pr(&id, !unhide).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else if unhide {
+                        println!("Unhid PR `{}` in the /prs registry", resp.pr.id);
+                    } else {
+                        println!("Hid PR `{}` from the default /prs view", resp.pr.id);
                     }
                 }
             }

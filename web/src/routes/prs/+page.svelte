@@ -17,9 +17,11 @@
 
 	let viewMode = $state<'registry' | 'queue'>('registry');
 	let projectId = $state('all');
-	let bucket = $state<PrStatusBucket>('all');
+	// Phase D2 #15: Default `/prs` filter to `open` so active work is front-and-center!
+	let bucket = $state<PrStatusBucket>('open');
 	let query = $state('');
 	let includeSuperseded = $state(false);
+	let includeHidden = $state(false);
 	let togglingAutoMergeRuns = $state<Set<string>>(new Set());
 
 	// Honor initial / deep-linked `/prs?project=<id>&view=queue` navigation from Hub → Projects
@@ -44,18 +46,21 @@
 	// change NEVER silently merges a different commit than the operator inspected!
 	let confirmingMerge = $state<PinnedMergeConfirmation | null>(null);
 	let mergeModeOverride = $state<'' | MergeMode>('');
+	let mergeCommitTitle = $state('');
+	let mergeCommitMessage = $state('');
 	let mergeErrorByPr = $state<Record<string, string>>({});
 
 	const prPluginActive = $derived(
 		missionStore.staticMode || isPrPluginActiveInSnapshot(missionStore.snapshot)
 	);
 	const allRows = $derived(buildPrRegistryRows(missionStore.snapshot));
+	const hiddenCount = $derived(allRows.filter((r) => r.pr.hidden_at_ms != null).length);
 	const stackQueues = $derived(buildStackMergeQueues(missionStore.snapshot, projectId));
 	const bucketCounts = $derived(
-		countPrBuckets(allRows, { projectId, query, includeSuperseded })
+		countPrBuckets(allRows, { projectId, query, includeSuperseded, includeHidden })
 	);
 	const visibleRows = $derived(
-		filterPrRows(allRows, { projectId, bucket, query, includeSuperseded })
+		filterPrRows(allRows, { projectId, bucket, query, includeSuperseded, includeHidden })
 	);
 	const projectGroups = $derived(groupPrRowsByProject(visibleRows));
 
@@ -73,6 +78,22 @@
 		}
 	}
 
+	// P1 #8 & Phase D2 P1 #10: Single helper resetting ALL merge draft fields so custom commit
+	// title/message can NEVER leak from PR A to PR B across switch/cancel/SSE invalidation!
+	function resetMergeConfirmation() {
+		confirmingMerge = null;
+		mergeModeOverride = '';
+		mergeCommitTitle = '';
+		mergeCommitMessage = '';
+	}
+
+	function openMergeConfirmation(pinned: PinnedMergeConfirmation) {
+		confirmingMerge = pinned;
+		mergeModeOverride = '';
+		mergeCommitTitle = '';
+		mergeCommitMessage = '';
+	}
+
 	// SSE-safe guard: automatically invalidate an open merge confirmation if the PR becomes
 	// ineligible OR its expected head / base branch changes (P1 #8)!
 	$effect(() => {
@@ -80,8 +101,7 @@
 		if (!cur) return;
 		const row = allRows.find((r) => r.pr.id === cur.prId);
 		if (!isConfirmingMergeStillValid(cur, row, missionStore.canMutate)) {
-			confirmingMerge = null;
-			mergeModeOverride = '';
+			resetMergeConfirmation();
 		}
 	});
 
@@ -158,24 +178,24 @@
 		const currentRow = allRows.find((r) => r.pr.id === prId);
 		if (!isConfirmingMergeStillValid(pinned, currentRow, missionStore.canMutate)) {
 			if (confirmingMerge?.prId === prId) {
-				confirmingMerge = null;
-				mergeModeOverride = '';
+				resetMergeConfirmation();
 			}
 			return;
 		}
 		// Submit STRICTLY the SHA captured when the operator opened confirmation!
 		const targetSha = pinned.expectedHeadSha;
 		const mode = mergeModeOverride || undefined;
+		const title = mergeCommitTitle.trim() || undefined;
+		const msg = mergeCommitMessage.trim() || undefined;
 		const next = new Set(mergingPrIds);
 		next.add(prId);
 		mergingPrIds = next;
 		mergeErrorByPr = { ...mergeErrorByPr, [prId]: '' };
 		try {
-			const res = await missionStore.mergePr(prId, targetSha, mode);
+			const res = await missionStore.mergePr(prId, targetSha, mode, title, msg);
 			if (res.ok) {
 				if (confirmingMerge?.prId === prId && confirmingMerge.expectedHeadSha === targetSha) {
-					confirmingMerge = null;
-					mergeModeOverride = '';
+					resetMergeConfirmation();
 				}
 			} else {
 				mergeErrorByPr = { ...mergeErrorByPr, [prId]: res.error };
@@ -320,12 +340,11 @@
 										type="button"
 										disabled={!missionStore.canMutate || !prPluginActive || mergingPrIds.has(nextRow.pr.id)}
 										onclick={() => {
-											confirmingMerge = {
+											openMergeConfirmation({
 												prId: nextRow.pr.id,
 												expectedHeadSha: nextRow.mergeHeadSha!,
 												baseBranch: nextRow.pr.base_branch
-											};
-											mergeModeOverride = '';
+											});
 										}}
 										class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 									>
@@ -369,15 +388,26 @@
 										</button>
 										<button
 											type="button"
-											onclick={() => {
-												confirmingMerge = null;
-												mergeModeOverride = '';
-											}}
+											onclick={resetMergeConfirmation}
 											class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 										>
 											Cancel
 										</button>
 									</div>
+								</div>
+								<div class="grid gap-1.5 sm:grid-cols-2">
+									<input
+										type="text"
+										bind:value={mergeCommitTitle}
+										placeholder="Optional merge commit subject…"
+										class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+									/>
+									<input
+										type="text"
+										bind:value={mergeCommitMessage}
+										placeholder="Optional merge commit message body…"
+										class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+									/>
 								</div>
 								{#if mergeErrorByPr[nextRow.pr.id]}
 									<p class="text-[11px] text-ctp-status-red">{mergeErrorByPr[nextRow.pr.id]}</p>
@@ -470,10 +500,18 @@
 				{/each}
 			</div>
 
-			<label class="inline-flex items-center gap-1.5 text-[11px] text-ctp-subtext1 cursor-pointer select-none">
-				<input type="checkbox" bind:checked={includeSuperseded} class="accent-ctp-lavender" />
-				<span>Include superseded plans</span>
-			</label>
+			<div class="flex flex-wrap items-center gap-3">
+				<label class="inline-flex items-center gap-1.5 text-[11px] text-ctp-subtext1 cursor-pointer select-none">
+					<input type="checkbox" bind:checked={includeSuperseded} class="accent-ctp-lavender" />
+					<span>Include superseded plans</span>
+				</label>
+				{#if hiddenCount > 0 || includeHidden}
+					<label class="inline-flex items-center gap-1.5 text-[11px] text-ctp-subtext1 cursor-pointer select-none">
+						<input type="checkbox" bind:checked={includeHidden} class="accent-ctp-lavender" />
+						<span>Show hidden ({hiddenCount})</span>
+					</label>
+				{/if}
+			</div>
 		</div>
 
 		<div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
@@ -505,7 +543,7 @@
 	{#if projectGroups.length === 0}
 		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext0">
 			<div class="font-medium text-ctp-text">No factory pull requests match the current filters.</div>
-			{#if query || projectId !== 'all' || bucket !== 'all' || includeSuperseded}
+			{#if query || projectId !== 'all' || bucket !== 'open' || includeSuperseded || includeHidden}
 				<button
 					type="button"
 					onclick={() => {
@@ -513,10 +551,11 @@
 						projectId = 'all';
 						bucket = 'all';
 						includeSuperseded = false;
+						includeHidden = false;
 					}}
 					class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1 text-ctp-text cursor-pointer"
 				>
-					Reset filters
+					Show all PRs
 				</button>
 			{/if}
 		</div>
@@ -675,6 +714,17 @@
 												{isPolling ? 'Polling…' : '↻ Poll'}
 											</button>
 										{/if}
+										<button
+											type="button"
+											disabled={!missionStore.canMutate}
+											onclick={() => void missionStore.hidePr(row.pr.id, row.pr.hidden_at_ms == null)}
+											title={row.pr.hidden_at_ms != null
+												? 'Restore PR to default list'
+												: 'Hide PR from default list'}
+											class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-1 text-ctp-subtext0 hover:text-ctp-text cursor-pointer disabled:opacity-45"
+										>
+											{row.pr.hidden_at_ms != null ? 'Unhide' : 'Hide'}
+										</button>
 										{#if row.pr.state !== 'merged' && row.pr.state !== 'closed_without_merge'}
 											{@const isConfirmingThis = confirmingMerge?.prId === row.pr.id}
 											<button
@@ -686,15 +736,14 @@
 													`Head-SHA-pinned Active Merge (${row.mergeHeadSha?.slice(0, 8)})`}
 												onclick={() => {
 													if (isConfirmingThis) {
-														confirmingMerge = null;
+														resetMergeConfirmation();
 													} else if (row.mergeHeadSha) {
-														confirmingMerge = {
+														openMergeConfirmation({
 															prId: row.pr.id,
 															expectedHeadSha: row.mergeHeadSha,
 															baseBranch: row.pr.base_branch
-														};
+														});
 													}
-													mergeModeOverride = '';
 												}}
 												class="rounded-md px-2.5 py-1 font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed {row.canActiveMerge
 													? 'bg-ctp-green/85 hover:bg-ctp-green text-ctp-crust'
@@ -734,41 +783,54 @@
 
 								{#if confirmingMerge && confirmingMerge.prId === row.pr.id && isConfirmingMergeStillValid(confirmingMerge, row, missionStore.canMutate)}
 									{@const pinned = confirmingMerge}
-									<div class="rounded-lg border border-ctp-green/45 bg-ctp-green/10 p-2.5 flex flex-wrap items-center gap-2 text-xs">
-										<span class="font-medium text-ctp-status-green">
-											Merge PR #{row.pr.pr_number} @
-											<code class="font-mono">{pinned.expectedHeadSha.slice(0, 10)}</code> →
-											<code class="font-mono">{pinned.baseBranch}</code>
-										</span>
-										<select
-											aria-label={`Merge mode for PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
-											bind:value={mergeModeOverride}
-											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
-										>
-											<option value="">Workflow default</option>
-											<option value="squash">Squash</option>
-											<option value="merge">Merge commit</option>
-											<option value="rebase">Rebase</option>
-										</select>
-										<button
-											type="button"
-											aria-label={`Confirm merge of PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
-											disabled={isMerging}
-											onclick={() => void handleConfirmMerge(pinned)}
-											class="rounded bg-ctp-green/90 hover:bg-ctp-green px-3 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-50"
-										>
-											{isMerging ? 'Merging…' : 'Confirm Merge'}
-										</button>
-										<button
-											type="button"
-											onclick={() => {
-												confirmingMerge = null;
-												mergeModeOverride = '';
-											}}
-											class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
-										>
-											Cancel
-										</button>
+									<div class="rounded-lg border border-ctp-green/45 bg-ctp-green/10 p-2.5 space-y-2 text-xs">
+										<div class="flex flex-wrap items-center gap-2">
+											<span class="font-medium text-ctp-status-green">
+												Merge PR #{row.pr.pr_number} @
+												<code class="font-mono">{pinned.expectedHeadSha.slice(0, 10)}</code> →
+												<code class="font-mono">{pinned.baseBranch}</code>
+											</span>
+											<select
+												aria-label={`Merge mode for PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
+												bind:value={mergeModeOverride}
+												class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text"
+											>
+												<option value="">Workflow default</option>
+												<option value="squash">Squash</option>
+												<option value="merge">Merge commit</option>
+												<option value="rebase">Rebase</option>
+											</select>
+											<button
+												type="button"
+												aria-label={`Confirm merge of PR #${row.pr.pr_number} in ${row.pr.repo_slug}`}
+												disabled={isMerging}
+												onclick={() => void handleConfirmMerge(pinned)}
+												class="rounded bg-ctp-green/90 hover:bg-ctp-green px-3 py-1 text-[11px] font-semibold text-ctp-crust cursor-pointer disabled:opacity-50"
+											>
+												{isMerging ? 'Merging…' : 'Confirm Merge'}
+											</button>
+											<button
+												type="button"
+												onclick={resetMergeConfirmation}
+												class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+											>
+												Cancel
+											</button>
+										</div>
+										<div class="grid gap-1.5 sm:grid-cols-2">
+											<input
+												type="text"
+												bind:value={mergeCommitTitle}
+												placeholder="Optional merge commit subject…"
+												class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+											/>
+											<input
+												type="text"
+												bind:value={mergeCommitMessage}
+												placeholder="Optional merge commit message body…"
+												class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+											/>
+										</div>
 									</div>
 								{/if}
 							</article>

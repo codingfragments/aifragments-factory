@@ -726,7 +726,10 @@ pub(crate) async fn read_verified_completion_artifacts(
             .filter(|a| a.attempt_id == attempt_id)
             .collect()
     };
-    let artifacts_dir = state.stages_root().join(attempt_id).join("artifacts");
+    let artifacts_dir = state
+        .stage_dir(attempt_id)
+        .map_err(|e| CompletionArtifactError::IntegrityOrIo(e.to_string()))?
+        .join("artifacts");
 
     async fn read_completion_file(
         state: &AppState,
@@ -1231,7 +1234,7 @@ pub async fn reconcile_stage_dir(
         return Ok(0);
     };
 
-    let stage_dir = state.stages_root().join(attempt_id);
+    let stage_dir = state.stage_dir(attempt_id).map_err(|e| e.to_string())?;
     let events_path = stage_dir.join("events.jsonl");
 
     // 1. Read complete LF-framed bytes strictly from `attempt.last_event_offset`.
@@ -1952,6 +1955,7 @@ mod tests {
                     trust_project_pi: false,
                     trust_project_workflows: false,
                     strict_arch_blocking: false,
+                    pr_auto_reply: true,
                     default_harness_id: None,
                     created_at_ms: 1,
                     workflow_param_defaults: Default::default(),
@@ -2011,6 +2015,7 @@ mod tests {
                     harness_id: DEFAULT_HARNESS_ID.into(),
                     node_id: NodeId::local(),
                     node_group_id: None,
+                    pinned_work_root: None,
                     status: RunStatus::Queued,
                     current_stage: "implement".into(),
                     intervention_reason: None,

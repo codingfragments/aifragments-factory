@@ -112,8 +112,31 @@ pub struct PrMergeRequest {
     pub pr_number: u32,
     pub merge_mode: MergeMode,
     pub expected_head_sha: String,
+    /// Optional custom merge/squash commit subject (Phase D2 #16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_title: Option<String>,
+    /// Optional custom merge/squash commit body (Phase D2 #16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
     #[serde(default)]
     pub config: serde_json::Value,
+}
+
+/// Optional vendor-neutral PR comment request (`pr.comment`, Phase D2 #11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCommentRequest {
+    pub repo_path: String,
+    pub pr_number: u32,
+    pub body: String,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCommentResponse {
+    pub commented: bool,
+    #[serde(default)]
+    pub comment_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +170,15 @@ pub trait PrSensorPlugin: Send + Sync {
     async fn retarget_base(&self, req: &PrRetargetBaseRequest) -> PluginResult<()>;
 
     async fn merge_pr(&self, req: &PrMergeRequest) -> PluginResult<PrMergeResponse>;
+
+    /// Optional vendor-neutral `pr.comment` capability (Phase D2 #11). Plugins that do not
+    /// implement it return `Ok(PrCommentResponse { commented: false, comment_url: None })`.
+    async fn post_pr_comment(&self, _req: &PrCommentRequest) -> PluginResult<PrCommentResponse> {
+        Ok(PrCommentResponse {
+            commented: false,
+            comment_url: None,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -389,6 +421,17 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
 
     async fn merge_pr(&self, req: &PrMergeRequest) -> PluginResult<PrMergeResponse> {
         self.call("pr.merge", req).await
+    }
+
+    async fn post_pr_comment(&self, req: &PrCommentRequest) -> PluginResult<PrCommentResponse> {
+        match self.call("pr.comment", req).await {
+            Ok(resp) => Ok(resp),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(PrCommentResponse {
+                commented: false,
+                comment_url: None,
+            }),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -636,16 +679,35 @@ case "$*" in
     printf '{"state":"MERGED","baseRefName":"main","headRefOid":"sha110","mergeCommit":{"oid":"merge110"},"mergedBy":{"login":"leika"},"reviewDecision":"","reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"FAILURE"}]}\n'
     ;;
   *"api repos/:owner/:repo/pulls/102/comments"*)
-    printf '[{"id":9001,"user":{"login":"bob"},"body":"Fix null check","path":"src/app.ts","line":17,"created_at":"2026-01-01T00:00:00Z"}]\n'
+    printf '[{"id":9001,"user":{"login":"bob"},"body":"Fix null check","path":"src/app.ts","line":17,"html_url":"https://github.com/org/repo/pull/102#discussion_r9001","created_at":"2026-01-01T00:00:00Z"},{"id":9002,"user":{"login":"factory-bot"},"body":"Factory pushed fix\\n\\n<!-- factory:bot-reply -->","path":"src/app.ts","line":17,"html_url":"https://github.com/org/repo/pull/102#discussion_r9002","created_at":"2026-01-01T00:01:00Z"}]\n'
     ;;
   *"api repos/:owner/:repo/pulls/"*"/comments"*)
     printf '[]\n'
+    ;;
+  *"pr comment 102"*)
+    stdin_body="$(cat)"
+    case "$stdin_body" in
+      *"Factory picked up feedback."*"<!-- factory:bot-reply -->"*)
+        printf 'https://github.com/org/repo/pull/102#issuecomment-555\n'
+        exit 0
+        ;;
+      *)
+        printf 'missing expected comment body or bot-reply marker\n' >&2
+        exit 1
+        ;;
+    esac
     ;;
   *"pr edit 102 --base main"*)
     exit 0
     ;;
   *"pr merge 103"*)
-    exit 0
+    case "$*" in
+      *"--subject Custom Title --body Custom Body"*) exit 0 ;;
+      *)
+        printf 'missing expected --subject/--body flags: %s\n' "$*" >&2
+        exit 1
+        ;;
+    esac
     ;;
   *)
     printf '[]\n'
@@ -836,17 +898,48 @@ esac
         );
         assert!(p102.events.iter().any(|e| matches!(
             e,
-            ExternalEvent::PrReviewComment { path: Some(p), line: Some(17), .. } if p == "src/app.ts"
+            ExternalEvent::PrReviewComment {
+                path: Some(p),
+                line: Some(17),
+                comment_url: Some(u),
+                ..
+            } if p == "src/app.ts" && u == "https://github.com/org/repo/pull/102#discussion_r9001"
         )));
+        // Self-loop guard (#11): bot comments tagged with `<!-- factory:bot-reply -->` are IGNORED!
+        assert!(
+            !p102.events.iter().any(|e| matches!(
+                e,
+                ExternalEvent::PrReviewComment { external_event_id, .. } if external_event_id == "inline_comment:9002"
+            )),
+            "pr.poll MUST ignore comments containing <!-- factory:bot-reply -->"
+        );
         assert!(p102.next_cursor_json.len() < 200);
 
-        // P1 #12: Queued/unconfirmed merge (still OPEN after `gh pr merge`) reports merged=false, pending=true!
+        // Phase D2 #11: `pr.comment` posts comment via `gh pr comment --body-file -` and returns URL!
+        let comment_resp = gh_plugin
+            .post_pr_comment(&PrCommentRequest {
+                repo_path: tmp.to_string_lossy().into_owned(),
+                pr_number: 102,
+                body: "Factory picked up feedback.".into(),
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert!(comment_resp.commented);
+        assert_eq!(
+            comment_resp.comment_url.as_deref(),
+            Some("https://github.com/org/repo/pull/102#issuecomment-555")
+        );
+
+        // P1 #12 + Phase D2 #16: Queued/unconfirmed merge forwards `--subject` & `--body` cleanly!
         let m103 = gh_plugin
             .merge_pr(&PrMergeRequest {
                 repo_path: tmp.to_string_lossy().into_owned(),
                 pr_number: 103,
                 merge_mode: MergeMode::Squash,
                 expected_head_sha: "sha103".into(),
+                commit_title: Some("Custom Title".into()),
+                commit_message: Some("Custom Body".into()),
                 config: serde_json::json!({}),
             })
             .await

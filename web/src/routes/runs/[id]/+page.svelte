@@ -20,7 +20,7 @@
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
-	import { buildDecisionTrail } from '$lib/decisions';
+	import { buildDecisionTrail, extractRunPrFeedbackEvents } from '$lib/decisions';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import type { ParsedStructuredData } from '$lib/structured-data';
@@ -280,6 +280,51 @@
 	let briefNotes = $state<Record<string, string>>({});
 	let editedPlanYaml = $state<Record<string, string>>({});
 	let gateSteeringNote = $state<Record<string, string>>({});
+	let pollingRunPrs = $state(false);
+
+	const selectedAttemptPrFeedback = $derived.by(() => {
+		if (!run || !selectedSessionAttempt) return [];
+		const waits = (missionStore.snapshot.external_waits ?? []).filter((w) => w.run_id === run.id);
+		// Attribute feedback strictly to the originating wait that spawned this remediation attempt
+		// (or to this wait attempt itself), preventing earlier cycles from bleeding into later attempts!
+		const originatingWait =
+			selectedSessionAttempt.stage_kind === 'wait'
+				? waits.find((w) => w.attempt_id === selectedSessionAttempt.id)
+				: selectedSessionAttempt.parent_attempt_id
+					? waits.find((w) => w.attempt_id === selectedSessionAttempt.parent_attempt_id)
+					: undefined;
+		if (!originatingWait) return [];
+		return extractRunPrFeedbackEvents(
+			missionStore.snapshot,
+			run.id,
+			selectedSessionAttempt.change_id ?? null,
+			originatingWait.id
+		);
+	});
+
+	const hasPollableRunPr = $derived(
+		Boolean(
+			run &&
+				!runIsFinal &&
+				(run.status === 'waiting_for_external' ||
+					activePlanPrs.some(
+						(pr) =>
+							pr.pr_number != null &&
+							pr.state !== 'merged' &&
+							pr.state !== 'closed_without_merge'
+					))
+		)
+	);
+
+	async function handlePollRunPrs() {
+		if (!run || pollingRunPrs || !missionStore.canMutate) return;
+		pollingRunPrs = true;
+		try {
+			await missionStore.pollRunPrs(run.id);
+		} finally {
+			pollingRunPrs = false;
+		}
+	}
 	let planEditSeq = $state<Record<string, number>>({});
 	let acknowledgeBlockers = $state<Record<string, boolean>>({});
 	let acknowledgedForYaml = $state<Record<string, string>>({});
@@ -867,6 +912,17 @@
 							</span>
 						{/if}
 					{/each}
+					{#if hasPollableRunPr && missionStore.canMutate}
+						<button
+							type="button"
+							disabled={pollingRunPrs || run.status === 'paused_for_takeover'}
+							onclick={() => void handlePollRunPrs()}
+							title="Poll open PRs & external wait sensor now"
+							class="rounded-md border border-ctp-blue/50 bg-ctp-blue/12 hover:bg-ctp-blue/22 px-2.5 py-0.5 text-[11px] font-semibold text-ctp-blue cursor-pointer disabled:opacity-45"
+						>
+							{pollingRunPrs ? 'Polling…' : '↻ Poll Now'}
+						</button>
+					{/if}
 					<a
 						href="/prs{project ? `?project=${encodeURIComponent(project.id)}` : ''}"
 						class="ml-auto text-[11px] text-ctp-lavender hover:underline"
@@ -2146,7 +2202,52 @@
 
 			<!-- Pass 1 P2 #7: Keep SessionChatViewer mounted across tab switches so search, filters,
 			     expanded items, and scroll position survive switching to Decisions & Q&A and back! -->
-			<div class:hidden={sessionTab !== 'transcript'}>
+			<div class:hidden={sessionTab !== 'transcript'} class="space-y-2.5">
+				{#if selectedAttemptPrFeedback.length > 0 && selectedSessionAttempt && (selectedSessionAttempt.transition_reason?.includes('review_comment') || selectedSessionAttempt.transition_reason?.includes('changes_requested') || selectedSessionAttempt.stage_id === 'pr_review_wait')}
+					<div class="rounded-xl border border-ctp-blue/40 bg-ctp-blue/10 p-3 space-y-2 text-xs">
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-semibold text-ctp-blue">
+								PR Review Feedback ({selectedAttemptPrFeedback.length})
+							</span>
+							<span class="font-mono text-[10px] text-ctp-subtext0">
+								triggered {selectedSessionAttempt.stage_id} #{selectedSessionAttempt.attempt_no}
+							</span>
+						</div>
+						<div class="space-y-1.5">
+							{#each selectedAttemptPrFeedback as ev (ev.id)}
+								<div class="rounded-lg border border-ctp-surface1 bg-ctp-base/80 px-2.5 py-2 space-y-1">
+									<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+										<div class="flex flex-wrap items-center gap-1.5">
+											<span class="font-mono font-semibold text-ctp-text">
+												PR #{ev.prNumber} · @{ev.author}
+											</span>
+											{#if ev.path}
+												<span class="rounded bg-ctp-surface0 px-1.5 py-0.2 font-mono text-[10px] text-ctp-teal">
+													{ev.path}{ev.line != null ? `:${ev.line}` : ''}
+												</span>
+											{/if}
+										</div>
+										{#if ev.commentUrl}
+											<a
+												href={ev.commentUrl}
+												target="_blank"
+												rel="noopener noreferrer"
+												class="rounded border border-ctp-blue/45 bg-ctp-blue/12 hover:bg-ctp-blue/22 px-2 py-0.5 font-mono text-[10px] font-semibold text-ctp-blue"
+											>
+												Open Comment ↗
+											</a>
+										{/if}
+									</div>
+									{#if ev.body.trim()}
+										<p class="text-[11px] text-ctp-subtext1 whitespace-pre-wrap">
+											{ev.body.trim()}
+										</p>
+									{/if}
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
 				<SessionChatViewer
 					attempt={selectedSessionAttempt}
 					active={sessionTab === 'transcript'}

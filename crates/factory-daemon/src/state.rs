@@ -1186,6 +1186,19 @@ impl AppState {
 
     pub fn stage_dir(&self, attempt_id: &str) -> ApiResult<PathBuf> {
         validate_safe_id(attempt_id, "attempt_id")?;
+        if let Ok(store) = self.store.lock()
+            && let Ok(attempts) = store.list_stage_attempts(None)
+            && let Some(att) = attempts.into_iter().find(|a| a.id == attempt_id)
+            && let Ok(runs) = store.list_runs()
+            && let Some(run) = runs.into_iter().find(|r| r.id == att.run_id)
+            && let Some(pinned) = run
+                .pinned_work_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(PathBuf::from(pinned).join("stages").join(attempt_id));
+        }
         Ok(self.stages_root().join(attempt_id))
     }
 
@@ -1455,8 +1468,7 @@ impl AppState {
         validate_safe_id(attempt_id, "attempt_id")?;
         validate_safe_id(gate_id, "gate_id")?;
         Ok(self
-            .stages_root()
-            .join(attempt_id)
+            .stage_dir(attempt_id)?
             .join("gates")
             .join(format!("{gate_id}.res.json")))
     }
@@ -1629,7 +1641,7 @@ impl AppState {
             transport_kind: TransportKind::Local,
             mux_kind: MuxKind::Rex,
             ssh_host: None,
-            work_root: self.work_root.to_string_lossy().into_owned(),
+            work_root: String::new(),
             projects_root: None,
             max_concurrent_stages: None,
             provided_harnesses: vec![],
@@ -1657,7 +1669,7 @@ impl AppState {
                 transport_kind: TransportKind::Local,
                 mux_kind: MuxKind::Rex,
                 ssh_host: None,
-                work_root: self.work_root.to_string_lossy().into_owned(),
+                work_root: String::new(),
                 projects_root: None,
                 max_concurrent_stages: None,
                 provided_harnesses: vec![],

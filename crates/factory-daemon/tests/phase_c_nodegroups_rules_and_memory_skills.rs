@@ -318,6 +318,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         description: "Primary local worker".into(),
                         node_ids: vec![NodeId::local()],
                         provided_harnesses: vec!["pi-plain".into(), "pi-alt".into()],
+                        work_root: None,
+                        projects_root: None,
                     })
                     .unwrap(),
                 ))
@@ -339,6 +341,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         description: String::new(),
                         node_ids: vec![NodeId::local()],
                         provided_harnesses: vec!["pi-solo".into()],
+                        work_root: None,
+                        projects_root: None,
                     })
                     .unwrap(),
                 ))
@@ -686,6 +690,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         description: "Only allows pi-gw".into(),
                         node_ids: vec![NodeId::local()],
                         provided_harnesses: vec!["pi-gw".into()],
+                        work_root: None,
+                        projects_root: None,
                     })
                     .unwrap(),
                 ))
@@ -877,6 +883,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             harness_id: DEFAULT_HARNESS_ID.into(),
             node_id: NodeId::local(),
             node_group_id: Some("group-vanished-concurrently".into()),
+            pinned_work_root: None,
             status: RunStatus::Queued,
             current_stage: "reproduce".into(),
             intervention_reason: None,

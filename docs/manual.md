@@ -443,6 +443,16 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 - **Chamfered Subtask (Change) Sub-Cards & 3-Mode Board Toggle:**
   - Use the Board toolbar **Subtasks** toggle (persisted in `localStorage`) to choose between **Selected Story** *(default — automatically displays chamfered Change sub-cards across their individual columns whenever a Story is open in the side drawer)*, **All** *(expands all multi-Change Stories)*, or **Stories Only** *(high-level collapsed view)*, plus a per-Story `N/M subtasks` toggle button directly on every multi-Change Story card.
 
+### 3.15 Configurable Node / Node-Group Work Paths & PR Feedback Lifecycle (Phase D2)
+- **3-Tier Node & Node-Group Local Work Path Configuration (`work_root` / `projects_root`):**
+  - Configure where worktrees, managed bare mirrors (`<work_root>/mirrors/<project>/<repo>.git` when no project-level `local_path` is set), stage bundles (`<work_root>/stages/`), and scratch dirs live using **Hub → Nodes → Configure Paths…**, **Hub → Nodes → Node Groups**, or `factory node paths <node_id> --work-root <path> --projects-root <path>`.
+  - Resolution precedence: explicit **Node** override → **Node Group** definition *(conflicting `work_root` values across multiple groups sharing a node are rejected with `409 Conflict`)* → daemon `config.yaml` default (`<config_dir>/work`). *(Upgrade note: existing installations whose `local` node already persisted an explicit `work_root` keep that override until cleared via **Hub → Nodes → Configure Paths…** or `factory node paths local --work-root ""` to inherit a Node Group.)*
+  - Each `Run` pins its resolved `pinned_work_root` at creation so editing Node or Node Group paths never breaks active worktrees or stage bundles mid-flight.
+- **PR Review Feedback Visibility, Vendor-Neutral Auto-Replies & Lifecycle Controls:**
+  - External PR review comments and change requests capture clickable provider permalinks (`comment_url`) and surface in `/runs/[id]` (Session banner + **Decisions & Q&A**).
+  - Out-of-process PR plugins implementing `pr.comment` automatically post concise status replies on PR feedback pickup and after pushing the remediation commit, stamped with `<!-- factory:bot-reply -->` (ignored by `pr.poll` to guarantee zero self-trigger loops; configurable per Project via **Auto-reply to PR review comments**).
+  - Trigger on-demand PR polling in place from `/runs/[id]` or `TaskSideDrawer` via **↻ Poll Now** (`POST /api/runs/{id}/poll-pr` / `factory run poll-pr <run_id>`), filter `/prs` defaulting to **Open**, sync externally closed PRs even on cancelled/superseded Runs, manually **Hide / Unhide** PR records (`POST /api/prs/{id}/hide` / `factory pr hide`), and pass optional custom `--subject` / `--message` commit messages on Active Merge.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

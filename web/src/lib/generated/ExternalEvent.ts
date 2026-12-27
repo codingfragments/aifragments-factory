@@ -3,4 +3,12 @@
 /**
  * Normalized vendor-neutral ExternalEvent emitted by out-of-process sensor plugins (RFC-004 §6.2).
  */
-export type ExternalEvent = { "type": "pr_review_comment", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, author: string, body: string, path: string | null, line: number | null, ts_ms: number, } | { "type": "pr_changes_requested", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, author: string, body: string, ts_ms: number, } | { "type": "pr_checks_failed", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, failed_checks: Array<string>, details_url: string | null, ts_ms: number, } | { "type": "pr_approved_and_green", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, base_branch: string, ts_ms: number, } | { "type": "pr_merged", change_id: string, repo_id: string, pr_number: number, external_event_id: string, merged_into_branch: string, merge_commit_sha: string, merged_by: string | null, ts_ms: number, } | { "type": "pr_closed_without_merge", change_id: string, repo_id: string, pr_number: number, external_event_id: string, ts_ms: number, };
+export type ExternalEvent = { "type": "pr_review_comment", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, author: string, body: string, path: string | null, line: number | null, 
+/**
+ * Optional permalink URL to the review/conversation comment on the provider (Phase D2 #9).
+ */
+comment_url: string | null, ts_ms: number, } | { "type": "pr_changes_requested", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, author: string, body: string, 
+/**
+ * Optional permalink URL to the review on the provider (Phase D2 #9).
+ */
+comment_url: string | null, ts_ms: number, } | { "type": "pr_checks_failed", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, failed_checks: Array<string>, details_url: string | null, ts_ms: number, } | { "type": "pr_approved_and_green", change_id: string, repo_id: string, pr_number: number, external_event_id: string, head_sha: string, base_branch: string, ts_ms: number, } | { "type": "pr_merged", change_id: string, repo_id: string, pr_number: number, external_event_id: string, merged_into_branch: string, merge_commit_sha: string, merged_by: string | null, ts_ms: number, } | { "type": "pr_closed_without_merge", change_id: string, repo_id: string, pr_number: number, external_event_id: string, ts_ms: number, };

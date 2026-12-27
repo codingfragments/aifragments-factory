@@ -306,6 +306,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        pr_auto_reply: true,
         default_harness_id: None,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
@@ -379,6 +380,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         harness_id: "pi-plain".into(),
         node_id: NodeId::local(),
         node_group_id: None,
+        pinned_work_root: None,
         status: RunStatus::WaitingForExternal,
         current_stage: "pr_review_wait".into(),
         intervention_reason: None,
@@ -498,6 +500,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         merge_commit_sha: None,
         state: ChangePrState::ClosedWithoutMerge,
         cursor_json: "{}".into(),
+        hidden_at_ms: None,
         updated_at_ms: now_ms - 10_000,
         delivery_mode: Default::default(),
     };
@@ -527,6 +530,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         merge_commit_sha: None,
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
+        hidden_at_ms: None,
         updated_at_ms: now_ms,
         delivery_mode: Default::default(),
     };
@@ -556,6 +560,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         merge_commit_sha: None,
         state: ChangePrState::Open,
         cursor_json: "{}".into(),
+        hidden_at_ms: None,
         updated_at_ms: now_ms + 1,
         delivery_mode: Default::default(),
     };
