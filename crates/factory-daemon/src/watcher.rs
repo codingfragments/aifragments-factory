@@ -736,17 +736,20 @@ pub(crate) async fn read_verified_completion_artifacts(
         max_bytes: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, CompletionArtifactError> {
         let expected_rel = format!("artifacts/{filename}");
-        if let Some(rec) = attempt_artifacts
+        let matching_records: Vec<&ArtifactRecord> = attempt_artifacts
             .iter()
-            .rev()
-            .find(|a| a.rel_path == expected_rel || a.name == filename)
-        {
+            .filter(|a| a.rel_path == expected_rel || a.name == filename)
+            .collect();
+        // Reject ANY conflicting non-canonical named registration BEFORE schema classification!
+        for rec in &matching_records {
             if rec.rel_path != expected_rel {
                 return Err(CompletionArtifactError::IntegrityOrIo(format!(
                     "artifact `{filename}` registered with non-canonical rel_path `{}` (expected `{expected_rel}`)",
                     rec.rel_path
                 )));
             }
+        }
+        if let Some(rec) = matching_records.last() {
             let (bytes, _) = state
                 .read_verified_artifact(rec, max_bytes, true)
                 .await
@@ -764,7 +767,14 @@ pub(crate) async fn read_verified_completion_artifacts(
             .map_err(|e| {
                 CompletionArtifactError::IntegrityOrIo(format!("failed reading {filename}: {e}"))
             })? {
-            Some((bytes, false)) if !bytes.is_empty() => Ok(Some((bytes, false))),
+            Some((bytes, false)) if !bytes.is_empty() => {
+                if filename == "memory-proposals.json" {
+                    return Err(CompletionArtifactError::IntegrityOrIo(format!(
+                        "unregistered artifact `{expected_rel}` on disk without SHA-256 registration"
+                    )));
+                }
+                Ok(Some((bytes, false)))
+            }
             Some((_, true)) => Err(CompletionArtifactError::IntegrityOrIo(format!(
                 "{filename} exceeded {max_bytes}-byte bound"
             ))),

@@ -696,6 +696,30 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
         .join("artifacts");
     std::fs::create_dir_all(&stage_art_dir).unwrap();
 
+    // Case 0a & 0b: Unregistered non-empty `memory-proposals.json` (supplied OR on-disk) is REJECTED!
+    let err = state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            &run_id,
+            &review_att_id,
+            None,
+            None,
+            Some("[]"),
+        )
+        .await
+        .expect_err("unregistered supplied memory-proposals.json must fail");
+    assert!(err.to_string().contains("unregistered artifact"), "{err}");
+
+    std::fs::write(stage_art_dir.join("memory-proposals.json"), "[]").unwrap();
+    let err = state
+        .engine
+        .advance_after_stage_completion(&state.store, &run_id, &review_att_id, None, None, None)
+        .await
+        .expect_err("unregistered on-disk memory-proposals.json must fail");
+    assert!(err.to_string().contains("unregistered artifact"), "{err}");
+    std::fs::remove_file(stage_art_dir.join("memory-proposals.json")).unwrap();
+
     // Case 1: Non-canonical `rel_path` traversal is rejected!
     {
         let store = state.store.lock().unwrap();

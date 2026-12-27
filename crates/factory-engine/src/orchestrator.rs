@@ -2916,8 +2916,12 @@ impl FactoryEngine {
         }
 
         // P0 #1 & #2 & #6 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
-        // and `conflict_resolve` -> `resolved.diff`) AFTER preparing check/proposal outputs so any
-        // consuming serialized-conflict branch persists them atomically too!
+        // and `conflict_resolve` -> `resolved.diff`) AFTER preparing check/proposal outputs.
+        // Never advance to a serialized conflict resolver when a blocking cross-arch report must
+        // backtrack or escalate first!
+        let arch_blocks = evaluated_v2_arch
+            .as_ref()
+            .is_some_and(|r| r.should_auto_backtrack(project.strict_arch_blocking));
         let (ingested_draft_plan, next_serialized_conflict) = self
             .ingest_v2_stage_artifacts(
                 store,
@@ -2927,6 +2931,7 @@ impl FactoryEngine {
                 completed_attempt,
                 &evaluated_artifacts,
                 &parsed_proposals,
+                arch_blocks,
                 now_ms,
             )
             .await?;
@@ -6942,6 +6947,7 @@ impl FactoryEngine {
                                     run_id,
                                     &workflow,
                                     skip_queued_ids,
+                                    None,
                                     now_ms,
                                 ))
                                 .await?;
@@ -6975,11 +6981,23 @@ impl FactoryEngine {
                         )
                         .await?;
                     }
+                    let steering_owned: Option<(String, String, String)> =
+                        payload.get("steering").and_then(|s| {
+                            Some((
+                                s.get("gate_stage")?.as_str()?.to_string(),
+                                s.get("decision")?.as_str()?.to_string(),
+                                s.get("note")?.as_str()?.to_string(),
+                            ))
+                        });
+                    let steering_ref = steering_owned
+                        .as_ref()
+                        .map(|(gs, dec, note)| (gs.as_str(), dec.as_str(), note.as_str()));
                     Box::pin(self.advance_change_loop_after_merge_scoped(
                         store,
                         run_id,
                         &workflow,
                         skip_queued_ids,
+                        steering_ref,
                         now_ms,
                     ))
                     .await?;
@@ -8584,6 +8602,7 @@ impl FactoryEngine {
                     !has_change_loop,
                     evaluated_artifacts,
                     parsed_proposals,
+                    operator_steering,
                     now_ms,
                 )?;
                 Ok(())
@@ -9922,6 +9941,7 @@ impl FactoryEngine {
             run,
             workflow,
             None,
+            None,
             now_ms,
         ))
         .await
@@ -9936,6 +9956,7 @@ impl FactoryEngine {
         run: &Run,
         workflow: &WorkflowSpecV2,
         skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
+        operator_steering: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
         self.assert_run_pinned_to_transport(run)?;
@@ -9962,14 +9983,27 @@ impl FactoryEngine {
             });
         }
 
-        // P0 #1: Commit Plan + materialized Changes + Queued attempts + clear `schedule_loop`
-        // intent in ONE atomic `BEGIN IMMEDIATE` transaction (ZERO stranded Running Change window)!
+        let fanout_prompts = match operator_steering {
+            Some((gate_stage, decision, note_text)) => build_fanout_gate_steering_prompts(
+                requirement,
+                run,
+                workflow,
+                &fanout_attempts,
+                gate_stage,
+                decision,
+                Some(note_text),
+            ),
+            None => Vec::new(),
+        };
+        // P0 #1: Commit Plan + materialized Changes + Queued attempts + steering prompts + clear
+        // `schedule_loop` intent in ONE atomic `BEGIN IMMEDIATE` transaction!
         with_store(store, |s| {
-            s.commit_change_loop_fanout_atomic(
+            s.commit_change_loop_fanout_atomic_with_prompts(
                 &run.id,
                 &plan_to_activate,
                 &materialized_changes,
                 &fanout_attempts,
+                &fanout_prompts,
                 true,
                 now_ms,
             )?;
@@ -10176,7 +10210,7 @@ impl FactoryEngine {
         workflow: &WorkflowSpecV2,
         now_ms: i64,
     ) -> EngineResult<()> {
-        self.advance_change_loop_after_merge_scoped(store, run_id, workflow, None, now_ms)
+        self.advance_change_loop_after_merge_scoped(store, run_id, workflow, None, None, now_ms)
             .await
     }
 
@@ -10186,6 +10220,7 @@ impl FactoryEngine {
         run_id: &str,
         workflow: &WorkflowSpecV2,
         skip_queued_ids: Option<&std::collections::BTreeSet<String>>,
+        operator_steering: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> EngineResult<()> {
         let (all_merged, ctx_opt) = with_store(store, |s| {
@@ -10300,6 +10335,20 @@ impl FactoryEngine {
                                 started_at_ms: now_ms,
                                 ended_at_ms: None,
                             })?;
+                            if let Some((gate_stage, decision, note_text)) = operator_steering
+                                && let Some(((_, ref req), ref run_rec)) = ctx_opt
+                            {
+                                let base = build_v2_stage_prompt(
+                                    req,
+                                    outer_stage,
+                                    Some("all_changes_merged"),
+                                    &run_rec.workspace,
+                                );
+                                let enriched = append_operator_gate_guidance(
+                                    base, gate_stage, decision, note_text,
+                                );
+                                s.set_attempt_recovery_prompt(&att_id, &enriched)?;
+                            }
                             s.update_run_status(
                                 run_id,
                                 RunStatus::Running,
@@ -10361,6 +10410,7 @@ impl FactoryEngine {
                 &run,
                 workflow,
                 skip_queued_ids,
+                operator_steering,
                 now_ms,
             ))
             .await?;
@@ -11111,6 +11161,7 @@ impl FactoryEngine {
         completed_attempt: &StageAttempt,
         evaluated_artifacts: &[ArtifactRecord],
         parsed_proposals: &[MemoryProposal],
+        suppress_serialized_conflict_advance: bool,
         now_ms: i64,
     ) -> EngineResult<(
         Option<(String, String)>,
@@ -11809,6 +11860,10 @@ impl FactoryEngine {
                     }
                 }
 
+                if suppress_serialized_conflict_advance {
+                    next_c_att = None;
+                    next_c_gate = None;
+                }
                 s.commit_pr_result_ingestion_atomic_with_outputs(
                     &run.id,
                     cid,
@@ -13427,21 +13482,32 @@ impl FactoryEngine {
                     "artifact `{filename}` exceeded {MAX_CHECK_ARTIFACT_BYTES}-byte bound"
                 )));
             }
-            if let Some(rec) = rec_opt {
-                let actual = sha256_hex(raw.as_bytes());
-                if actual != rec.sha256 {
-                    return Err(EngineError::InvalidState(format!(
-                        "artifact `{rel}` SHA-256 mismatch (recorded {}, supplied {actual})",
-                        rec.sha256
-                    )));
-                }
-            }
             let trimmed = raw.trim();
-            return Ok(if trimmed.is_empty() {
-                None
-            } else {
-                Some(raw.to_string())
-            });
+            if trimmed.is_empty() {
+                if let Some(rec) = rec_opt {
+                    let actual = sha256_hex(raw.as_bytes());
+                    if actual != rec.sha256 {
+                        return Err(EngineError::InvalidState(format!(
+                            "artifact `{rel}` SHA-256 mismatch (recorded {}, supplied {actual})",
+                            rec.sha256
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
+            let rec = rec_opt.ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "unregistered artifact `{rel}` supplied without SHA-256 registration"
+                ))
+            })?;
+            let actual = sha256_hex(raw.as_bytes());
+            if actual != rec.sha256 {
+                return Err(EngineError::InvalidState(format!(
+                    "artifact `{rel}` SHA-256 mismatch (recorded {}, supplied {actual})",
+                    rec.sha256
+                )));
+            }
+            return Ok(Some(raw.to_string()));
         }
         let artifacts_dir = self
             .work_root
@@ -13454,17 +13520,29 @@ impl FactoryEngine {
             .await?
         {
             Some((bytes, false)) => {
-                if let Some(rec) = rec_opt {
-                    let actual = sha256_hex(&bytes);
-                    if actual != rec.sha256 {
-                        return Err(EngineError::InvalidState(format!(
-                            "artifact `{rel}` SHA-256 mismatch (recorded {}, on-disk {actual})",
-                            rec.sha256
-                        )));
-                    }
-                }
                 if bytes.is_empty() {
+                    if let Some(rec) = rec_opt {
+                        let actual = sha256_hex(&bytes);
+                        if actual != rec.sha256 {
+                            return Err(EngineError::InvalidState(format!(
+                                "artifact `{rel}` SHA-256 mismatch (recorded {}, on-disk {actual})",
+                                rec.sha256
+                            )));
+                        }
+                    }
                     return Ok(None);
+                }
+                let rec = rec_opt.ok_or_else(|| {
+                    EngineError::InvalidState(format!(
+                        "unregistered artifact `{rel}` on disk without SHA-256 registration"
+                    ))
+                })?;
+                let actual = sha256_hex(&bytes);
+                if actual != rec.sha256 {
+                    return Err(EngineError::InvalidState(format!(
+                        "artifact `{rel}` SHA-256 mismatch (recorded {}, on-disk {actual})",
+                        rec.sha256
+                    )));
                 }
                 let text =
                     String::from_utf8(bytes).map_err(|e| EngineError::InvalidArtifactSchema {

@@ -2167,6 +2167,7 @@ impl FactoryStore {
             complete_flat_singleton,
             &[],
             &[],
+            None,
             now_ms,
         )
     }
@@ -2182,6 +2183,7 @@ impl FactoryStore {
         complete_flat_singleton: bool,
         artifacts: &[ArtifactRecord],
         proposals: &[MemoryProposal],
+        operator_steering: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
@@ -2336,11 +2338,18 @@ impl FactoryStore {
                     params![completed_req_s, req_id],
                 )?;
             } else {
-                let intent_content = serde_json::json!({
+                let mut intent_obj = serde_json::json!({
                     "kind": "post_merge",
                     "change_id": change_id
-                })
-                .to_string();
+                });
+                if let Some((gate_stage, decision, note)) = operator_steering {
+                    intent_obj["steering"] = serde_json::json!({
+                        "gate_stage": gate_stage,
+                        "decision": decision,
+                        "note": note,
+                    });
+                }
+                let intent_content = intent_obj.to_string();
                 let intent_sha = format!("local-post-merge-{change_id}-{now_ms}");
                 self.upsert_task_memory_entry(&TaskMemoryEntry {
                     id: format!("tm-pm-{}", uuid::Uuid::new_v4().simple()),
@@ -3785,6 +3794,28 @@ impl FactoryStore {
         clear_schedule_intent: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.commit_change_loop_fanout_atomic_with_prompts(
+            run_id,
+            plan,
+            changes,
+            attempts,
+            &[],
+            clear_schedule_intent,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_change_loop_fanout_atomic_with_prompts(
+        &self,
+        run_id: &str,
+        plan: &Plan,
+        changes: &[Change],
+        attempts: &[StageAttempt],
+        recovery_prompts: &[(String, String)],
+        clear_schedule_intent: bool,
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             let run_status: Option<String> = tx
                 .query_row(
@@ -3814,6 +3845,13 @@ impl FactoryStore {
             }
             for att in attempts {
                 self.upsert_stage_attempt(att)?;
+            }
+            for (att_id, prompt_text) in recovery_prompts {
+                let payload = serde_json::json!({ "prompt": prompt_text }).to_string();
+                tx.execute(
+                    "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2 AND run_id = ?3",
+                    params![payload, att_id, run_id],
+                )?;
             }
             if clear_schedule_intent {
                 tx.execute(
