@@ -12129,7 +12129,8 @@ impl FactoryEngine {
                         else {
                             continue;
                         };
-                        if tsha == pub_head_sha.as_str() {
+                        let pub_sha_trimmed = pub_head_sha.trim();
+                        if pub_sha_trimmed.is_empty() || tsha == pub_sha_trimmed {
                             continue;
                         }
                         let repo_opt = repos_now.iter().find(|r| r.id == *pub_repo_id);
@@ -12139,7 +12140,7 @@ impl FactoryEngine {
                             repo_opt,
                             is_local,
                         ) {
-                            let short_sha: String = pub_head_sha.chars().take(10).collect();
+                            let short_sha: String = pub_sha_trimmed.chars().take(10).collect();
                             out.push((key, repo_path, *pub_pr_number, short_sha));
                         }
                     }

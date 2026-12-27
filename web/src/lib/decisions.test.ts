@@ -428,5 +428,40 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 			includeParents: true
 		}).filter((i) => i.kind === 'pr_feedback');
 		expect(c2WithParents).toHaveLength(2);
+
+		// Unconsumed feedback (consumed_by_wait_id: null) appears in run-wide trail, NOT unrelated stage-only trails!
+		snap.external_events.push({
+			id: 'ev-unconsumed',
+			provider: 'github',
+			repo_id: 'repo-atlas-sdk',
+			pr_number: 102,
+			external_event_id: 'comment:99',
+			event_type: 'review_comment',
+			head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+			payload_json: JSON.stringify({
+				type: 'pr_review_comment',
+				change_id: 'ch-gw-v2-sdk',
+				author: 'carol',
+				body: 'Observed during takeover',
+				comment_url: null,
+				ts_ms: 1700000009000
+			}),
+			observed_at_ms: 1700000009000,
+			consumed_by_wait_id: null
+		});
+		const c1StillScoped = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c1',
+			includeParents: false
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c1StillScoped).toHaveLength(1);
+		const runWideAll = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: null,
+			includeParents: true
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(runWideAll).toHaveLength(3);
 	});
 });

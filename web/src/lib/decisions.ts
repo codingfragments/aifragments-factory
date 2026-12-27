@@ -499,7 +499,7 @@ export function buildDecisionTrail(params: {
 		const wait = ev.consumedByWaitId ? waitById.get(ev.consumedByWaitId) : undefined;
 		const waitAtt = wait ? attemptById.get(wait.attempt_id) : undefined;
 		const linkedAttId = waitAtt?.id ?? selectedAttempt?.id ?? runAttempts[0]?.id ?? '';
-		if (selectedAttemptId && waitAtt && !scopeIds.has(waitAtt.id)) {
+		if (selectedAttemptId && (!waitAtt || !scopeIds.has(waitAtt.id))) {
 			continue;
 		}
 		const loc = ev.path ? ` (${ev.path}${ev.line != null ? `:${ev.line}` : ''})` : '';
