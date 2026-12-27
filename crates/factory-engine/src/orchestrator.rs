@@ -337,6 +337,59 @@ impl FactoryEngine {
     /// Resolve the executing `Node` and all per-node path override tables from `store`.
     /// Fails closed with `EngineError::NotFound` if a non-local transport's node ID is not registered
     /// in SQLite (preventing unregistered remote transports from silently falling back to `Local` — P1 #6).
+    fn expand_legacy_tilde_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        PathBuf::from(trimmed)
+    }
+
+    fn run_work_root(&self, run: &Run) -> PathBuf {
+        run.pinned_work_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Self::expand_legacy_tilde_path)
+            .unwrap_or_else(|| self.work_root.clone())
+    }
+
+    fn work_root_for_run_id(&self, store: &Mutex<FactoryStore>, run_id: &str) -> PathBuf {
+        store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.list_runs()
+                    .ok()?
+                    .into_iter()
+                    .find(|r| r.id == run_id)
+                    .map(|r| self.run_work_root(&r))
+            })
+            .unwrap_or_else(|| self.work_root.clone())
+    }
+
+    fn stage_dir_for_attempt(&self, store: &Mutex<FactoryStore>, attempt_id: &str) -> PathBuf {
+        store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                let att = s
+                    .list_stage_attempts(None)
+                    .ok()?
+                    .into_iter()
+                    .find(|a| a.id == attempt_id)?;
+                let run = s
+                    .list_runs()
+                    .ok()?
+                    .into_iter()
+                    .find(|r| r.id == att.run_id)?;
+                Some(self.run_work_root(&run).join("stages").join(attempt_id))
+            })
+            .unwrap_or_else(|| self.work_root.join("stages").join(attempt_id))
+    }
+
     fn resolve_executing_node_and_mappings(
         &self,
         store: &Mutex<FactoryStore>,
@@ -344,7 +397,7 @@ impl FactoryEngine {
     ) -> EngineResult<(Node, Vec<NodeProjectRoot>, Vec<NodeRepoOverride>)> {
         with_store(store, |s| {
             let node_id = self.transport.node_id();
-            let node = match s.list_nodes()?.into_iter().find(|n| &n.id == node_id) {
+            let mut node = match s.list_nodes()?.into_iter().find(|n| &n.id == node_id) {
                 Some(n) => n,
                 None if node_id == &NodeId::local() => Node {
                     id: NodeId::local(),
@@ -352,7 +405,7 @@ impl FactoryEngine {
                     transport_kind: TransportKind::Local,
                     mux_kind: MuxKind::Rex,
                     ssh_host: None,
-                    work_root: self.work_root.to_string_lossy().into_owned(),
+                    work_root: String::new(),
                     projects_root: None,
                     max_concurrent_stages: None,
                     provided_harnesses: vec![],
@@ -372,6 +425,18 @@ impl FactoryEngine {
                     });
                 }
             };
+            let groups = s.list_node_groups()?;
+            let default_wr = self.work_root.to_string_lossy();
+            let eff = resolve_effective_node_paths(&node, &groups, &default_wr)
+                .map_err(EngineError::InvalidState)?;
+            node.work_root = Self::expand_legacy_tilde_path(&eff.work_root)
+                .to_string_lossy()
+                .into_owned();
+            node.projects_root = eff.projects_root.map(|p| {
+                Self::expand_legacy_tilde_path(&p)
+                    .to_string_lossy()
+                    .into_owned()
+            });
             Ok((
                 node,
                 s.list_node_project_roots()?,
@@ -468,9 +533,10 @@ impl FactoryEngine {
         let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
         validate_safe_slug("req_slug", &req_slug)?;
 
-        let wt_mgr = WorktreeManager::new(self.work_root.clone());
         let (node_rec, proj_roots, repo_overrides) =
             self.resolve_executing_node_and_mappings(store, now_ms)?;
+        let pinned_work_root = node_rec.work_root.clone();
+        let wt_mgr = WorktreeManager::new(PathBuf::from(&pinned_work_root));
         let (workspace, newly_created_worktrees) = wt_mgr
             .prepare_workspace_on_node(
                 self.transport.as_ref(),
@@ -522,6 +588,7 @@ impl FactoryEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            pinned_work_root: Some(pinned_work_root),
             status: RunStatus::Queued,
             current_stage: first_stage.id.clone(),
             intervention_reason: None,
@@ -715,7 +782,7 @@ impl FactoryEngine {
         let wants_arch = stage.checks.iter().any(|c| c == "cross-arch");
         let wants_docs = stage.checks.iter().any(|c| c == "living-docs");
         if wants_arch || wants_docs {
-            let wt_mgr = WorktreeManager::new(self.work_root.clone());
+            let wt_mgr = WorktreeManager::new(self.run_work_root(&run));
             let diffs = wt_mgr
                 .collect_workspace_diffs(self.transport.as_ref(), &run.workspace)
                 .await?;
@@ -747,7 +814,7 @@ impl FactoryEngine {
             reconciled_pr_set = Some(pr_set);
 
             let stage_artifacts_dir = self
-                .work_root
+                .run_work_root(&run)
                 .join("stages")
                 .join(&completed_attempt.id)
                 .join("artifacts");
@@ -1685,7 +1752,7 @@ impl FactoryEngine {
             )
             .await?;
 
-        let stage_dir = self.work_root.join("stages").join(&attempt.id);
+        let stage_dir = self.run_work_root(run).join("stages").join(&attempt.id);
 
         // P1 #2: Crash-safe idempotent invalidation BEFORE launching any conflict-bound revised
         // `implement` attempt (so even a crash between queuing `implement` and inline invalidation
@@ -2436,12 +2503,17 @@ impl FactoryEngine {
             (req_id, req_slug, req)
         };
 
-        let wt_mgr = WorktreeManager::new(self.work_root.clone());
         // RFC-006 §2.1 & §3.3: Defer outer git worktree materialization when parking at an initial
         // `kind: human` stage (`enqueue`), otherwise resolve every repository via unified 5-tier
         // `NodeRepoResolver` (incl. managed bare mirror clone + explicit refspec fetch) on the target node!
-        let (workspace, workspace_materialized, newly_created_worktrees) =
+        let (workspace, workspace_materialized, newly_created_worktrees, pinned_work_root) =
             if first_stage.kind == StageKind::Human {
+                let eff_wr = self
+                    .resolve_executing_node_and_mappings(store, now_ms)
+                    .ok()
+                    .map(|(n, _, _)| n.work_root)
+                    .unwrap_or_else(|| self.work_root.to_string_lossy().into_owned());
+                let wt_mgr = WorktreeManager::new(PathBuf::from(&eff_wr));
                 let planned = wt_mgr.plan_workspace_descriptor(
                     &project.slug,
                     &req_id,
@@ -2452,10 +2524,13 @@ impl FactoryEngine {
                     planned,
                     false,
                     crate::worktrees::NewlyCreatedWorkspaceResources::default(),
+                    eff_wr,
                 )
             } else {
                 let (node_rec, proj_roots, repo_overrides) =
                     self.resolve_executing_node_and_mappings(store, now_ms)?;
+                let eff_wr = node_rec.work_root.clone();
+                let wt_mgr = WorktreeManager::new(PathBuf::from(&eff_wr));
                 let (materialized, newly_created) = wt_mgr
                     .prepare_workspace_on_node(
                         self.transport.as_ref(),
@@ -2470,8 +2545,9 @@ impl FactoryEngine {
                         &std::collections::BTreeMap::new(),
                     )
                     .await?;
-                (materialized, true, newly_created)
+                (materialized, true, newly_created, eff_wr)
             };
+        let wt_mgr = WorktreeManager::new(PathBuf::from(&pinned_work_root));
 
         let run_id = format!("run-{run_uuid}");
         let needs_singleton = workflow_needs_implicit_singleton_change(&workflow);
@@ -2539,6 +2615,7 @@ impl FactoryEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            pinned_work_root: Some(pinned_work_root),
             status: initial_run_status,
             current_stage: first_stage.id.clone(),
             intervention_reason: None,
@@ -2804,7 +2881,7 @@ impl FactoryEngine {
                     } else {
                         run.workspace.clone()
                     };
-                let wt_mgr = WorktreeManager::new(self.work_root.clone());
+                let wt_mgr = WorktreeManager::new(self.run_work_root(run));
                 let diffs = wt_mgr
                     .collect_workspace_diffs(self.transport.as_ref(), &target_ws)
                     .await?;
@@ -2813,7 +2890,7 @@ impl FactoryEngine {
                 let incomplete_reasons = diffs.incomplete_coverage_reasons();
                 let topology = load_optional_topology(project)?;
                 let stage_artifacts_dir = self
-                    .work_root
+                    .run_work_root(run)
                     .join("stages")
                     .join(&completed_attempt.id)
                     .join("artifacts");
@@ -4554,7 +4631,8 @@ impl FactoryEngine {
                     let in_change_preview = gated_attempt.change_id.is_some();
                     let next_stage_preview =
                         find_stage_v2(&workflow, &next_stage_id, in_change_preview)?;
-                    let wt_mgr = WorktreeManager::new(self.work_root.clone());
+                    let pinned_wr = self.run_work_root(&run);
+                    let wt_mgr = WorktreeManager::new(pinned_wr.clone());
                     let (new_ws, now_materialized) = if next_stage_preview.kind == StageKind::Human
                     {
                         let planned = wt_mgr.plan_workspace_descriptor(
@@ -4567,8 +4645,9 @@ impl FactoryEngine {
                     } else {
                         self.assert_run_pinned_to_transport(&run)?;
                         let topology = load_optional_topology(&project)?;
-                        let (node_rec, proj_roots, repo_overrides) =
+                        let (mut node_rec, proj_roots, repo_overrides) =
                             self.resolve_executing_node_and_mappings(store, now_ms)?;
+                        node_rec.work_root = pinned_wr.to_string_lossy().into_owned();
                         // Fail-closed across `prepare_workspace_on_node`: only classify errors
                         // with clean compensation (no rollback failures and no unknown-outcome
                         // transport failures) as safe to reopen!
@@ -5521,6 +5600,8 @@ impl FactoryEngine {
                     pr_number: pr_num,
                     merge_mode: effective_merge_mode,
                     expected_head_sha: expected_head.clone(),
+                    commit_title: None,
+                    commit_message: None,
                     config: serde_json::json!({}),
                 })
                 .await?;
@@ -6191,6 +6272,29 @@ impl FactoryEngine {
         merge_mode_override: Option<MergeMode>,
         now_ms: i64,
     ) -> EngineResult<MergePrResponse> {
+        self.active_merge_pr_with_message(
+            store,
+            pr_id,
+            expected_head_sha,
+            merge_mode_override,
+            None,
+            None,
+            now_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn active_merge_pr_with_message(
+        &self,
+        store: &Mutex<FactoryStore>,
+        pr_id: &str,
+        expected_head_sha: &str,
+        merge_mode_override: Option<MergeMode>,
+        commit_title: Option<&str>,
+        commit_message: Option<&str>,
+        now_ms: i64,
+    ) -> EngineResult<MergePrResponse> {
         let Some(ref plugin) = self.pr_plugin else {
             return Err(EngineError::InvalidState(
                 "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
@@ -6611,6 +6715,14 @@ impl FactoryEngine {
                     pr_number,
                     merge_mode: effective_merge_mode,
                     expected_head_sha: expected_sha.to_string(),
+                    commit_title: commit_title
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    commit_message: commit_message
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
                     config: serde_json::json!({}),
                 })
                 .await?;
@@ -7206,10 +7318,13 @@ impl FactoryEngine {
         let mut recovered = 0usize;
         for (pr, target_branch, new_base_ref) in pending_prs {
             // P0 #4: Include repository slug in EVERY conflict directory path!
-            let conflict_dir = self.work_root.join("stages").join(format!(
-                "conflict-{}-{}-{}",
-                pr.change_id, pr.repo_slug, now_ms
-            ));
+            let conflict_dir = self
+                .work_root_for_run_id(store, run_id)
+                .join("stages")
+                .join(format!(
+                    "conflict-{}-{}-{}",
+                    pr.change_id, pr.repo_slug, now_ms
+                ));
             match restack_change_repo_pr(
                 store,
                 self.transport.as_ref(),
@@ -7346,10 +7461,13 @@ impl FactoryEngine {
         let mut restacked = 0usize;
         for (child_pr, default_branch) in direct_children {
             let new_base_ref = format!("origin/{default_branch}");
-            let conflict_dir = self.work_root.join("stages").join(format!(
-                "conflict-{}-{}-{}",
-                child_pr.change_id, child_pr.repo_slug, now_ms
-            ));
+            let conflict_dir = self
+                .work_root_for_run_id(store, run_id)
+                .join("stages")
+                .join(format!(
+                    "conflict-{}-{}-{}",
+                    child_pr.change_id, child_pr.repo_slug, now_ms
+                ));
             match restack_change_repo_pr(
                 store,
                 self.transport.as_ref(),
@@ -7931,10 +8049,13 @@ impl FactoryEngine {
                 if !visited.insert(child.change_id.clone()) {
                     continue;
                 }
-                let conflict_dir = self.work_root.join("stages").join(format!(
-                    "conflict-{}-{}-{}",
-                    child.change_id, child.repo_slug, now_ms
-                ));
+                let conflict_dir = self
+                    .work_root_for_run_id(store, run_id)
+                    .join("stages")
+                    .join(format!(
+                        "conflict-{}-{}-{}",
+                        child.change_id, child.repo_slug, now_ms
+                    ));
                 match restack_change_repo_pr(
                     store,
                     self.transport.as_ref(),
@@ -9911,12 +10032,21 @@ impl FactoryEngine {
         }
 
         let topology = load_optional_topology(project)?;
-        let wt_mgr = WorktreeManager::new(self.work_root.clone());
+        let pinned_wr = with_store(store, |s| {
+            Ok(s.list_runs()?
+                .into_iter()
+                .find(|r| r.id == change.run_id)
+                .map(|r| self.run_work_root(&r))
+                .unwrap_or_else(|| self.work_root.clone()))
+        })?;
+        let wt_mgr = WorktreeManager::new(pinned_wr.clone());
         let unique_slug = unique_change_branch_slug(&requirement.slug, &change.slug, &change.id);
         validate_safe_slug("change_branch_slug", &unique_slug)?;
 
-        let (node_rec, proj_roots, repo_overrides) =
+        let (mut node_rec, proj_roots, repo_overrides) =
             self.resolve_executing_node_and_mappings(store, chrono::Utc::now().timestamp_millis())?;
+        // Keep managed bare mirrors & worktrees pinned to the Run's `pinned_work_root`!
+        node_rec.work_root = pinned_wr.to_string_lossy().into_owned();
         let (ws, _) = wt_mgr
             .prepare_workspace_on_node(
                 self.transport.as_ref(),
@@ -10139,7 +10269,7 @@ impl FactoryEngine {
                 );
                 let bytes = serde_json::to_vec_pretty(&report)?;
                 let art_dir = self
-                    .work_root
+                    .run_work_root(run)
                     .join("stages")
                     .join(&owner_att_id)
                     .join("artifacts");
@@ -11180,7 +11310,7 @@ impl FactoryEngine {
         Option<(StageAttempt, Option<GateRecord>)>,
     )> {
         let artifacts_root = self
-            .work_root
+            .run_work_root(run)
             .join("stages")
             .join(&completed_attempt.id)
             .join("artifacts");
@@ -11727,6 +11857,7 @@ impl FactoryEngine {
                         merge_commit_sha: None,
                         state: ChangePrState::Open,
                         cursor_json: preserved_cursor,
+                        hidden_at_ms: None,
                         updated_at_ms: now_ms,
                         pr_title: None,
                         checks_summary: None,
@@ -11891,6 +12022,75 @@ impl FactoryEngine {
                 }
                 Ok(())
             })?;
+
+            // Phase D2 #11: Vendor-neutral `pr.comment` auto-reply on remediation push!
+            // If PR feedback was picked up earlier (`control/pending_pr_feedback_reply/{repo_id}`)
+            // and `project.pr_auto_reply` is enabled, post a concise follow-up comment stamped with
+            // `<!-- factory:bot-reply -->` (best-effort, never blocking workflow progress).
+            if project.pr_auto_reply
+                && let Some(ref plugin) = self.pr_plugin
+            {
+                let reply_targets: Vec<(String, String, u32, String)> = with_store(store, |s| {
+                    let change_now = s
+                        .list_changes(Some(&run.id), None)?
+                        .into_iter()
+                        .find(|c| c.id == *cid);
+                    let Some(change_now) = change_now else {
+                        return Ok(Vec::new());
+                    };
+                    let prs_now = s.list_change_repo_prs(Some(cid))?;
+                    let repos_now = s.list_repositories()?;
+                    let is_local = s
+                        .list_nodes()?
+                        .into_iter()
+                        .find(|n| n.id == run.node_id)
+                        .map(|n| n.transport_kind == TransportKind::Local)
+                        .unwrap_or_else(|| run.node_id == NodeId::local());
+                    let tm_entries = s.list_task_memory_entries(&run.id, Some(cid))?;
+                    let mut out = Vec::new();
+                    for pr in prs_now {
+                        let key = format!("control/pending_pr_feedback_reply/{}", pr.repo_id);
+                        if !tm_entries.iter().any(|e| e.mem_key == key) {
+                            continue;
+                        }
+                        let Some(pr_number) = pr.pr_number else {
+                            continue;
+                        };
+                        let Some(head_sha) = pr.expected_head_sha.as_deref() else {
+                            continue;
+                        };
+                        let repo_opt = repos_now.iter().find(|r| r.id == pr.repo_id);
+                        if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
+                            &change_now,
+                            &pr.repo_id,
+                            repo_opt,
+                            is_local,
+                        ) {
+                            let short_sha: String = head_sha.chars().take(10).collect();
+                            out.push((key, repo_path, pr_number, short_sha));
+                        }
+                    }
+                    Ok(out)
+                })?;
+                for (key, repo_path, pr_number, short_sha) in reply_targets {
+                    let body = format!(
+                        "Factory pushed updated changes in commit `{short_sha}` addressing the review feedback (run `{}`).\n\n<!-- factory:bot-reply -->",
+                        run.id
+                    );
+                    let _ = plugin
+                        .post_pr_comment(&factory_plugins::PrCommentRequest {
+                            repo_path,
+                            pr_number,
+                            body,
+                            config: serde_json::json!({}),
+                        })
+                        .await;
+                    let _ = with_store(store, |s| {
+                        s.delete_task_memory_entry_by_key(&run.id, Some(cid), &key)?;
+                        Ok(())
+                    });
+                }
+            }
         }
         // P0 #5: Fail closed if mixed-repo `push_pr` passed WITHOUT emitting `pr-result.json`
         // while one or more required remote repositories remain unmerged!
@@ -11966,7 +12166,7 @@ impl FactoryEngine {
             })?;
             if let Some((ctx_key, mut ctx, repo_wt_path)) = maybe_ctx {
                 let verifier_dir = self
-                    .work_root
+                    .work_root_for_run_id(store, &run.id)
                     .join("stages")
                     .join(format!("verify-{cid}-{}-{now_ms}", ctx.repo_id));
                 let (pinned, resolved_base_oid, resolved_head_oid) =
@@ -12104,8 +12304,12 @@ impl FactoryEngine {
 
     /// Strict fail-closed `bridge-cursor.json` check mirroring `factory-bridge.ts` field-for-field
     /// (`takeoverActive`, `MAX_SAFE_JS_INT`, nested `pendingCompletion`, ECMAScript BOM whitespace).
-    async fn assert_bridge_cursor_not_takeover(&self, attempt_id: &str) -> EngineResult<()> {
-        let stage_dir = self.work_root.join("stages").join(attempt_id);
+    async fn assert_bridge_cursor_not_takeover(
+        &self,
+        store: &Mutex<FactoryStore>,
+        attempt_id: &str,
+    ) -> EngineResult<()> {
+        let stage_dir = self.stage_dir_for_attempt(store, attempt_id);
         let cursor_path = stage_dir.join("bridge-cursor.json");
         let cursor_exists = self
             .transport
@@ -12271,7 +12475,7 @@ impl FactoryEngine {
             return Ok(None);
         };
         if self
-            .assert_bridge_cursor_not_takeover(&att.id)
+            .assert_bridge_cursor_not_takeover(store, &att.id)
             .await
             .is_err()
         {
@@ -12306,7 +12510,7 @@ impl FactoryEngine {
             return Ok(false);
         };
 
-        let stage_dir = self.work_root.join("stages").join(&att.id);
+        let stage_dir = self.stage_dir_for_attempt(store, &att.id);
         let archive_path = stage_dir.join("terminal.ansi");
         match self.mux.capture(&handle, CaptureFormat::Vt, false).await {
             Ok(ansi) => {
@@ -12418,7 +12622,7 @@ impl FactoryEngine {
             Ok(())
         })?;
 
-        self.assert_bridge_cursor_not_takeover(&stuck_attempt.id)
+        self.assert_bridge_cursor_not_takeover(store, &stuck_attempt.id)
             .await?;
 
         if let Some(ref handle) = stuck_attempt.mux_handle {
@@ -12539,7 +12743,10 @@ impl FactoryEngine {
         self.teardown_stuck_attempt_pane_safe(store, &run.id, &stuck_attempt, now_ms)
             .await?;
 
-        let stuck_stage_dir = self.work_root.join("stages").join(&stuck_attempt.id);
+        let stuck_stage_dir = self
+            .run_work_root(&run)
+            .join("stages")
+            .join(&stuck_attempt.id);
         let stuck_artifacts_dir = stuck_stage_dir.join("artifacts");
         let mut artifact_summary = String::new();
         if let Ok(entries) = self.transport.list_dir(&stuck_artifacts_dir).await {
@@ -12771,12 +12978,12 @@ impl FactoryEngine {
                 };
 
             let ctrl_artifacts_dir = self
-                .work_root
+                .run_work_root(run)
                 .join("stages")
                 .join(&controller_attempt.id)
                 .join("artifacts");
             let stuck_artifacts_dir = self
-                .work_root
+                .run_work_root(run)
                 .join("stages")
                 .join(&stuck_attempt.id)
                 .join("artifacts");
@@ -13521,9 +13728,7 @@ impl FactoryEngine {
             });
         }
         let artifacts_dir = self
-            .work_root
-            .join("stages")
-            .join(attempt_id)
+            .stage_dir_for_attempt(store, attempt_id)
             .join("artifacts");
         match self
             .transport
@@ -13595,9 +13800,7 @@ impl FactoryEngine {
                 .collect())
         })?;
         let artifacts_dir = self
-            .work_root
-            .join("stages")
-            .join(attempt_id)
+            .stage_dir_for_attempt(store, attempt_id)
             .join("artifacts");
 
         async fn read_one(

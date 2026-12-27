@@ -43,4 +43,8 @@ parent_change_id: string | null,
 /**
  * Immutable parent head SHA at branch creation / last restack of THIS child.
  */
-branch_point_sha: string | null, restack_state: RestackState, merge_commit_sha: string | null, state: ChangePrState, cursor_json: string, updated_at_ms: number, };
+branch_point_sha: string | null, restack_state: RestackState, merge_commit_sha: string | null, state: ChangePrState, cursor_json: string, 
+/**
+ * Optional timestamp when the operator manually hid this PR from the default `/prs` list (Phase D2 #10).
+ */
+hidden_at_ms: number | null, updated_at_ms: number, };

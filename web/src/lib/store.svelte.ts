@@ -141,6 +141,7 @@ export function createEmptyLiveSnapshot(): FactorySnapshot {
 	return {
 		demo_mode: false,
 		default_harness_id: 'pi-plain',
+		default_work_root: '',
 		projects: [],
 		repositories: [],
 		nodes: [],
@@ -154,6 +155,7 @@ export function createEmptyLiveSnapshot(): FactorySnapshot {
 		artifacts: [],
 		gates: [],
 		external_waits: [],
+		external_events: [],
 		telemetry_summaries: [],
 		personas: [],
 		harness_types: [],
@@ -1135,11 +1137,13 @@ export class FactoryMissionStore {
 		}
 	}
 
-	/** Track 2A: Head-SHA-pinned 1-click Active Merge (`POST /api/prs/{id}/merge`). */
+	/** Track 2A + Phase D2 #16: Head-SHA-pinned 1-click Active Merge (`POST /api/prs/{id}/merge`). */
 	async mergePr(
 		prId: string,
 		expectedHeadSha: string,
-		mergeMode?: MergeMode
+		mergeMode?: MergeMode,
+		commitTitle?: string,
+		commitMessage?: string
 	): Promise<{ ok: true; response: MergePrResponse } | { ok: false; error: string }> {
 		if (this.staticMode) {
 			const pr = (this.snapshot.change_repo_prs ?? []).find((p) => p.id === prId);
@@ -1166,11 +1170,15 @@ export class FactoryMissionStore {
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
 		try {
+			const cleanTitle = commitTitle?.trim() || undefined;
+			const cleanMsg = commitMessage?.trim() || undefined;
 			const response = await factoryApi.mergePr(
 				prId,
 				{
 					expected_head_sha: expectedHeadSha,
-					merge_mode: mergeMode
+					merge_mode: mergeMode,
+					...(cleanTitle ? { commit_title: cleanTitle } : {}),
+					...(cleanMsg ? { commit_message: cleanMsg } : {})
 				},
 				DEFAULT_API_BASE,
 				signal
@@ -2134,6 +2142,98 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return null;
 			this.showNotice('error', `Failed to copy host catalog into ${harnessId}`, String(err));
 			return null;
+		}
+	}
+
+	/** Phase D2 #10: Manually hide or unhide a PR in the `/prs` registry. */
+	async hidePr(prId: string, hidden: boolean): Promise<boolean> {
+		if (this.staticMode) {
+			const pr = (this.snapshot.change_repo_prs ?? []).find((p) => p.id === prId);
+			if (!pr) return false;
+			pr.hidden_at_ms = hidden ? Date.now() : null;
+			this.showNotice('info', hidden ? 'PR hidden (Demo)' : 'PR restored (Demo)');
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.hidePr(prId, { hidden }, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			this.showNotice('info', hidden ? 'PR hidden from default view' : 'PR restored');
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', err instanceof Error ? err.message : String(err));
+			return false;
+		}
+	}
+
+	/** Phase D2 #12: Poll open PRs & active external waits for one Run in place (`POST /api/runs/{id}/poll-pr`). */
+	async pollRunPrs(runId: string): Promise<boolean> {
+		if (this.staticMode) {
+			this.showNotice('info', 'PR poll complete (Demo)');
+			return true;
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const resp = await factoryApi.pollRunPrs(runId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return false;
+			await this.refreshState();
+			if (resp.errors.length > 0) {
+				this.showNotice('error', `PR poll completed with errors: ${resp.errors.join('; ')}`);
+				return false;
+			}
+			this.showNotice(
+				'success',
+				resp.advanced_runs > 0
+					? `Polled ${resp.polled_count} PR(s) — Run advanced!`
+					: `Polled ${resp.polled_count} PR(s) — up to date.`
+			);
+			return true;
+		} catch (err) {
+			if (gen !== this.modeGeneration) return false;
+			this.showNotice('error', err instanceof Error ? err.message : String(err));
+			return false;
+		}
+	}
+
+	/** Phase D2: Update per-Node `work_root` / `projects_root` paths (`PUT /api/nodes/{id}/paths`). */
+	async updateNodePaths(
+		nodeId: string,
+		workRoot: string | null,
+		projectsRoot: string | null
+	): Promise<{ ok: true } | { ok: false; error: string }> {
+		if (this.staticMode) {
+			const node = this.snapshot.nodes.find((n) => n.id === nodeId);
+			if (!node) return { ok: false, error: `Node ${nodeId} not found.` };
+			node.work_root = workRoot?.trim() ?? '';
+			node.projects_root = projectsRoot?.trim() || null;
+			this.showNotice('success', `Updated paths for node ${node.label} (Demo)`);
+			return { ok: true };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.updateNodePaths(
+				nodeId,
+				{
+					work_root: workRoot?.trim() || null,
+					projects_root: projectsRoot?.trim() || null
+				},
+				DEFAULT_API_BASE,
+				signal
+			);
+			if (gen !== this.modeGeneration) return { ok: false, error: 'mode switched' };
+			await this.refreshState();
+			this.showNotice('success', `Updated work/projects paths for node ${nodeId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false, error: 'mode switched' };
+			const msg = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', msg);
+			return { ok: false, error: msg };
 		}
 	}
 

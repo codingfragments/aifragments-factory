@@ -337,9 +337,9 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
                  ON CONFLICT(id) DO UPDATE SET
                     delivery_mode = excluded.delivery_mode,
                     base_branch = excluded.base_branch,
@@ -360,6 +360,7 @@ impl FactoryStore {
                     merge_commit_sha = COALESCE(excluded.merge_commit_sha, change_repo_prs.merge_commit_sha),
                     state = excluded.state,
                     cursor_json = excluded.cursor_json,
+                    hidden_at_ms = COALESCE(excluded.hidden_at_ms, change_repo_prs.hidden_at_ms),
                     updated_at_ms = excluded.updated_at_ms",
                 params![
                     pr.id,
@@ -388,11 +389,68 @@ impl FactoryStore {
                     pr.merge_commit_sha,
                     state_s,
                     pr.cursor_json,
+                    pr.hidden_at_ms,
                     pr.updated_at_ms,
                 ],
             )?;
             Ok(())
         })
+    }
+
+    /// Manually hide or unhide a PR in the `/prs` registry (`POST /api/prs/{id}/hide`, Phase D2 #10).
+    pub fn set_change_repo_pr_hidden(
+        &self,
+        pr_id: &str,
+        hidden_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> StoreResult<ChangeRepoPr> {
+        self.with_write_tx(|tx| {
+            let affected = tx.execute(
+                "UPDATE change_repo_prs SET hidden_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                params![hidden_at_ms, now_ms, pr_id],
+            )?;
+            if affected == 0 {
+                return Err(StoreError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                });
+            }
+            self.get_change_repo_pr(pr_id)?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })
+        })
+    }
+
+    /// Return recent external PR/sensor ledger entries (newest first) for `FactorySnapshot` (Phase D2 #9).
+    pub fn list_external_event_ledger(
+        &self,
+        limit: usize,
+    ) -> StoreResult<Vec<ExternalEventLedgerEntry>> {
+        let cap = i64::try_from(limit.min(2_000)).unwrap_or(500);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider, repo_id, pr_number, external_event_id, event_type,
+                    head_sha, payload_json, observed_at_ms, consumed_by_wait_id
+             FROM external_event_ledger
+             ORDER BY observed_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            Ok(ExternalEventLedgerEntry {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                repo_id: r.get(2)?,
+                pr_number: r.get(3)?,
+                external_event_id: r.get(4)?,
+                event_type: r.get(5)?,
+                head_sha: r.get(6)?,
+                payload_json: r.get(7)?,
+                observed_at_ms: r.get(8)?,
+                consumed_by_wait_id: r.get(9)?,
+            })
+        })?;
+        collect_rows(rows)
     }
 
     pub fn get_change_repo_pr(&self, pr_id: &str) -> StoreResult<Option<ChangeRepoPr>> {
@@ -401,7 +459,7 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
              FROM change_repo_prs WHERE id = ?1",
         )?;
         let raw = stmt
@@ -416,14 +474,14 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
              FROM change_repo_prs WHERE change_id = ?1 ORDER BY merge_order ASC, repo_slug ASC"
         } else {
             "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
              FROM change_repo_prs ORDER BY merge_order ASC, repo_slug ASC, id ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -4525,7 +4583,8 @@ fn map_change_repo_pr_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRep
         merge_commit_sha: row.get(23)?,
         state: row.get(24)?,
         cursor_json: row.get(25)?,
-        updated_at_ms: row.get(26)?,
+        hidden_at_ms: row.get(26)?,
+        updated_at_ms: row.get(27)?,
     })
 }
 
@@ -4562,6 +4621,7 @@ fn decode_change_repo_pr_row(r: ChangeRepoPrRow) -> StoreResult<ChangeRepoPr> {
         merge_commit_sha: r.merge_commit_sha,
         state: decode_enum("change_repo_prs.state", &r.state)?,
         cursor_json: r.cursor_json,
+        hidden_at_ms: r.hidden_at_ms,
         updated_at_ms: r.updated_at_ms,
     })
 }
@@ -4593,6 +4653,7 @@ struct ChangeRepoPrRow {
     merge_commit_sha: Option<String>,
     state: String,
     cursor_json: String,
+    hidden_at_ms: Option<i64>,
     updated_at_ms: i64,
 }
 

@@ -20,9 +20,9 @@ use crate::workflow::{
     RunStatus, WorkflowParamValue, WorkflowSpecV2,
 };
 use crate::workspace::{
-    ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project, RepoApprovalPolicy, Repository,
-    Requirement, RequirementPriority, RequirementStatus, RequirementWorkKind, RequirementWorkspace,
-    RunComment,
+    EffectiveNodePaths, ExternalRequirementRef, Node, NodeGroup, NodeHealth, Project,
+    RepoApprovalPolicy, Repository, Requirement, RequirementPriority, RequirementStatus,
+    RequirementWorkKind, RequirementWorkspace, RunComment,
 };
 
 /// Normalized SSE event pushed over `GET /api/events`.
@@ -747,6 +747,35 @@ pub struct UpdateNodeHarnessesResponse {
     pub node: Node,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateNodePathsRequest {
+    /// `None` = unchanged; `Some(None)` or empty string = inherit NodeGroup / daemon default; `Some(Some(path))` = explicit per-node override.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub work_root: Option<Option<String>>,
+    /// `None` = unchanged; `Some(None)` or empty string = inherit NodeGroup / none; `Some(Some(path))` = explicit per-node override.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub projects_root: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateNodePathsResponse {
+    pub ok: bool,
+    pub node: Node,
+    pub effective_paths: EffectiveNodePaths,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct HarnessTypeActionResponse {
@@ -921,6 +950,9 @@ pub struct UpdateProjectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub strict_arch_blocking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_auto_reply: Option<bool>,
     /// `None` = unchanged; `Some(None)` = inherit Global Factory Default; `Some(Some(id))` = explicit Pi harness.
     #[serde(
         default,
@@ -1153,6 +1185,27 @@ pub struct MergePrRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub merge_mode: Option<MergeMode>,
+    /// Optional custom merge/squash commit title (`--subject`) — Phase D2 #16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_title: Option<String>,
+    /// Optional custom merge/squash commit message body (`--body`) — Phase D2 #16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HidePrRequest {
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HidePrResponse {
+    pub ok: bool,
+    pub pr: ChangeRepoPr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -42,7 +42,8 @@
 		default_harness_id: '',
 		trust_project_pi: false,
 		trust_project_workflows: false,
-		strict_arch_blocking: false
+		strict_arch_blocking: false,
+		pr_auto_reply: true
 	};
 
 	let selectedProjectId = $state<string>('');
@@ -74,7 +75,8 @@
 			p.default_harness_id ?? null,
 			p.trust_project_pi,
 			p.trust_project_workflows,
-			p.strict_arch_blocking
+			p.strict_arch_blocking,
+			p.pr_auto_reply ?? true
 		]);
 	}
 
@@ -588,6 +590,21 @@
 									<div class="font-medium text-ctp-text">Strict cross-architecture blocking</div>
 									<p class="text-[11px] text-ctp-subtext0">
 										Treat cross-repo architecture boundary warnings from <code class="font-mono">topology.yaml</code> as blocking verification failures.
+									</p>
+								</div>
+							</label>
+
+							<label class="flex items-start gap-2.5 cursor-pointer">
+								<input
+									type="checkbox"
+									bind:checked={draft.pr_auto_reply}
+									onchange={() => markLocalEdit('pr_auto_reply')}
+									class="mt-0.5 accent-ctp-lavender"
+								/>
+								<div>
+									<div class="font-medium text-ctp-text">Auto-reply to PR review comments</div>
+									<p class="text-[11px] text-ctp-subtext0">
+										Post concise status comments when Factory picks up PR feedback and when the remediation commit is pushed (tagged with a hidden bot marker so polling never self-loops).
 									</p>
 								</div>
 							</label>

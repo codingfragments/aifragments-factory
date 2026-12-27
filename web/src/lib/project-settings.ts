@@ -15,6 +15,7 @@ export interface ProjectSettingsDraft {
 	trust_project_pi: boolean;
 	trust_project_workflows: boolean;
 	strict_arch_blocking: boolean;
+	pr_auto_reply: boolean;
 }
 
 export type ProjectDraftField = keyof ProjectSettingsDraft;
@@ -34,7 +35,8 @@ const ALL_FIELDS: ProjectDraftField[] = [
 	'default_harness_id',
 	'trust_project_pi',
 	'trust_project_workflows',
-	'strict_arch_blocking'
+	'strict_arch_blocking',
+	'pr_auto_reply'
 ];
 
 export function draftFromProject(p: Project): ProjectSettingsDraft {
@@ -45,7 +47,8 @@ export function draftFromProject(p: Project): ProjectSettingsDraft {
 		default_harness_id: p.default_harness_id ?? '',
 		trust_project_pi: p.trust_project_pi,
 		trust_project_workflows: p.trust_project_workflows,
-		strict_arch_blocking: p.strict_arch_blocking
+		strict_arch_blocking: p.strict_arch_blocking,
+		pr_auto_reply: p.pr_auto_reply ?? true
 	};
 }
 
@@ -200,6 +203,9 @@ export function buildDirtyProjectPatch(
 	}
 	if (isFieldDirty(baseline, draft, 'strict_arch_blocking')) {
 		patch.strict_arch_blocking = draft.strict_arch_blocking;
+	}
+	if (isFieldDirty(baseline, draft, 'pr_auto_reply')) {
+		patch.pr_auto_reply = draft.pr_auto_reply;
 	}
 	return patch;
 }

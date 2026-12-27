@@ -49,6 +49,8 @@
 				return 'border-ctp-sapphire/50 bg-ctp-sapphire/15 text-ctp-sapphire';
 			case 'harness_selection':
 				return 'border-ctp-mauve/50 bg-ctp-mauve/15 text-ctp-mauve';
+			case 'pr_feedback':
+				return 'border-ctp-blue/45 bg-ctp-blue/15 text-ctp-blue';
 			default:
 				return 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender';
 		}
@@ -166,6 +168,16 @@
 						</div>
 
 						<div class="flex items-center gap-2 shrink-0">
+							{#if item.externalUrl && item.externalUrl.startsWith('https://')}
+								<a
+									href={item.externalUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="rounded border border-ctp-blue/45 bg-ctp-blue/12 hover:bg-ctp-blue/22 px-1.5 py-0.5 font-mono text-[10px] text-ctp-blue font-semibold"
+								>
+									Open Comment ↗
+								</a>
+							{/if}
 							<span class="font-mono text-[10px] text-ctp-overlay1">
 								{formatTime(item.tsMs)}
 							</span>

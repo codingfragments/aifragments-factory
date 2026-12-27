@@ -191,6 +191,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                pr_auto_reply: true,
                 default_harness_id: None,
                 created_at_ms: now,
                 workflow_param_defaults: BTreeMap::new(),
@@ -244,6 +245,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 harness_id: "pi-plain".into(),
                 node_id: NodeId::local(),
                 node_group_id: None,
+                pinned_work_root: None,
                 status: RunStatus::NeedsIntervention,
                 current_stage: "push_pr".into(),
                 intervention_reason: Some(

@@ -35,6 +35,9 @@ pub struct FactorySnapshot {
     /// Global Factory Default Harness Profile ID (used when neither Run nor Project overrides).
     #[serde(default = "default_factory_harness_id")]
     pub default_harness_id: String,
+    /// Daemon default local work_root used when neither Node nor NodeGroup overrides it (Phase D2).
+    #[serde(default)]
+    pub default_work_root: String,
     pub projects: Vec<Project>,
     pub repositories: Vec<Repository>,
     pub nodes: Vec<Node>,
@@ -54,6 +57,9 @@ pub struct FactorySnapshot {
     pub gates: Vec<GateRecord>,
     #[serde(default)]
     pub external_waits: Vec<ExternalWait>,
+    /// Recent normalized external PR/sensor events observed from the deduplication ledger (Phase D2 #9).
+    #[serde(default)]
+    pub external_events: Vec<ExternalEventLedgerEntry>,
     pub telemetry_summaries: Vec<RunTelemetrySummary>,
     pub personas: Vec<ResolvedPersona>,
     /// Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
@@ -682,6 +688,12 @@ mod tests {
             .expect("export UpdateRunAutoMergeRequest");
         UpdateRunAutoMergeResponse::export_all_to(&out_dir)
             .expect("export UpdateRunAutoMergeResponse");
+        NodePathSource::export_all_to(&out_dir).expect("export NodePathSource");
+        EffectiveNodePaths::export_all_to(&out_dir).expect("export EffectiveNodePaths");
+        UpdateNodePathsRequest::export_all_to(&out_dir).expect("export UpdateNodePathsRequest");
+        UpdateNodePathsResponse::export_all_to(&out_dir).expect("export UpdateNodePathsResponse");
+        HidePrRequest::export_all_to(&out_dir).expect("export HidePrRequest");
+        HidePrResponse::export_all_to(&out_dir).expect("export HidePrResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -921,6 +933,12 @@ mod tests {
             "WorkflowSpecV2",
             "WorkflowStageSpec",
             "WorkflowStageSpecV2",
+            "NodePathSource",
+            "EffectiveNodePaths",
+            "UpdateNodePathsRequest",
+            "UpdateNodePathsResponse",
+            "HidePrRequest",
+            "HidePrResponse",
             "serde_json/JsonValue",
         ];
         stems.sort();
@@ -993,6 +1011,7 @@ mod tests {
             merge_commit_sha: None,
             state: ChangePrState::Approved,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,

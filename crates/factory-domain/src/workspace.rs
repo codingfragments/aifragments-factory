@@ -226,6 +226,10 @@ pub fn validate_credential_free_git_url(raw: &str) -> Result<(), WorkspaceError>
     ))
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Project {
@@ -240,6 +244,10 @@ pub struct Project {
     pub trust_project_workflows: bool,
     #[serde(default)]
     pub strict_arch_blocking: bool,
+    /// Post concise vendor-neutral `pr.comment` auto-replies on PR feedback pickup & remediation push
+    /// (stamped with `<!-- factory:bot-reply -->` to prevent self-trigger loops; enabled by default — Phase D2 #11).
+    #[serde(default = "default_true")]
+    pub pr_auto_reply: bool,
     /// Optional project-level default target Harness Profile ID (overridden by stage-level `harness`,
     /// falling back to Persona preferences when `None`).
     #[serde(default)]
@@ -341,10 +349,13 @@ pub struct Node {
     pub health: NodeHealth,
 }
 
-/// Logical fleet grouping of worker `Node`s sharing a harness allowlist policy (Phase C).
+/// Logical fleet grouping of worker `Node`s sharing a harness allowlist and optional work/projects
+/// root paths (Phase C + Phase D2).
 ///
 /// Effective harnesses on a Node within a NodeGroup are the intersection of
 /// `NodeGroup.provided_harnesses` (empty = all) and `Node.provided_harnesses` (empty = all).
+/// Effective `work_root` resolves in order: explicit `Node.work_root` -> `NodeGroup.work_root`
+/// (conflicting values across multiple groups for the same node are rejected) -> daemon default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NodeGroup {
@@ -357,6 +368,208 @@ pub struct NodeGroup {
     /// Allowlist of harness profile IDs permitted by this NodeGroup (empty = all profiles).
     #[serde(default)]
     pub provided_harnesses: Vec<String>,
+    /// Optional shared local work path for worktrees, managed bare mirrors, stage bundles, and tmp dirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work_root: Option<String>,
+    /// Optional shared default root directory containing Project checkouts on nodes in this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub projects_root: Option<String>,
+}
+
+/// Source tier that supplied an effective resolved Node path (`work_root` or `projects_root`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NodePathSource {
+    Node,
+    NodeGroup,
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EffectiveNodePaths {
+    pub work_root: String,
+    pub work_root_source: NodePathSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub projects_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub projects_root_source: Option<NodePathSource>,
+}
+
+pub fn normalize_optional_node_path(
+    raw: Option<String>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 1024 {
+        return Err(format!("{field} exceeds 1024 characters"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    if trimmed.starts_with('~') {
+        return Err(format!(
+            "{field} must be an absolute path (expand `~` to your full home directory path)"
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{field} must be an absolute path without `..` traversal"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Reject conflicting non-empty `work_root` (or `projects_root`) definitions when a single `Node`
+/// belongs to multiple `NodeGroup`s (Phase D2 locked invariant).
+pub fn validate_node_group_path_conflicts(groups: &[NodeGroup]) -> Result<(), String> {
+    let mut work_by_node: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    let mut proj_by_node: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for g in groups {
+        let g_work = g
+            .work_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let g_proj = g
+            .projects_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        for nid in &g.node_ids {
+            if let Some(wr) = g_work {
+                if let Some((prev_gid, prev_wr)) = work_by_node.get(nid.as_str()) {
+                    if *prev_wr != wr {
+                        return Err(format!(
+                            "node `{}` belongs to multiple node groups with conflicting work_root: `{prev_gid}` (`{prev_wr}`) vs `{}` (`{wr}`)",
+                            nid.as_str(),
+                            g.id
+                        ));
+                    }
+                } else {
+                    work_by_node.insert(nid.as_str(), (g.id.as_str(), wr));
+                }
+            }
+            if let Some(pr) = g_proj {
+                if let Some((prev_gid, prev_pr)) = proj_by_node.get(nid.as_str()) {
+                    if *prev_pr != pr {
+                        return Err(format!(
+                            "node `{}` belongs to multiple node groups with conflicting projects_root: `{prev_gid}` (`{prev_pr}`) vs `{}` (`{pr}`)",
+                            nid.as_str(),
+                            g.id
+                        ));
+                    }
+                } else {
+                    proj_by_node.insert(nid.as_str(), (g.id.as_str(), pr));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the effective `work_root` and `projects_root` for `node`:
+/// 1. Explicit non-empty override on `node`
+/// 2. `NodeGroup` definition (fail-closed if multiple groups conflict for this node)
+/// 3. `default_work_root` fallback (for `work_root`) / `None` (for `projects_root`).
+pub fn resolve_effective_node_paths(
+    node: &Node,
+    groups: &[NodeGroup],
+    default_work_root: &str,
+) -> Result<EffectiveNodePaths, String> {
+    let member_groups: Vec<&NodeGroup> = groups
+        .iter()
+        .filter(|g| g.node_ids.iter().any(|nid| nid == &node.id))
+        .collect();
+
+    let mut group_work: Option<(&str, &str)> = None;
+    let mut group_proj: Option<(&str, &str)> = None;
+    for g in &member_groups {
+        if let Some(wr) = g
+            .work_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((prev_id, prev_wr)) = group_work {
+                if prev_wr != wr {
+                    return Err(format!(
+                        "node `{}` has conflicting NodeGroup work_root definitions: `{prev_id}` (`{prev_wr}`) vs `{}` (`{wr}`)",
+                        node.id.as_str(),
+                        g.id
+                    ));
+                }
+            } else {
+                group_work = Some((g.id.as_str(), wr));
+            }
+        }
+        if let Some(pr) = g
+            .projects_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((prev_id, prev_pr)) = group_proj {
+                if prev_pr != pr {
+                    return Err(format!(
+                        "node `{}` has conflicting NodeGroup projects_root definitions: `{prev_id}` (`{prev_pr}`) vs `{}` (`{pr}`)",
+                        node.id.as_str(),
+                        g.id
+                    ));
+                }
+            } else {
+                group_proj = Some((g.id.as_str(), pr));
+            }
+        }
+    }
+
+    let node_work = node.work_root.trim();
+    let (work_root, work_root_source) = if !node_work.is_empty() {
+        (node_work.to_string(), NodePathSource::Node)
+    } else if let Some((_, gwr)) = group_work {
+        (gwr.to_string(), NodePathSource::NodeGroup)
+    } else {
+        (
+            default_work_root.trim().to_string(),
+            NodePathSource::Default,
+        )
+    };
+
+    let node_proj = node
+        .projects_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (projects_root, projects_root_source) = if let Some(np) = node_proj {
+        (Some(np.to_string()), Some(NodePathSource::Node))
+    } else if let Some((_, gpr)) = group_proj {
+        (Some(gpr.to_string()), Some(NodePathSource::NodeGroup))
+    } else {
+        (None, None)
+    };
+
+    Ok(EffectiveNodePaths {
+        work_root,
+        work_root_source,
+        projects_root,
+        projects_root_source,
+    })
 }
 
 pub fn validate_and_normalize_node_group(mut group: NodeGroup) -> Result<NodeGroup, String> {
@@ -395,6 +608,9 @@ pub fn validate_and_normalize_node_group(mut group: NodeGroup) -> Result<NodeGro
         }
     }
     group.provided_harnesses = norm_harnesses;
+    group.work_root = normalize_optional_node_path(group.work_root, "node_group.work_root")?;
+    group.projects_root =
+        normalize_optional_node_path(group.projects_root, "node_group.projects_root")?;
     Ok(group)
 }
 

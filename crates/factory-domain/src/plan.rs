@@ -232,6 +232,10 @@ pub struct ChangeRepoPr {
     pub state: ChangePrState,
     #[serde(default = "default_empty_json_object")]
     pub cursor_json: String,
+    /// Optional timestamp when the operator manually hid this PR from the default `/prs` list (Phase D2 #10).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub hidden_at_ms: Option<i64>,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
 }
@@ -405,6 +409,9 @@ pub enum ExternalEvent {
         path: Option<String>,
         #[serde(default)]
         line: Option<u32>,
+        /// Optional permalink URL to the review/conversation comment on the provider (Phase D2 #9).
+        #[serde(default)]
+        comment_url: Option<String>,
         #[ts(type = "number")]
         ts_ms: i64,
     },
@@ -416,6 +423,9 @@ pub enum ExternalEvent {
         head_sha: String,
         author: String,
         body: String,
+        /// Optional permalink URL to the review on the provider (Phase D2 #9).
+        #[serde(default)]
+        comment_url: Option<String>,
         #[ts(type = "number")]
         ts_ms: i64,
     },

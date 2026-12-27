@@ -626,6 +626,7 @@ stages:
                 trust_project_pi: false,
                 trust_project_workflows: false,
                 strict_arch_blocking: false,
+                pr_auto_reply: true,
                 default_harness_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),

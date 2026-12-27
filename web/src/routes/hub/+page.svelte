@@ -66,6 +66,8 @@
 	let ngDescription = $state('');
 	let ngNodeIds = $state<string[]>([]);
 	let ngProvidedHarnesses = $state<string[]>([]);
+	let ngWorkRoot = $state('');
+	let ngProjectsRoot = $state('');
 	let ngSaving = $state(false);
 	let ngError = $state<string | null>(null);
 
@@ -76,6 +78,8 @@
 		ngDescription = '';
 		ngNodeIds = missionStore.snapshot.nodes.slice(0, 1).map((n) => n.id);
 		ngProvidedHarnesses = [];
+		ngWorkRoot = '';
+		ngProjectsRoot = '';
 		ngError = null;
 		nodeGroupDialogEl?.showModal();
 	}
@@ -87,6 +91,8 @@
 		ngDescription = group.description;
 		ngNodeIds = [...group.node_ids];
 		ngProvidedHarnesses = [...group.provided_harnesses];
+		ngWorkRoot = group.work_root ?? '';
+		ngProjectsRoot = group.projects_root ?? '';
 		ngError = null;
 		nodeGroupDialogEl?.showModal();
 	}
@@ -101,7 +107,9 @@
 					name: ngName.trim(),
 					description: ngDescription.trim(),
 					node_ids: [...ngNodeIds],
-					provided_harnesses: [...ngProvidedHarnesses]
+					provided_harnesses: [...ngProvidedHarnesses],
+					work_root: ngWorkRoot.trim() || undefined,
+					projects_root: ngProjectsRoot.trim() || undefined
 				},
 				Boolean(ngEditingId)
 			);
@@ -134,6 +142,65 @@
 	let personaFormError = $state<string | null>(null);
 	let personaSaving = $state(false);
 	let deletingPersonaIds = $state<Set<string>>(new Set());
+
+	// ---- Node Paths (`work_root` / `projects_root`) dialog (Phase D2) ----
+	let nodePathsDialogEl = $state<HTMLDialogElement | null>(null);
+	let editingPathNode = $state<Node | null>(null);
+	let editingNodeWorkRoot = $state('');
+	let editingNodeProjectsRoot = $state('');
+	let savingNodePaths = $state(false);
+	let nodePathsError = $state<string | null>(null);
+
+	function resolveNodeEffectivePaths(node: Node): {
+		workRoot: string;
+		workSource: 'node' | 'group' | 'default';
+		projectsRoot: string | null;
+		projectsSource: 'node' | 'group' | null;
+	} {
+		const groups = (missionStore.snapshot.node_groups ?? []).filter((g) =>
+			g.node_ids.includes(node.id)
+		);
+		const groupWork = groups.map((g) => g.work_root?.trim() ?? '').find(Boolean) ?? '';
+		const groupProj = groups.map((g) => g.projects_root?.trim() ?? '').find(Boolean) ?? '';
+		const nodeWork = (node.work_root ?? '').trim();
+		const nodeProj = (node.projects_root ?? '').trim();
+		const defaultWork =
+			(missionStore.snapshot.default_work_root ?? '').trim() || '~/.aifragments-factory/work';
+		return {
+			workRoot: nodeWork || groupWork || defaultWork,
+			workSource: nodeWork ? 'node' : groupWork ? 'group' : 'default',
+			projectsRoot: nodeProj || groupProj || null,
+			projectsSource: nodeProj ? 'node' : groupProj ? 'group' : null
+		};
+	}
+
+	function openEditNodePaths(node: Node) {
+		editingPathNode = node;
+		editingNodeWorkRoot = node.work_root ?? '';
+		editingNodeProjectsRoot = node.projects_root ?? '';
+		nodePathsError = null;
+		nodePathsDialogEl?.showModal();
+	}
+
+	async function saveNodePaths() {
+		if (!editingPathNode) return;
+		savingNodePaths = true;
+		nodePathsError = null;
+		try {
+			const res = await missionStore.updateNodePaths(
+				editingPathNode.id,
+				editingNodeWorkRoot.trim() || null,
+				editingNodeProjectsRoot.trim() || null
+			);
+			if (!res.ok) {
+				nodePathsError = res.error;
+				return;
+			}
+			nodePathsDialogEl?.close();
+		} finally {
+			savingNodePaths = false;
+		}
+	}
 
 	// ---- Node Provided Harnesses dialog ----
 	let nodeHarnessesDialogEl = $state<HTMLDialogElement | null>(null);
@@ -1646,6 +1713,7 @@
 				</h2>
 				<div class="grid md:grid-cols-2 gap-4">
 					{#each missionStore.snapshot.nodes as node (node.id)}
+						{@const effPaths = resolveNodeEffectivePaths(node)}
 						<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-2.5 text-xs">
 							<div class="flex items-center justify-between gap-2">
 								<div class="text-sm font-semibold text-ctp-text">{node.label}</div>
@@ -1660,7 +1728,22 @@
 							<div class="font-mono text-ctp-subtext0">
 								id={node.id} · transport={node.transport_kind} · mux={node.mux_kind}
 							</div>
-							<div class="font-mono text-[11px] text-ctp-overlay1">work_root={node.work_root}</div>
+							<div class="font-mono text-[11px] text-ctp-overlay1 flex flex-wrap items-center gap-1.5">
+								<span>work_root={effPaths.workRoot}</span>
+								<span class="rounded border border-ctp-surface1 bg-ctp-base px-1 py-0.2 text-[9.5px] uppercase text-ctp-subtext1">
+									{effPaths.workSource}
+								</span>
+							</div>
+							{#if effPaths.projectsRoot}
+								<div class="font-mono text-[11px] text-ctp-overlay1 flex flex-wrap items-center gap-1.5">
+									<span>projects_root={effPaths.projectsRoot}</span>
+									{#if effPaths.projectsSource}
+										<span class="rounded border border-ctp-surface1 bg-ctp-base px-1 py-0.2 text-[9.5px] uppercase text-ctp-subtext1">
+											{effPaths.projectsSource}
+										</span>
+									{/if}
+								</div>
+							{/if}
 							{#if node.ssh_host}
 								<div class="font-mono text-ctp-lavender">outbound SSH: {node.ssh_host} (zero inbound)</div>
 							{/if}
@@ -1704,6 +1787,13 @@
 										class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2 py-0.5 text-[10px] font-semibold text-ctp-action-primary-text cursor-pointer"
 									>
 										Test Harness…
+									</button>
+									<button
+										type="button"
+										onclick={() => openEditNodePaths(node)}
+										class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[10px] text-ctp-text cursor-pointer"
+									>
+										Configure Paths…
 									</button>
 									<button
 										type="button"
@@ -1769,6 +1859,16 @@
 								<div class="font-mono text-[11px] text-ctp-subtext1">
 									nodes: {group.node_ids.join(', ') || 'none'}
 								</div>
+								{#if group.work_root || group.projects_root}
+									<div class="font-mono text-[10.5px] text-ctp-overlay1 space-y-0.5">
+										{#if group.work_root}
+											<div>work_root={group.work_root}</div>
+										{/if}
+										{#if group.projects_root}
+											<div>projects_root={group.projects_root}</div>
+										{/if}
+									</div>
+								{/if}
 								<div class="flex flex-wrap items-center gap-1">
 									<span class="text-[10px] text-ctp-overlay1">Allowed harnesses:</span>
 									{#if group.provided_harnesses.length === 0}
@@ -2278,6 +2378,76 @@
 	{/if}
 </dialog>
 
+<dialog
+	bind:this={nodePathsDialogEl}
+	class="m-auto w-full max-w-lg rounded-xl border border-ctp-surface1 bg-ctp-mantle p-5 text-xs text-ctp-text backdrop:bg-black/60"
+>
+	{#if editingPathNode}
+		<form
+			onsubmit={(ev) => {
+				ev.preventDefault();
+				void saveNodePaths();
+			}}
+			class="space-y-3"
+		>
+			<div class="flex items-center justify-between">
+				<h3 class="text-sm font-semibold">
+					Configure Local Paths — {editingPathNode.label} ({editingPathNode.id})
+				</h3>
+				<button
+					type="button"
+					onclick={() => nodePathsDialogEl?.close()}
+					class="text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+				>
+					✕
+				</button>
+			</div>
+			{#if nodePathsError}
+				<div class="rounded border border-ctp-red/45 bg-ctp-red/12 p-2 text-ctp-red">
+					{nodePathsError}
+				</div>
+			{/if}
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Work Root (worktrees, managed bare mirrors, stages, tmp)</span>
+				<input
+					type="text"
+					bind:value={editingNodeWorkRoot}
+					placeholder={`Leave blank to inherit NodeGroup or default (${missionStore.snapshot.default_work_root || '~/.aifragments-factory/work'})`}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
+				/>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Projects Root (optional checkout base directory)</span>
+				<input
+					type="text"
+					bind:value={editingNodeProjectsRoot}
+					placeholder="Leave blank to inherit NodeGroup or use per-project paths / managed mirrors"
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
+				/>
+			</label>
+			<p class="text-[10.5px] text-ctp-overlay1">
+				Precedence: Node override → NodeGroup definition → daemon default. Running tasks keep their pinned work root until completion.
+			</p>
+			<div class="flex justify-end gap-2 pt-2 border-t border-ctp-surface0">
+				<button
+					type="button"
+					onclick={() => nodePathsDialogEl?.close()}
+					class="rounded-md border border-ctp-surface1 px-3 py-1.5 text-ctp-subtext1 hover:bg-ctp-surface0 cursor-pointer"
+				>
+					Cancel
+				</button>
+				<button
+					type="submit"
+					disabled={savingNodePaths}
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-50"
+				>
+					{savingNodePaths ? 'Saving…' : 'Save Node Paths'}
+				</button>
+			</div>
+		</form>
+	{/if}
+</dialog>
+
 <HarnessTestModal
 	open={nodeTestModalOpen}
 	initialNodeId={nodeTestModalNodeId}
@@ -2341,6 +2511,26 @@
 				class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5"
 			/>
 		</label>
+		<div class="grid sm:grid-cols-2 gap-3">
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Group Work Root (optional)</span>
+				<input
+					type="text"
+					bind:value={ngWorkRoot}
+					placeholder="e.g. /srv/factory-work"
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
+				/>
+			</label>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">Group Projects Root (optional)</span>
+				<input
+					type="text"
+					bind:value={ngProjectsRoot}
+					placeholder="e.g. /srv/projects"
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
+				/>
+			</label>
+		</div>
 		<div class="space-y-1">
 			<span class="text-ctp-subtext1 block">Member Nodes</span>
 			<div class="flex flex-wrap gap-1.5">

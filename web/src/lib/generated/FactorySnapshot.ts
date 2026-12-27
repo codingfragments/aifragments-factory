@@ -2,6 +2,7 @@
 import type { ArtifactRecord } from "./ArtifactRecord";
 import type { Change } from "./Change";
 import type { ChangeRepoPr } from "./ChangeRepoPr";
+import type { ExternalEventLedgerEntry } from "./ExternalEventLedgerEntry";
 import type { ExternalWait } from "./ExternalWait";
 import type { FeedbackItem } from "./FeedbackItem";
 import type { GateRecord } from "./GateRecord";
@@ -31,11 +32,19 @@ export type FactorySnapshot = { demo_mode: boolean,
 /**
  * Global Factory Default Harness Profile ID (used when neither Run nor Project overrides).
  */
-default_harness_id: string, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, 
+default_harness_id: string, 
+/**
+ * Daemon default local work_root used when neither Node nor NodeGroup overrides it (Phase D2).
+ */
+default_work_root: string, projects: Array<Project>, repositories: Array<Repository>, nodes: Array<Node>, 
 /**
  * Logical worker NodeGroups with shared harness allowlists (Phase C).
  */
-node_groups: Array<NodeGroup>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
+node_groups: Array<NodeGroup>, requirements: Array<Requirement>, runs: Array<Run>, plans: Array<Plan>, changes: Array<Change>, change_repo_prs: Array<ChangeRepoPr>, stage_attempts: Array<StageAttempt>, artifacts: Array<ArtifactRecord>, gates: Array<GateRecord>, external_waits: Array<ExternalWait>, 
+/**
+ * Recent normalized external PR/sensor events observed from the deduplication ledger (Phase D2 #9).
+ */
+external_events: Array<ExternalEventLedgerEntry>, telemetry_summaries: Array<RunTelemetrySummary>, personas: Array<ResolvedPersona>, 
 /**
  * Shared per-Harness-Type capability defaults (`pi`, `codex`, `claude_code`, `custom_pty`).
  */

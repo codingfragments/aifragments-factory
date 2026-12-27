@@ -721,6 +721,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
             harness_id: "deleted-harness".into(),
             node_id: NodeId::local(),
             node_group_id: None,
+            pinned_work_root: None,
             status: RunStatus::Queued,
             current_stage: "fix".into(),
             intervention_reason: None,

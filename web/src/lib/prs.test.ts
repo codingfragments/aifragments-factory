@@ -404,4 +404,31 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		sdkPr.restack_state = 'conflict';
 		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
 	});
+
+	it('excludes manually hidden PRs unless includeHidden is enabled (Phase D2 #10)', () => {
+		const snap = createStaticDemoSnapshot();
+		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		const beforeOpen = countOpenActivePlanPrs(snap);
+		sdkPr.hidden_at_ms = Date.now();
+		expect(countOpenActivePlanPrs(snap)).toBe(beforeOpen - 1);
+
+		const rows = buildPrRegistryRows(snap);
+		const hiddenExcluded = filterPrRows(rows, {
+			projectId: 'all',
+			bucket: 'open',
+			query: '',
+			includeSuperseded: false,
+			includeHidden: false
+		});
+		expect(hiddenExcluded.some((r) => r.pr.id === 'pr-gw-sdk')).toBe(false);
+
+		const hiddenIncluded = filterPrRows(rows, {
+			projectId: 'all',
+			bucket: 'open',
+			query: '',
+			includeSuperseded: false,
+			includeHidden: true
+		});
+		expect(hiddenIncluded.some((r) => r.pr.id === 'pr-gw-sdk')).toBe(true);
+	});
 });

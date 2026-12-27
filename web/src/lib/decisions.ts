@@ -25,7 +25,8 @@ export interface DecisionTrailItem {
 		| 'human_stage_decision'
 		| 'stage_approval'
 		| 'harness_selection'
-		| 'ai_verdict';
+		| 'ai_verdict'
+		| 'pr_feedback';
 	kindLabel: string;
 	attemptId: string;
 	stageId: string;
@@ -39,6 +40,71 @@ export interface DecisionTrailItem {
 	detail: string | null;
 	qaPairs: DecisionQaPair[];
 	note: string | null;
+	/** Optional external HTTPS permalink (e.g. GitHub PR review comment URL — Phase D2 #9). */
+	externalUrl?: string | null;
+}
+
+export interface ParsedPrFeedbackEvent {
+	id: string;
+	changeId: string;
+	repoId: string;
+	prNumber: number;
+	eventType: 'pr_review_comment' | 'pr_changes_requested';
+	author: string;
+	body: string;
+	path: string | null;
+	line: number | null;
+	commentUrl: string | null;
+	tsMs: number;
+	consumedByWaitId: string | null;
+}
+
+export function extractRunPrFeedbackEvents(
+	snapshot: FactorySnapshot,
+	runId: string,
+	changeId?: string | null
+): ParsedPrFeedbackEvent[] {
+	const runPrs = (snapshot.change_repo_prs ?? []).filter(
+		(pr) => pr.run_id === runId && (!changeId || pr.change_id === changeId)
+	);
+	if (runPrs.length === 0) return [];
+	const prKeys = new Set(
+		runPrs
+			.filter((pr) => pr.pr_number != null)
+			.map((pr) => `${pr.repo_id}#${pr.pr_number}`)
+	);
+	const out: ParsedPrFeedbackEvent[] = [];
+	for (const row of snapshot.external_events ?? []) {
+		if (row.event_type !== 'pr_review_comment' && row.event_type !== 'pr_changes_requested') {
+			continue;
+		}
+		if (!prKeys.has(`${row.repo_id}#${row.pr_number}`)) continue;
+		try {
+			const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+			const evChangeId = typeof parsed.change_id === 'string' ? parsed.change_id : '';
+			if (changeId && evChangeId && evChangeId !== changeId) continue;
+			const rawUrl = typeof parsed.comment_url === 'string' ? parsed.comment_url.trim() : '';
+			const safeUrl = rawUrl.startsWith('https://') ? rawUrl : null;
+			out.push({
+				id: row.id,
+				changeId: evChangeId,
+				repoId: row.repo_id,
+				prNumber: row.pr_number,
+				eventType: row.event_type,
+				author: typeof parsed.author === 'string' ? parsed.author : 'reviewer',
+				body: typeof parsed.body === 'string' ? parsed.body : '',
+				path: typeof parsed.path === 'string' ? parsed.path : null,
+				line: typeof parsed.line === 'number' ? parsed.line : null,
+				commentUrl: safeUrl,
+				tsMs: typeof parsed.ts_ms === 'number' ? parsed.ts_ms : row.observed_at_ms,
+				consumedByWaitId: row.consumed_by_wait_id ?? null
+			});
+		} catch {
+			// Skip malformed JSON rows cleanly
+		}
+	}
+	out.sort((a, b) => a.tsMs - b.tsMs || a.id.localeCompare(b.id));
+	return out;
 }
 
 export interface InteractiveSessionBadge {
@@ -407,6 +473,39 @@ export function buildDecisionTrail(params: {
 			detail: att.intervention_reason ?? null,
 			qaPairs: [],
 			note: null
+		});
+	}
+
+	// 3. External PR review comments / requested changes observed for this Run's PRs (Phase D2 #9)
+	const waitById = new Map((snapshot.external_waits ?? []).map((w) => [w.id, w]));
+	const selectedAttempt = selectedAttemptId ? attemptById.get(selectedAttemptId) : undefined;
+	const filterChangeId = selectedAttempt?.change_id ?? null;
+	for (const ev of extractRunPrFeedbackEvents(snapshot, runId, filterChangeId)) {
+		const wait = ev.consumedByWaitId ? waitById.get(ev.consumedByWaitId) : undefined;
+		const waitAtt = wait ? attemptById.get(wait.attempt_id) : undefined;
+		const linkedAttId = waitAtt?.id ?? selectedAttempt?.id ?? runAttempts[0]?.id ?? '';
+		if (selectedAttemptId && waitAtt && !scopeIds.has(waitAtt.id) && ev.changeId !== filterChangeId) {
+			continue;
+		}
+		const loc = ev.path ? ` (${ev.path}${ev.line != null ? `:${ev.line}` : ''})` : '';
+		items.push({
+			id: `prfb:${ev.id}`,
+			actor: 'human',
+			kind: 'pr_feedback',
+			kindLabel: ev.eventType === 'pr_changes_requested' ? 'PR Changes Requested' : 'PR Review Comment',
+			attemptId: linkedAttId,
+			stageId: waitAtt?.stage_id ?? 'pr_review_wait',
+			stageName: formatFriendlyStageName(waitAtt?.stage_id ?? 'pr_review_wait', waitAtt?.stage_label),
+			attemptNo: waitAtt?.attempt_no ?? 1,
+			changeSlug: ev.changeId ? (changeSlugById.get(ev.changeId) ?? ev.changeId) : null,
+			isFromParentStage: Boolean(selectedAttemptId && waitAtt && waitAtt.id !== selectedAttemptId),
+			status: ev.consumedByWaitId ? 'resolved' : 'recorded',
+			tsMs: ev.tsMs,
+			headline: `PR #${ev.prNumber} · @${ev.author}${loc}`,
+			detail: ev.body.trim() || null,
+			qaPairs: [],
+			note: null,
+			externalUrl: ev.commentUrl
 		});
 	}
 

@@ -222,7 +222,7 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         poll_results.push((pr.id.clone(), resp));
     }
 
-    evaluate_poll_batch_in_store_on_node(
+    let outcome = evaluate_poll_batch_in_store_on_node(
         store,
         plugin.plugin_id(),
         run_id,
@@ -233,7 +233,111 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         declared_transitions,
         target_node_id,
         now_ms,
-    )
+    )?;
+
+    // Phase D2 #11: Vendor-neutral `pr.comment` auto-reply Ack on pickup!
+    // Fires ONLY when `commit_external_wait_evaluation_atomic` actually committed a fresh
+    // `review_comment` or `changes_requested` transition (never on duplicate polls!), and records
+    // `control/pending_pr_feedback_reply/{repo_id}` so `push_pr` posts the follow-up commit reply.
+    if let SensorEvaluationOutcome::TransitionTriggered {
+        ref transition_key, ..
+    } = outcome
+        && matches!(
+            transition_key.as_str(),
+            "review_comment" | "changes_requested"
+        )
+    {
+        let pr_auto_reply = store
+            .lock()
+            .ok()
+            .and_then(|s| {
+                let run_rec = s.list_runs().ok()?.into_iter().find(|r| r.id == run_id)?;
+                let req_rec = s
+                    .list_requirements()
+                    .ok()?
+                    .into_iter()
+                    .find(|rq| rq.id == run_rec.requirement_id)?;
+                let proj = s
+                    .list_projects()
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.id == req_rec.project_id)?;
+                Some(proj.pr_auto_reply)
+            })
+            .unwrap_or(true);
+
+        if pr_auto_reply {
+            for (pr_id, resp) in &poll_results {
+                let mut authors: Vec<String> = Vec::new();
+                for ev in &resp.events {
+                    match ev {
+                        ExternalEvent::PrReviewComment { author, .. }
+                        | ExternalEvent::PrChangesRequested { author, .. } => {
+                            let clean = author.trim();
+                            if !clean.is_empty() && !authors.iter().any(|a| a == clean) {
+                                authors.push(clean.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if authors.is_empty() {
+                    continue;
+                }
+                let Some(pr) = repo_prs.iter().find(|p| &p.id == pr_id) else {
+                    continue;
+                };
+                let Some(pr_number) = pr.pr_number else {
+                    continue;
+                };
+                if let Ok(s) = store.lock() {
+                    let payload = serde_json::json!({
+                        "pr_number": pr_number,
+                        "repo_id": pr.repo_id,
+                        "authors": authors,
+                        "transition_key": transition_key,
+                    })
+                    .to_string();
+                    let _ = s.upsert_task_memory_entry(&TaskMemoryEntry {
+                        id: format!("tm-prrep-{}", Uuid::new_v4().simple()),
+                        run_id: run_id.to_string(),
+                        change_id: Some(change.id.clone()),
+                        scope_kind: TaskMemoryScopeKind::Change,
+                        mem_key: format!("control/pending_pr_feedback_reply/{}", pr.repo_id),
+                        revision: 1,
+                        content_sha256: sha256_hex(payload.as_bytes()),
+                        content: payload,
+                        updated_at_ms: now_ms,
+                    });
+                }
+                if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
+                    &change,
+                    &pr.repo_id,
+                    repos_by_id.get(&pr.repo_id),
+                    is_local_node,
+                ) {
+                    let who = authors
+                        .iter()
+                        .map(|a| format!("@{a}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let body = format!(
+                        "Factory picked up PR review feedback from {who} and started remediation (run `{run_id}`).\n\n<!-- factory:bot-reply -->"
+                    );
+                    let _ = plugin
+                        .post_pr_comment(&factory_plugins::PrCommentRequest {
+                            repo_path,
+                            pr_number,
+                            body,
+                            config: sensor_cfg.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    Ok(outcome)
 }
 
 /// Atomic store-backed evaluation of polled external events (P0 #2, P1 #8, P2 #3).

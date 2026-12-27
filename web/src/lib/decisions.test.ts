@@ -300,4 +300,45 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		});
 		expect(okRes).toEqual({ state: 'ready', text: 'Build todo app', cacheable: true });
 	});
+
+	it('surfaces external PR review comments with clickable comment_url in Decision Trail (Phase D2 #9)', () => {
+		const snap = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		snap.external_events = [
+			{
+				id: 'ev-1',
+				provider: 'github',
+				repo_id: 'repo-atlas-sdk',
+				pr_number: 102,
+				external_event_id: 'inline_comment:77',
+				event_type: 'pr_review_comment',
+				head_sha: '4c3b2a109f8e7d6c5b4a32109f8e7d6c5b4a3210',
+				payload_json: JSON.stringify({
+					change_id: 'ch-gw-v2-sdk',
+					author: 'alice',
+					body: 'Check retry jitter bounds',
+					path: 'src/client.ts',
+					line: 44,
+					comment_url: 'https://github.com/atlas-commerce/sdk/pull/102#discussion_r77',
+					ts_ms: 1700000000000
+				}),
+				observed_at_ms: 1700000000000,
+				consumed_by_wait_id: null
+			}
+		];
+		const trail = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: null,
+			includeParents: true
+		});
+		const prItem = trail.find((i) => i.kind === 'pr_feedback');
+		expect(prItem).toBeDefined();
+		expect(prItem?.headline).toContain('PR #102');
+		expect(prItem?.headline).toContain('@alice');
+		expect(prItem?.headline).toContain('src/client.ts:44');
+		expect(prItem?.externalUrl).toBe(
+			'https://github.com/atlas-commerce/sdk/pull/102#discussion_r77'
+		);
+	});
 });

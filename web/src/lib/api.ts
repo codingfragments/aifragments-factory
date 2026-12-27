@@ -34,6 +34,8 @@ import type {
 	HarnessTypeActionResponse,
 	HarnessTypeConfig,
 	HealthResponse,
+	HidePrRequest,
+	HidePrResponse,
 	ImportHarnessProfileRequest,
 	ImportRequirementsRequest,
 	ImportRequirementsResponse,
@@ -88,6 +90,8 @@ import type {
 	UpdateFeedbackStatusResponse,
 	UpdateNodeHarnessesRequest,
 	UpdateNodeHarnessesResponse,
+	UpdateNodePathsRequest,
+	UpdateNodePathsResponse,
 	UpdateProjectHarnessRequest,
 	UpdateProjectHarnessResponse,
 	UpdateProjectRequest,
@@ -1111,6 +1115,52 @@ export const factoryApi = {
 			`${base}/api/prs/${encodeURIComponent(prId)}/merge`,
 			{
 				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async hidePr(
+		prId: string,
+		payload: HidePrRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<HidePrResponse> {
+		return fetchJson<HidePrResponse>(
+			`${base}/api/prs/${encodeURIComponent(prId)}/hide`,
+			{
+				method: 'POST',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async pollRunPrs(
+		runId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PollPrResponse> {
+		return fetchJson<PollPrResponse>(
+			`${base}/api/runs/${encodeURIComponent(runId)}/poll-pr`,
+			{
+				method: 'POST',
+				signal
+			}
+		);
+	},
+
+	async updateNodePaths(
+		nodeId: string,
+		payload: UpdateNodePathsRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<UpdateNodePathsResponse> {
+		return fetchJson<UpdateNodePathsResponse>(
+			`${base}/api/nodes/${encodeURIComponent(nodeId)}/paths`,
+			{
+				method: 'PUT',
 				body: JSON.stringify(payload),
 				signal
 			}

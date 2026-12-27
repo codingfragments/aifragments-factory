@@ -13,6 +13,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 	return {
 		demo_mode: true,
 		default_harness_id: 'pi-plain',
+		default_work_root: '~/.aifragments-factory/work',
 		projects: [
 			{
 				id: 'proj-factory',
@@ -23,6 +24,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				pr_auto_reply: true,
 				default_harness_id: null,
 				workflow_param_defaults: {},
 				created_at_ms: BASE
@@ -36,6 +38,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				trust_project_pi: false,
 				trust_project_workflows: false,
 				strict_arch_blocking: false,
+				pr_auto_reply: true,
 				default_harness_id: null,
 				workflow_param_defaults: {},
 				created_at_ms: BASE + 1_000
@@ -783,6 +786,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_commit_sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
 				state: 'merged',
 				cursor_json: '{}',
+				hidden_at_ms: null,
 				updated_at_ms: BASE + 40_000
 			},
 			{
@@ -812,6 +816,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_commit_sha: null,
 				state: 'open',
 				cursor_json: '{"poll_interval_secs":90}',
+				hidden_at_ms: null,
 				updated_at_ms: BASE + 58_000
 			},
 			{
@@ -841,6 +846,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				merge_commit_sha: null,
 				state: 'draft',
 				cursor_json: '{}',
+				hidden_at_ms: null,
 				updated_at_ms: BASE + 61_500
 			}
 		],
@@ -1526,6 +1532,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				resolved_at_ms: null
 			}
 		],
+		external_events: [],
 		external_waits: [
 			{
 				id: 'wait-gw-sdk-102',

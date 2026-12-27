@@ -308,6 +308,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         trust_project_pi: false,
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        pr_auto_reply: true,
         default_harness_id: None,
         workflow_param_defaults: Default::default(),
         created_at_ms: now_ms,
@@ -1033,6 +1034,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         harness_id: "pi-plain".into(),
         node_id: NodeId::local(),
         node_group_id: None,
+        pinned_work_root: None,
         status: RunStatus::WaitingForHuman,
         current_stage: "pr_signoff".into(),
         intervention_reason: None,
@@ -1259,6 +1261,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         harness_id: "pi-plain".into(),
         node_id: NodeId::local(),
         node_group_id: None,
+        pinned_work_root: None,
         status: RunStatus::Running,
         current_stage: "execute_changes".into(),
         intervention_reason: None,
@@ -1343,6 +1346,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             merge_commit_sha: Some(sha_a),
             state: ChangePrState::Merged,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: now_ms,
         })
         .unwrap();
@@ -1374,6 +1378,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
             merge_commit_sha: Some(sha_b),
             state: ChangePrState::Merged,
             cursor_json: "{}".into(),
+            hidden_at_ms: None,
             updated_at_ms: now_ms,
         })
         .unwrap();

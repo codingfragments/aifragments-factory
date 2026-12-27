@@ -503,6 +503,31 @@
 		}
 	}
 
+	let pollingRunPrs = $state(false);
+	const hasPollableRunPr = $derived(
+		Boolean(
+			run &&
+				!isTerminalRun &&
+				(run.status === 'waiting_for_external' ||
+					changePrs.some(
+						(pr) =>
+							pr.pr_number != null &&
+							pr.state !== 'merged' &&
+							pr.state !== 'closed_without_merge'
+					))
+		)
+	);
+
+	async function handlePollRunPrs() {
+		if (!run || pollingRunPrs || !missionStore.canMutate) return;
+		pollingRunPrs = true;
+		try {
+			await missionStore.pollRunPrs(run.id);
+		} finally {
+			pollingRunPrs = false;
+		}
+	}
+
 	async function handleArchiveToggle() {
 		if (!run || archivingRun) return;
 		const targetId = run.id;
@@ -627,6 +652,17 @@
 						</button>
 					{/if}
 				{:else if !isTerminalRun && !isArchivedRun && missionStore.canMutate}
+					{#if hasPollableRunPr}
+						<button
+							type="button"
+							disabled={pollingRunPrs || run.status === 'paused_for_takeover'}
+							onclick={() => void handlePollRunPrs()}
+							title="Poll open PRs & external wait sensor now"
+							class="rounded-md border border-ctp-blue/50 bg-ctp-blue/12 hover:bg-ctp-blue/22 px-2.5 py-1 font-medium text-ctp-blue cursor-pointer disabled:opacity-45"
+						>
+							{pollingRunPrs ? 'Polling…' : '↻ Poll Now'}
+						</button>
+					{/if}
 					<button
 						type="button"
 						disabled={abortingRun}

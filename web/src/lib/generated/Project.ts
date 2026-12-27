@@ -3,6 +3,11 @@ import type { WorkflowParamValue } from "./WorkflowParamValue";
 
 export type Project = { id: string, slug: string, name: string, workflow_id: string, memory_root: string, trust_project_pi: boolean, trust_project_workflows: boolean, strict_arch_blocking: boolean, 
 /**
+ * Post concise vendor-neutral `pr.comment` auto-replies on PR feedback pickup & remediation push
+ * (stamped with `<!-- factory:bot-reply -->` to prevent self-trigger loops; enabled by default — Phase D2 #11).
+ */
+pr_auto_reply: boolean, 
+/**
  * Optional project-level default target Harness Profile ID (overridden by stage-level `harness`,
  * falling back to Persona preferences when `None`).
  */

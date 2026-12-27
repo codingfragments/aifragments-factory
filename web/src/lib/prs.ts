@@ -15,6 +15,7 @@ export interface PrFilterState {
 	bucket: PrStatusBucket;
 	query: string;
 	includeSuperseded: boolean;
+	includeHidden?: boolean;
 }
 
 export interface PrRegistryRow {
@@ -70,6 +71,7 @@ export function countOpenActivePlanPrs(snapshot: FactorySnapshot): number {
 	return rows.filter(
 		(r) =>
 			r.isActivePlan &&
+			!r.pr.hidden_at_ms &&
 			r.pr.state !== 'merged' &&
 			r.pr.state !== 'closed_without_merge'
 	).length;
@@ -327,8 +329,9 @@ function matchesPrSearch(row: PrRegistryRow, rawQuery: string): boolean {
 
 function matchesNonBucketPrFilters(
 	row: PrRegistryRow,
-	filter: Pick<PrFilterState, 'projectId' | 'query' | 'includeSuperseded'>
+	filter: Pick<PrFilterState, 'projectId' | 'query' | 'includeSuperseded' | 'includeHidden'>
 ): boolean {
+	if (!filter.includeHidden && row.pr.hidden_at_ms != null) return false;
 	if (!filter.includeSuperseded && !row.isActivePlan) return false;
 	if (filter.projectId && filter.projectId !== 'all' && row.projectId !== filter.projectId) {
 		return false;
@@ -338,7 +341,7 @@ function matchesNonBucketPrFilters(
 
 export function countPrBuckets(
 	rows: PrRegistryRow[],
-	filter: Pick<PrFilterState, 'projectId' | 'query' | 'includeSuperseded'>
+	filter: Pick<PrFilterState, 'projectId' | 'query' | 'includeSuperseded' | 'includeHidden'>
 ): PrBucketCounts {
 	const counts: PrBucketCounts = { all: 0, open: 0, attention: 0, merged: 0, closed: 0 };
 	for (const row of rows) {

@@ -697,4 +697,40 @@ impl FactoryClient {
             .await?;
         Self::decode_json(resp).await
     }
+
+    pub async fn hide_pr(&self, pr_id: &str, hidden: bool) -> CliResult<HidePrResponse> {
+        Self::check_id(pr_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "prs", pr_id, "hide"])?)
+            .json(&HidePrRequest { hidden })
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn poll_run_prs(&self, run_id: &str) -> CliResult<PollPrResponse> {
+        Self::check_id(run_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "runs", run_id, "poll-pr"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
+
+    pub async fn update_node_paths(
+        &self,
+        node_id: &str,
+        req: &UpdateNodePathsRequest,
+    ) -> CliResult<UpdateNodePathsResponse> {
+        Self::check_id(node_id)?;
+        let resp = self
+            .http
+            .put(self.endpoint(&["api", "nodes", node_id, "paths"])?)
+            .json(req)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
 }

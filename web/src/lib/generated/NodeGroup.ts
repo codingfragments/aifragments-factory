@@ -2,13 +2,24 @@
 import type { NodeId } from "./NodeId";
 
 /**
- * Logical fleet grouping of worker `Node`s sharing a harness allowlist policy (Phase C).
+ * Logical fleet grouping of worker `Node`s sharing a harness allowlist and optional work/projects
+ * root paths (Phase C + Phase D2).
  *
  * Effective harnesses on a Node within a NodeGroup are the intersection of
  * `NodeGroup.provided_harnesses` (empty = all) and `Node.provided_harnesses` (empty = all).
+ * Effective `work_root` resolves in order: explicit `Node.work_root` -> `NodeGroup.work_root`
+ * (conflicting values across multiple groups for the same node are rejected) -> daemon default.
  */
 export type NodeGroup = { id: string, name: string, description: string, node_ids: Array<NodeId>, 
 /**
  * Allowlist of harness profile IDs permitted by this NodeGroup (empty = all profiles).
  */
-provided_harnesses: Array<string>, };
+provided_harnesses: Array<string>, 
+/**
+ * Optional shared local work path for worktrees, managed bare mirrors, stage bundles, and tmp dirs.
+ */
+work_root?: string, 
+/**
+ * Optional shared default root directory containing Project checkouts on nodes in this group.
+ */
+projects_root?: string, };

@@ -67,6 +67,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             post(post_copy_host_catalog),
         )
         .route("/api/nodes/{id}/harnesses", put(put_node_harnesses))
+        .route("/api/nodes/{id}/paths", put(put_node_paths))
         .route(
             "/api/node-groups",
             get(get_node_groups).post(post_create_node_group),
@@ -152,9 +153,11 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
         .route("/api/runs/{run_id}/stack-next", post(post_stack_next_run))
         .route("/api/runs/{run_id}/auto-merge", put(put_run_auto_merge))
+        .route("/api/runs/{run_id}/poll-pr", post(post_poll_run_prs))
         .route("/api/prs", get(get_prs))
         .route("/api/prs/poll", post(post_poll_prs))
         .route("/api/prs/{id}/poll", post(post_poll_single_pr))
+        .route("/api/prs/{id}/hide", post(post_hide_pr))
         .route("/api/prs/{id}/merge", post(post_merge_pr))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
@@ -350,6 +353,7 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
         store.load_snapshot(state.demo_mode)?
     };
+    snapshot.default_work_root = state.work_root.to_string_lossy().into_owned();
     if !state.demo_mode
         && let Some(pr_plugin) = state.engine.pr_plugin_info()
     {
@@ -581,6 +585,7 @@ async fn post_launch_stage(
         trust_project_pi: req.trust_project_pi.unwrap_or(false),
         trust_project_workflows: false,
         strict_arch_blocking: false,
+        pr_auto_reply: true,
         default_harness_id: None,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
@@ -626,6 +631,7 @@ async fn post_launch_stage(
         harness_id: resolved_harness_profile.id.clone(),
         node_id: NodeId::local(),
         node_group_id: None,
+        pinned_work_root: None,
         status: RunStatus::Queued,
         current_stage: stage_id.clone(),
         intervention_reason: None,
@@ -1858,6 +1864,7 @@ async fn post_create_project(
         trust_project_pi: req.trust_project_pi,
         trust_project_workflows: false,
         strict_arch_blocking: req.strict_arch_blocking,
+        pr_auto_reply: true,
         default_harness_id: req
             .default_harness_id
             .as_deref()
@@ -5799,6 +5806,38 @@ async fn put_node_harnesses(
     }))
 }
 
+async fn put_node_paths(
+    State(state): State<Arc<AppState>>,
+    Path(node_id): Path<String>,
+    payload: Result<Json<UpdateNodePathsRequest>, JsonRejection>,
+) -> ApiResult<Json<UpdateNodePathsResponse>> {
+    validate_safe_id(&node_id, "node_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+
+    let default_wr = state.work_root.to_string_lossy().into_owned();
+    let (updated, effective_paths) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let node = store.update_node_paths(&node_id, req.work_root, req.projects_root)?;
+        let groups = store.list_node_groups()?;
+        let eff = resolve_effective_node_paths(&node, &groups, &default_wr)
+            .map_err(ApiError::Conflict)?;
+        (node, eff)
+    };
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "node_paths_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UpdateNodePathsResponse {
+        ok: true,
+        node: updated,
+        effective_paths,
+    }))
+}
+
 async fn get_node_groups(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<NodeGroup>>> {
     let store = state
         .store
@@ -7654,6 +7693,9 @@ async fn post_poll_prs(
             }
         }
 
+        // Phase D2 #10: Include ALL open PRs (even from cancelled runs or superseded plans!)
+        // so externally closed/merged PRs sync cleanly instead of staying stuck as `Open`.
+        // Non-active/cancelled runs stay strictly read-only metadata sync (no transitions/auto-merge).
         let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for pr in all_prs {
@@ -7665,9 +7707,7 @@ async fn post_poll_prs(
             {
                 continue;
             }
-            if active_plan_by_run.get(&pr.run_id).map(String::as_str) != Some(pr.plan_id.as_str()) {
-                continue;
-            }
+            let _ = &active_plan_by_run;
             if let Some(ref want_rid) = req.run_id
                 && !want_rid.trim().is_empty()
                 && pr.run_id != want_rid.trim()
@@ -7837,11 +7877,13 @@ async fn post_merge_pr(
 
     let result = state
         .engine
-        .active_merge_pr(
+        .active_merge_pr_with_message(
             &state.store,
             &pr_id,
             &req.expected_head_sha,
             req.merge_mode,
+            req.commit_title.as_deref(),
+            req.commit_message.as_deref(),
             now_ms,
         )
         .await;
@@ -7866,6 +7908,171 @@ async fn post_merge_pr(
     })?;
 
     Ok(Json(resp))
+}
+
+async fn post_hide_pr(
+    State(state): State<Arc<AppState>>,
+    Path(pr_id): Path<String>,
+    payload: Result<Json<HidePrRequest>, JsonRejection>,
+) -> ApiResult<Json<HidePrResponse>> {
+    validate_safe_id(&pr_id, "pr_id")?;
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let hidden_at = if req.hidden { Some(now_ms) } else { None };
+    let pr = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.set_change_repo_pr_hidden(&pr_id, hidden_at, now_ms)?
+    };
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: if req.hidden {
+            "pr_hidden"
+        } else {
+            "pr_unhidden"
+        }
+        .into(),
+        ts_ms: now_ms,
+    });
+    Ok(Json(HidePrResponse { ok: true, pr }))
+}
+
+async fn post_poll_run_prs(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<PollPrResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "live PR polling is disabled in daemon demo mode".into(),
+        ));
+    }
+    if state.engine.pr_plugin_info().is_none() {
+        return Err(ApiError::Conflict(
+            "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+        ));
+    }
+
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (wait_groups, direct_pr_ids) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let run = store
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
+        if run.status == RunStatus::PausedForTakeover {
+            return Err(ApiError::Conflict(
+                "cannot poll PRs while Human Takeover (PausedForTakeover) is active — hand back to Factory first".into(),
+            ));
+        }
+        let advanceable = store.is_run_advanceable(&run_id)?;
+        let pending_waits = if advanceable {
+            store.list_external_waits(Some(&run_id), true)?
+        } else {
+            Vec::new()
+        };
+        let attempts = store.list_stage_attempts(Some(&run_id))?;
+        let prs: Vec<ChangeRepoPr> = store
+            .list_change_repo_prs(None)?
+            .into_iter()
+            .filter(|pr| {
+                pr.run_id == run_id
+                    && pr.pr_number.is_some()
+                    && !matches!(
+                        pr.state,
+                        ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+                    )
+            })
+            .collect();
+
+        let mut wait_to_prs: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut direct = Vec::new();
+        for pr in prs {
+            let matching_wait = pending_waits.iter().find(|w| {
+                w.status == ExternalWaitStatus::Pending
+                    && w.consumed_at_ms.is_none()
+                    && attempts.iter().any(|a| {
+                        a.id == w.attempt_id
+                            && a.stage_kind == StageKind::Wait
+                            && a.status == StageAttemptStatus::WaitingForExternal
+                            && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                    })
+            });
+            if let Some(w) = matching_wait {
+                wait_to_prs.entry(w.id.clone()).or_default().push(pr.id);
+            } else {
+                direct.push(pr.id);
+            }
+        }
+        (wait_to_prs, direct)
+    };
+
+    let mut polled_prs = Vec::new();
+    let mut advanced = false;
+    let mut errors = Vec::new();
+
+    for (wait_id, pr_ids) in wait_groups {
+        match state
+            .engine
+            .poll_specific_external_wait_now(&state.store, &run_id, &wait_id, now_ms)
+            .await
+        {
+            Ok(outcome) => {
+                if matches!(
+                    outcome,
+                    factory_engine::SensorEvaluationOutcome::TransitionTriggered { .. }
+                ) {
+                    advanced = true;
+                }
+                if let Ok(store) = state.store.lock() {
+                    for pid in pr_ids {
+                        if let Ok(Some(refreshed)) = store.get_change_repo_pr(&pid) {
+                            polled_prs.push(refreshed);
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("wait `{wait_id}`: {err}")),
+        }
+    }
+
+    for pr_id in direct_pr_ids {
+        match state
+            .engine
+            .poll_single_pr_now(&state.store, &pr_id, now_ms)
+            .await
+        {
+            Ok((pr, adv)) => {
+                if adv {
+                    advanced = true;
+                }
+                polled_prs.push(pr);
+            }
+            Err(err) => errors.push(format!("PR `{pr_id}`: {err}")),
+        }
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "pr_polled".into(),
+        ts_ms: now_ms,
+    });
+
+    Ok(Json(PollPrResponse {
+        ok: errors.is_empty(),
+        polled_count: polled_prs.len() as u32,
+        advanced_runs: u32::from(advanced),
+        prs: polled_prs,
+        errors,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]

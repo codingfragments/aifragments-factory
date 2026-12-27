@@ -638,6 +638,11 @@ pub struct Run {
     /// entire lifetime of the Run (Phase C).
     #[serde(default)]
     pub node_group_id: Option<String>,
+    /// Effective `work_root` pinned to this Run at creation/materialization so changing Node or
+    /// NodeGroup path settings never breaks active worktrees or stage bundles mid-flight (Phase D2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pinned_work_root: Option<String>,
     pub status: RunStatus,
     pub current_stage: String,
     /// Durable plain-English explanation persisted whenever the Run enters `NeedsIntervention`
