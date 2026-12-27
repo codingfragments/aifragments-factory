@@ -980,6 +980,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                         Some(change_id),
                                         Some(attempt_id),
                                         &next_stage.review_artifacts,
+                                        &[],
                                     )?;
                                 crate::orchestrator::attach_existing_concurrency_artifact_if_needed(
                                     &s,
@@ -1108,6 +1109,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
                                                 None,
                                                 Some(attempt_id),
                                                 &outer_stage.review_artifacts,
+                                                &[],
                                             )?;
                                         crate::orchestrator::attach_existing_concurrency_artifact_if_needed(
                                             &s,

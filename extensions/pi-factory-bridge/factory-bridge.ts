@@ -345,6 +345,38 @@ function eventsFileHasStageCompleted(eventsPath: string): boolean {
   return false;
 }
 
+function resolveFallbackRate(
+  rates: Record<string, FallbackRateSpec> | undefined,
+  qualifiedModel: string
+): FallbackRateSpec | undefined {
+  if (!rates) return undefined;
+  const trimmed = qualifiedModel.trim();
+  if (!trimmed) return rates["*"];
+  if (rates[trimmed]) return rates[trimmed];
+  const bare = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
+  if (bare && rates[bare]) return rates[bare];
+  // Match longest model-family prefix (e.g. `ai-gw-anthropic-1m/claude-opus-5-5` -> `claude-opus`)
+  const lowerBare = bare.toLowerCase();
+  const lowerFull = trimmed.toLowerCase();
+  let bestKey = "";
+  let bestRate: FallbackRateSpec | undefined;
+  for (const [k, spec] of Object.entries(rates)) {
+    if (k === "*") continue;
+    const lk = k.toLowerCase();
+    if (
+      (lowerBare === lk ||
+        lowerBare.startsWith(`${lk}-`) ||
+        lowerBare.startsWith(`${lk}.`) ||
+        lowerFull.startsWith(`${lk}-`)) &&
+      lk.length > bestKey.length
+    ) {
+      bestKey = lk;
+      bestRate = spec;
+    }
+  }
+  return bestRate ?? rates["*"];
+}
+
 function looksLikeTransientNetworkError(message: string): boolean {
   const lower = message.toLowerCase();
   return (
@@ -1111,28 +1143,44 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       };
     };
     const isErrorTurn = e.outcome === "error" || e.message?.stopReason === "error";
+    const isAbortedTurn = e.outcome === "aborted" || e.message?.stopReason === "aborted";
     const usage = e.message?.usage;
     const inputTokens = usage?.input ?? 0;
     const outputTokens = usage?.output ?? 0;
     const cacheReadTokens = usage?.cacheRead ?? 0;
-
-    let turnCost: number | null =
+    const reportedCost: number | null =
       typeof usage?.cost?.total === "number" ? usage.cost.total : null;
+    const hasPositiveReportedCost = reportedCost !== null && reportedCost > 0;
 
-    // P1-9: Apply fallback pricing whenever billable usage is present (including error turns),
-    // and fail closed on any capped turn where cost cannot be computed.
+    // Phase D1 #29: Skip emitting synthetic trailing 0-token aborted turn after `factory_complete_stage`
+    // has already completed cleanly (never dropping non-aborted turns or turns with positive cost!).
     const hasBillableUsage =
       usage !== undefined && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0);
-    if (turnCost === null && (hasBillableUsage || !isErrorTurn)) {
-      const rate =
-        state.config.fallback_rates?.[state.lastModelQualified] ??
-        state.config.fallback_rates?.["*"];
+    if (
+      state.stageCompleted &&
+      isAbortedTurn &&
+      !hasBillableUsage &&
+      !hasPositiveReportedCost &&
+      !isErrorTurn
+    ) {
+      return;
+    }
+
+    let turnCost: number | null = reportedCost;
+
+    // P1-9 & Phase D1 #26: Apply fallback pricing whenever billable usage is present and the
+    // provider either omitted `cost.total` OR reported `0` (common on AI gateways!).
+    if (
+      (turnCost === null || (turnCost <= 0 && hasBillableUsage)) &&
+      (hasBillableUsage || !isErrorTurn)
+    ) {
+      const rate = resolveFallbackRate(state.config.fallback_rates, state.lastModelQualified);
       if (rate && usage !== undefined) {
         turnCost =
           (inputTokens / 1_000_000) * rate.input_per_million +
           (outputTokens / 1_000_000) * rate.output_per_million +
           (cacheReadTokens / 1_000_000) * (rate.cache_read_per_million ?? 0);
-      } else if (state.config.stage_budget_cap_usd !== null) {
+      } else if (reportedCost === null && state.config.stage_budget_cap_usd !== null) {
         state.budgetExhausted = true;
         persistCursor();
         emit({

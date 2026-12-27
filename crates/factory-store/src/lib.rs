@@ -4090,9 +4090,39 @@ impl FactoryStore {
         mark_consumed: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.transition_completed_attempt_to_intervention_with_outputs(
+            run_id,
+            attempt_id,
+            change_id,
+            reason,
+            mark_consumed,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_intervention_with_outputs(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        change_id: Option<&str>,
+        reason: &str,
+        mark_consumed: bool,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         let trimmed = reason.trim();
         self.with_write_tx(|tx| {
             verify_consumable_parent_attempt(tx, run_id, attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
             if mark_consumed {
                 tx.execute(
                     "UPDATE stage_attempts
@@ -4271,6 +4301,20 @@ impl FactoryStore {
         Ok(v.get("prompt")
             .and_then(|p| p.as_str())
             .map(ToOwned::to_owned))
+    }
+
+    /// Persist a custom prompt payload in `stage_attempts.recovery_context_json` so queued /
+    /// deferred FIFO launches preserve operator steering notes across admission & restarts
+    /// (Phase D1 #6).
+    pub fn set_attempt_recovery_prompt(&self, attempt_id: &str, prompt: &str) -> StoreResult<()> {
+        let payload = serde_json::json!({ "prompt": prompt }).to_string();
+        self.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                params![payload, attempt_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Atomically create a `factory-controller-recover` attempt for a currently stuck `NeedsIntervention`
@@ -6088,6 +6132,17 @@ impl FactoryStore {
                     next_attempt.started_at_ms,
                 ],
             )?;
+            if let Some(ref cid) = next_attempt.change_id {
+                let rev_inc = i64::from(crate::v2::is_remediation_implement_attempt(next_attempt));
+                tx.execute(
+                    "UPDATE changes
+                     SET current_stage = ?1,
+                         review_cycle_count = review_cycle_count + ?4,
+                         updated_at_ms = ?2
+                     WHERE id = ?3 AND run_id = ?5",
+                    params![next_attempt.stage_id, now_ms, cid, rev_inc, run_id],
+                )?;
+            }
             if let Some(ref pj) = pr_json {
                 tx.execute(
                     "UPDATE runs SET status = ?1, current_stage = ?2, pr_set_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
@@ -6325,6 +6380,27 @@ impl FactoryStore {
         next_attempt: Option<&StageAttempt>,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.consume_stage_gate_and_transition_with_prompt(
+            run_id,
+            gate_id,
+            next_attempt,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Atomically consume a resolved `StageApproval` gate, insert the successor attempt (if any),
+    /// and persist an optional steering prompt in `recovery_context_json` inside the SAME SQLite
+    /// transaction (Phase D1 #6).
+    pub fn consume_stage_gate_and_transition_with_prompt(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        next_attempt: Option<&StageAttempt>,
+        recovery_prompt: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let recovery_json = recovery_prompt.map(|p| serde_json::json!({ "prompt": p }).to_string());
         self.with_write_tx(|tx| {
             let run_status_s: String = tx.query_row(
                 "SELECT status FROM runs WHERE id = ?1",
@@ -6421,6 +6497,12 @@ impl FactoryStore {
                         att.started_at_ms,
                     ],
                 )?;
+                if let Some(ref rec_json) = recovery_json {
+                    tx.execute(
+                        "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2",
+                        params![rec_json, att.id],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
                     params![queued_run, att.stage_id, now_ms, run_id],

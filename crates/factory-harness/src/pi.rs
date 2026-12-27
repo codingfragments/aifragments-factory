@@ -41,6 +41,35 @@ impl Default for PiHarnessAdapter {
     }
 }
 
+/// Default vendor-neutral USD per-million-token fallback rates used when providers (such as
+/// corporate AI gateways) report `usage.cost.total == 0` alongside non-zero token counts (Phase D1 #26).
+/// Operators can override or replace these via `PiHarnessAdapter::with_fallback_rates(...)`.
+pub fn default_fallback_rates() -> BTreeMap<String, FallbackRateSpec> {
+    let mut rates = BTreeMap::new();
+    let entries: &[(&str, f64, f64, f64)] = &[
+        ("claude-opus", 15.0, 75.0, 1.5),
+        ("claude-sonnet", 3.0, 15.0, 0.3),
+        ("claude-haiku", 0.8, 4.0, 0.08),
+        ("gpt-6", 5.0, 20.0, 0.5),
+        ("gpt-5", 2.5, 10.0, 0.25),
+        ("o3", 2.0, 8.0, 0.5),
+        ("gemini", 1.25, 10.0, 0.31),
+        ("glm-5", 1.0, 3.2, 0.2),
+        ("deepseek", 0.55, 2.19, 0.14),
+    ];
+    for &(key, input, output, cache) in entries {
+        rates.insert(
+            key.to_string(),
+            FallbackRateSpec {
+                input_per_million: input,
+                output_per_million: output,
+                cache_read_per_million: Some(cache),
+            },
+        );
+    }
+    rates
+}
+
 impl PiHarnessAdapter {
     pub fn new() -> Self {
         let host_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
@@ -51,7 +80,7 @@ impl PiHarnessAdapter {
         Self {
             binary: "pi".to_string(),
             host_agent_dir,
-            fallback_rates: BTreeMap::new(),
+            fallback_rates: default_fallback_rates(),
         }
     }
 
@@ -68,6 +97,10 @@ impl PiHarnessAdapter {
     pub fn with_fallback_rates(mut self, rates: BTreeMap<String, FallbackRateSpec>) -> Self {
         self.fallback_rates = rates;
         self
+    }
+
+    pub fn fallback_rates(&self) -> &BTreeMap<String, FallbackRateSpec> {
+        &self.fallback_rates
     }
 }
 
