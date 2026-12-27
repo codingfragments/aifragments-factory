@@ -22,17 +22,25 @@
 	let result = $state<TestThisResponse | null>(null);
 	let reqSeq = 0;
 
+	const contextKey = $derived(`${projectId}:${runId ?? ''}:${initialRef}`);
+	let lastResetKey = $state('');
+
 	$effect(() => {
+		const key = contextKey;
 		if (!dialogEl) return;
 		if (open) {
-			reqSeq += 1;
-			gitRef = initialRef;
-			error = null;
-			result = null;
-			launching = false;
+			if (!dialogEl.open || lastResetKey !== key) {
+				reqSeq += 1;
+				gitRef = initialRef;
+				error = null;
+				result = null;
+				launching = false;
+				lastResetKey = key;
+			}
 			if (!dialogEl.open) dialogEl.showModal();
-		} else if (dialogEl.open) {
-			dialogEl.close();
+		} else {
+			lastResetKey = '';
+			if (dialogEl.open) dialogEl.close();
 		}
 	});
 

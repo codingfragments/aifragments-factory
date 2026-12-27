@@ -355,12 +355,13 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
         cleanup_cmd.contains("worktree remove") && !cleanup_cmd.contains("--force"),
         "cleanup command must be non-forced to protect dirty experiments: {cleanup_cmd}"
     );
-    assert!(
-        entries[0]["manual_focus_command"]
-            .as_str()
-            .unwrap()
-            .starts_with("rex focus -s "),
-        "manual focus command must match RexMuxAdapter format"
+    let focus_cmd = entries[0]["manual_focus_command"].as_str().unwrap();
+    let sess_id = entries[0]["mux_handle"]["session_id"].as_str().unwrap();
+    let blk_id = entries[0]["mux_handle"]["block_id"].as_str().unwrap();
+    assert_eq!(
+        focus_cmd,
+        format!("rex focus -s '{sess_id}' '{blk_id}'"),
+        "manual focus command must include both session_id and block_id"
     );
     // Clean up git worktree cleanly before removing tmp dir!
     let _ = Command::new("git")

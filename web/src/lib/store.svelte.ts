@@ -1264,11 +1264,19 @@ export class FactoryMissionStore {
 		const gen = this.modeGeneration;
 		const signal = this.modeAbortController?.signal;
 		try {
-			await factoryApi.handbackStage(attemptId, note, DEFAULT_API_BASE, signal);
+			const ack = await factoryApi.handbackStage(attemptId, note, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return;
 			await this.refreshState();
 			if (gen !== this.modeGeneration) return;
-			this.showNotice('success', 'Handed control back to factory', note);
+			if (ack.dispatch_failures && ack.dispatch_failures.length > 0) {
+				this.showNotice(
+					'info',
+					'Handed control back to factory (audit warning)',
+					ack.dispatch_failures.join('; ')
+				);
+			} else {
+				this.showNotice('success', 'Handed control back to factory', note);
+			}
 		} catch (err) {
 			if (gen !== this.modeGeneration) return;
 			this.showNotice('error', 'Handback failed', String(err));

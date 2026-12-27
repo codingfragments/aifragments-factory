@@ -25,10 +25,12 @@
 		if (open) {
 			if (!dialogEl.open) dialogEl.showModal();
 			if (projectId && loadedForProject !== projectId) {
-				// Clear prior project's content immediately so stale README never flashes across switches!
+				// Clear prior project's content AND cache marker immediately so switching back after
+				// an error always triggers a fresh reload instead of showing stale error/empty UI!
 				data = null;
 				error = null;
 				selectedRepoId = '';
+				loadedForProject = '';
 				void loadReadme(projectId);
 			}
 		} else if (dialogEl.open) {

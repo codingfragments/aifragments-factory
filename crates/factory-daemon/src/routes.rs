@@ -8418,10 +8418,35 @@ async fn get_project_readme(
                 }
             }
         } else if StdPath::new(&resolved.git_dir).join("HEAD").exists() {
-            // Bounded bare-mirror read: inspect object type (`blob`) & exact byte size BEFORE
-            // calling `git show` so multi-MB files are NEVER buffered into memory!
+            // Immutable OID-pinned bounded bare-mirror read (Phase D3 P1 #8): resolve the ref to
+            // an immutable Git object ID ONCE, then verify `blob` type, `<= 256 KiB` size, and
+            // read content strictly by that pinned OID so concurrent mirror refreshes can never
+            // swap in an oversized blob!
             for candidate in ["README.md", "readme.md", "README.MD", "README"] {
                 let spec = format!("{}:{candidate}", resolved.base_ref);
+                let Ok(oid_out) = state
+                    .transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            resolved.git_dir.clone(),
+                            "rev-parse".into(),
+                            "--verify".into(),
+                            "--quiet".into(),
+                            spec,
+                        ],
+                        None,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let oid = oid_out.stdout.trim().to_string();
+                if oid_out.exit_code != 0 || oid.is_empty() {
+                    continue;
+                }
                 let Ok(type_out) = state
                     .transport
                     .exec(
@@ -8431,7 +8456,7 @@ async fn get_project_readme(
                             resolved.git_dir.clone(),
                             "cat-file".into(),
                             "-t".into(),
-                            spec.clone(),
+                            oid.clone(),
                         ],
                         None,
                         std::time::Duration::from_secs(10),
@@ -8452,7 +8477,7 @@ async fn get_project_readme(
                             resolved.git_dir.clone(),
                             "cat-file".into(),
                             "-s".into(),
-                            spec.clone(),
+                            oid.clone(),
                         ],
                         None,
                         std::time::Duration::from_secs(10),
@@ -8482,8 +8507,9 @@ async fn get_project_readme(
                             "git".into(),
                             "-C".into(),
                             resolved.git_dir.clone(),
-                            "show".into(),
-                            spec,
+                            "cat-file".into(),
+                            "blob".into(),
+                            oid,
                         ],
                         None,
                         std::time::Duration::from_secs(10),
@@ -8619,9 +8645,9 @@ async fn post_project_test_this(
                 run_repo_filter = Some(rids);
             }
             // Deterministic Done-Story revision selection (Phase D3 P1 #3):
-            // Restrict strictly to the Run's Active/latest non-superseded Plan and `Merged` PRs
-            // carrying a confirmed `merge_commit_sha`, ordered by actual `Change.merged_at_ms`
-            // (NEVER `pr.updated_at_ms`, which Hide/Unhide mutates!).
+            // Require an explicit Active or non-superseded Plan (NEVER admitting superseded plans!)
+            // and restrict to `Merged` PRs with a confirmed `merge_commit_sha`, ordered by actual
+            // `Change.merged_at_ms` (NEVER `pr.updated_at_ms`, which Hide/Unhide mutates!).
             let plans_for_run = store.list_plans(Some(run_id_clean))?;
             let target_plan_id = plans_for_run
                 .iter()
@@ -8634,44 +8660,46 @@ async fn post_project_test_this(
                         .max_by_key(|p| p.version)
                 })
                 .map(|p| p.id.clone());
-            let changes_by_id: std::collections::BTreeMap<String, Change> = store
-                .list_changes(Some(run_id_clean), target_plan_id.as_deref())?
-                .into_iter()
-                .map(|c| (c.id.clone(), c))
-                .collect();
-            let mut merged_prs: Vec<(i64, ChangeRepoPr)> = store
-                .list_change_repo_prs(None)?
-                .into_iter()
-                .filter(|p| {
-                    p.run_id == run_id_clean
-                        && target_plan_id.as_deref().is_none_or(|pid| p.plan_id == pid)
-                        && p.state == ChangePrState::Merged
-                        && p.merge_commit_sha
+            if let Some(ref pid) = target_plan_id {
+                let changes_by_id: std::collections::BTreeMap<String, Change> = store
+                    .list_changes(Some(run_id_clean), Some(pid.as_str()))?
+                    .into_iter()
+                    .map(|c| (c.id.clone(), c))
+                    .collect();
+                let mut merged_prs: Vec<(i64, ChangeRepoPr)> = store
+                    .list_change_repo_prs(None)?
+                    .into_iter()
+                    .filter(|p| {
+                        p.run_id == run_id_clean
+                            && p.plan_id == *pid
+                            && p.state == ChangePrState::Merged
+                            && p.merge_commit_sha
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+                    .map(|p| {
+                        let merged_ts = changes_by_id
+                            .get(&p.change_id)
+                            .and_then(|c| c.merged_at_ms)
+                            .unwrap_or(0);
+                        (merged_ts, p)
+                    })
+                    .collect();
+                merged_prs.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.merge_order.cmp(&a.1.merge_order))
+                });
+                for (_, pr) in merged_prs {
+                    if !run_merge_refs.contains_key(&pr.repo_id)
+                        && let Some(sha) = pr
+                            .merge_commit_sha
                             .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                })
-                .map(|p| {
-                    let merged_ts = changes_by_id
-                        .get(&p.change_id)
-                        .and_then(|c| c.merged_at_ms)
-                        .unwrap_or(0);
-                    (merged_ts, p)
-                })
-                .collect();
-            merged_prs.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| b.1.merge_order.cmp(&a.1.merge_order))
-            });
-            for (_, pr) in merged_prs {
-                if !run_merge_refs.contains_key(&pr.repo_id)
-                    && let Some(sha) = pr
-                        .merge_commit_sha
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    && let Ok(clean) = validate_safe_test_git_ref(sha)
-                {
-                    run_merge_refs.insert(pr.repo_id.clone(), clean);
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && let Ok(clean) = validate_safe_test_git_ref(sha)
+                    {
+                        run_merge_refs.insert(pr.repo_id.clone(), clean);
+                    }
                 }
             }
         }
@@ -8818,14 +8846,31 @@ async fn post_project_test_this(
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         }
-        let requested_ref = explicit_ref
-            .clone()
-            .or_else(|| run_merge_refs.get(&repo.id).cloned())
-            .unwrap_or_else(|| resolved.base_ref.clone());
+        let is_run_scoped_request = req
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let run_merged_sha = run_merge_refs.get(&repo.id).cloned();
+        let (requested_ref, missing_merge_note) = if let Some(ref exp) = explicit_ref {
+            (exp.clone(), None)
+        } else if let Some(sha) = run_merged_sha {
+            (sha, None)
+        } else if is_run_scoped_request {
+            (
+                resolved.base_ref.clone(),
+                Some(format!(
+                    "No confirmed merged commit SHA recorded for this Story; checked out `{}` instead.",
+                    resolved.base_ref
+                )),
+            )
+        } else {
+            (resolved.base_ref.clone(), None)
+        };
         let safe_ref = validate_safe_test_git_ref(&requested_ref).map_err(ApiError::BadRequest)?;
 
         // Verify the requested commit exists locally; ONLY fall back to default branch when a
-        // run-derived merge SHA isn't fetched yet in this local checkout (disclosing the fallback!).
+        // run-derived merge SHA isn't fetched yet — AND verify the fallback commit exists too!
         let verify_out = state
             .transport
             .exec(
@@ -8844,8 +8889,31 @@ async fn post_project_test_this(
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         let (effective_ref, fallback_note) = if verify_out.exit_code == 0 {
-            (safe_ref, None)
+            (safe_ref, missing_merge_note)
         } else if explicit_ref.is_none() && safe_ref != resolved.base_ref {
+            let fb_verify = state
+                .transport
+                .exec(
+                    &[
+                        "git".into(),
+                        "-C".into(),
+                        resolved.git_dir.clone(),
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "--quiet".into(),
+                        format!("{}^{{commit}}", resolved.base_ref),
+                    ],
+                    None,
+                    std::time::Duration::from_secs(10),
+                )
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+            if fb_verify.exit_code != 0 {
+                return Err(ApiError::Conflict(format!(
+                    "neither merged commit `{safe_ref}` nor default branch `{}` exists in repository `{}`",
+                    resolved.base_ref, repo.slug
+                )));
+            }
             (
                 resolved.base_ref.clone(),
                 Some(format!(
@@ -8945,10 +9013,34 @@ async fn post_project_test_this(
                         std::time::Duration::from_secs(15),
                     )
                     .await;
-                if !matches!(rm, Ok(ref o) if o.exit_code == 0)
-                    && let Err(e) = std::fs::remove_dir_all(sp)
-                {
-                    rollback_errs.push(format!("{sp}: {e}"));
+                let git_rm_ok = matches!(rm, Ok(ref o) if o.exit_code == 0);
+                if !git_rm_ok {
+                    let git_err = match rm {
+                        Ok(ref o) => o.stderr.trim().to_string(),
+                        Err(ref e) => e.to_string(),
+                    };
+                    let fs_note = match std::fs::remove_dir_all(sp) {
+                        Ok(()) => {
+                            let _ = state
+                                .transport
+                                .exec(
+                                    &[
+                                        "git".into(),
+                                        "-C".into(),
+                                        gd.clone(),
+                                        "worktree".into(),
+                                        "prune".into(),
+                                    ],
+                                    None,
+                                    std::time::Duration::from_secs(10),
+                                )
+                                .await;
+                            "dir removed; git worktree remove failed (verify `git worktree list`)"
+                                .to_string()
+                        }
+                        Err(e) => format!("dir removal also failed: {e}"),
+                    };
+                    rollback_errs.push(format!("{sp}: {git_err} ({fs_note})"));
                 }
             }
             let detail = if rollback_errs.is_empty() {
@@ -8991,10 +9083,11 @@ async fn post_project_test_this(
                     )
                     .await
                 {
-                    // Match `RexMuxAdapter::manual_focus_command` (`rex focus -s ...`)!
+                    // Match `RexMuxAdapter::manual_focus_command` (`rex focus -s <session> <block>`)!
                     manual_focus_command = Some(format!(
-                        "rex focus -s {}",
-                        shell_quote_single(&handle.session_id)
+                        "rex focus -s {} {}",
+                        shell_quote_single(&handle.session_id),
+                        shell_quote_single(&handle.block_id)
                     ));
                     mux_handle = Some(handle);
                 }
