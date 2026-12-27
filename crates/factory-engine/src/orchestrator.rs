@@ -6098,7 +6098,7 @@ impl FactoryEngine {
             ));
         };
 
-        let (pr, change, repo, active_wait_id, parent_pr_state, is_local_node) =
+        let (pr, change, repo, active_wait_id, parent_pr_state, is_local_node, is_superseded_plan) =
             with_store(store, |s| {
                 let pr = s
                     .get_change_repo_pr(pr_id)?
@@ -6136,6 +6136,10 @@ impl FactoryEngine {
                     .find(|r| r.id == pr.repo_id);
                 let active_plan_id = s.get_active_plan(&pr.run_id)?.map(|p| p.id);
                 let is_active_plan = active_plan_id.as_deref() == Some(pr.plan_id.as_str());
+                let is_superseded_plan = s
+                    .list_plans(Some(&pr.run_id))?
+                    .iter()
+                    .any(|p| p.id == pr.plan_id && p.status == PlanStatus::Superseded);
                 let is_local = s
                     .list_nodes()?
                     .into_iter()
@@ -6169,7 +6173,15 @@ impl FactoryEngine {
                         .find(|p| p.plan_id == pr.plan_id && p.repo_id == pr.repo_id)
                         .map(|p| p.state)
                 });
-                Ok((pr, change, repo, active_wait_id, parent_pr_state, is_local))
+                Ok((
+                    pr,
+                    change,
+                    repo,
+                    active_wait_id,
+                    parent_pr_state,
+                    is_local,
+                    is_superseded_plan,
+                ))
             })?;
 
         let Some(pr_number) = pr.pr_number else {
@@ -6232,7 +6244,26 @@ impl FactoryEngine {
 
         let validated_merge_sha = if resp.live_state == Some(ChangePrState::Merged) {
             repo.as_ref().and_then(|r| {
-                Self::validate_live_external_merge_for_pr(&pr, r, parent_pr_state, &resp).ok()
+                // Locally superseded PRs were marked `ClosedWithoutMerge` locally without provider
+                // confirmation; validate a live external merge against an `Open` state copy while
+                // keeping ALL SHA, base-branch, approval, parent, and restack invariants strict!
+                let pr_for_validation = if is_superseded_plan
+                    && pr.state == ChangePrState::ClosedWithoutMerge
+                    && pr.merge_commit_sha.is_none()
+                {
+                    let mut copy = pr.clone();
+                    copy.state = ChangePrState::Open;
+                    copy
+                } else {
+                    pr.clone()
+                };
+                Self::validate_live_external_merge_for_pr(
+                    &pr_for_validation,
+                    r,
+                    parent_pr_state,
+                    &resp,
+                )
+                .ok()
             })
         } else {
             None
@@ -12078,21 +12109,27 @@ impl FactoryEngine {
                         };
                         let pending_val =
                             serde_json::from_str::<serde_json::Value>(&tm.content).ok();
-                        let expected_pr_num = pending_val
+                        // Fail closed: require BOTH an exact matching `pr_number` AND a non-empty
+                        // `trigger_head_sha` that genuinely differs from the newly published SHA!
+                        let Some(exp_num) = pending_val
                             .as_ref()
                             .and_then(|v| v.get("pr_number")?.as_u64())
-                            .and_then(|n| u32::try_from(n).ok());
-                        if let Some(exp_num) = expected_pr_num
-                            && exp_num != *pub_pr_number
-                        {
+                            .and_then(|n| u32::try_from(n).ok())
+                        else {
+                            continue;
+                        };
+                        if exp_num != *pub_pr_number {
                             continue;
                         }
-                        let trigger_sha = pending_val
+                        let Some(tsha) = pending_val
                             .as_ref()
-                            .and_then(|v| v.get("trigger_head_sha")?.as_str());
-                        if let Some(tsha) = trigger_sha
-                            && tsha == pub_head_sha.as_str()
-                        {
+                            .and_then(|v| v.get("trigger_head_sha")?.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if tsha == pub_head_sha.as_str() {
                             continue;
                         }
                         let repo_opt = repos_now.iter().find(|r| r.id == *pub_repo_id);

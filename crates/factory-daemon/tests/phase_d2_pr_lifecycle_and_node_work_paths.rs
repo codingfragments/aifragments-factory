@@ -985,6 +985,62 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
         "stale PR on Cancelled run must sync live ClosedWithoutMerge state"
     );
 
+    // 2b. Verify a locally superseded PR (`ClosedWithoutMerge`, `merge_commit_sha: None` on
+    // `PlanStatus::Superseded`) that was ACTUALLY merged externally syncs to `Merged`!
+    plugin.set_poll(
+        43,
+        PrPollResponse {
+            events: vec![ExternalEvent::PrMerged {
+                change_id: cancelled_ch_id.clone(),
+                repo_id: repo_id.clone(),
+                pr_number: 43,
+                external_event_id: "merged:43:ext-merge-43".into(),
+                merged_into_branch: "main".into(),
+                merge_commit_sha: "ext-merge-43".into(),
+                merged_by: Some("leika".into()),
+                ts_ms: now + 750,
+            }],
+            next_cursor_json: "{}".into(),
+            live_head_sha: Some("head-sha-43".into()),
+            live_base_branch: Some("main".into()),
+            live_state: Some(ChangePrState::Merged),
+            approved_and_green_for_head_and_base: true,
+            pr_title: Some("Old cancelled PR".into()),
+            checks_summary: Some(PrChecksSummary {
+                passed: 1,
+                failed: 0,
+                pending: 0,
+                total: 1,
+            }),
+            checks_green: Some(true),
+            review_status: Some(PrReviewStatus::Approved),
+        },
+    );
+    let (st, _) = json_req(
+        &app,
+        "POST",
+        "/api/prs/poll",
+        Some(serde_json::json!({ "run_id": cancelled_run_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let synced_merged = state
+        .store
+        .lock()
+        .unwrap()
+        .get_change_repo_pr(&stale_pr_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        synced_merged.state,
+        ChangePrState::Merged,
+        "locally superseded PR merged externally must sync to Merged"
+    );
+    assert_eq!(
+        synced_merged.merge_commit_sha.as_deref(),
+        Some("ext-merge-43")
+    );
+
     // Hide & Unhide via `POST /api/prs/{id}/hide`:
     let (st, hide_resp) = json_req(
         &app,

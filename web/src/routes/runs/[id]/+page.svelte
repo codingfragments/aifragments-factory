@@ -293,11 +293,12 @@
 				: selectedSessionAttempt.parent_attempt_id
 					? waits.find((w) => w.attempt_id === selectedSessionAttempt.parent_attempt_id)
 					: undefined;
+		if (!originatingWait) return [];
 		return extractRunPrFeedbackEvents(
 			missionStore.snapshot,
 			run.id,
 			selectedSessionAttempt.change_id ?? null,
-			originatingWait?.id ?? null
+			originatingWait.id
 		);
 	});
 

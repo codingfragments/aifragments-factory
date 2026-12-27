@@ -388,12 +388,7 @@
 										</button>
 										<button
 											type="button"
-											onclick={() => {
-												confirmingMerge = null;
-												mergeModeOverride = '';
-												mergeCommitTitle = '';
-												mergeCommitMessage = '';
-											}}
+											onclick={resetMergeConfirmation}
 											class="rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1 text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 										>
 											Cancel
@@ -816,12 +811,7 @@
 											</button>
 											<button
 												type="button"
-												onclick={() => {
-													confirmingMerge = null;
-													mergeModeOverride = '';
-													mergeCommitTitle = '';
-													mergeCommitMessage = '';
-												}}
+												onclick={resetMergeConfirmation}
 												class="rounded border border-ctp-surface1 bg-ctp-base px-2 py-1 text-[11px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
 											>
 												Cancel

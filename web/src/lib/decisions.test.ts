@@ -365,5 +365,68 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		expect(prItems[1].externalUrl).toBe(
 			'https://github.com/atlas-commerce/sdk/pull/102#pullrequestreview-88'
 		);
+
+		// Stage-only scoping: selecting an earlier wait attempt must NOT include cycle 2's feedback!
+		const baseAtt = snap.stage_attempts.find((a) => a.run_id === runId)!;
+		snap.stage_attempts.push(
+			{
+				...baseAtt,
+				id: 'att-wait-c1',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'pr_review_wait',
+				stage_kind: 'wait',
+				attempt_no: 1,
+				parent_attempt_id: null
+			},
+			{
+				...baseAtt,
+				id: 'att-wait-c2',
+				change_id: 'ch-gw-v2-sdk',
+				stage_id: 'pr_review_wait',
+				stage_kind: 'wait',
+				attempt_no: 2,
+				parent_attempt_id: 'att-wait-c1'
+			}
+		);
+		snap.external_waits = [
+			{
+				id: 'wait-cycle-1',
+				run_id: runId,
+				attempt_id: 'att-wait-c1',
+				plugin_id: 'github',
+				status: 'resolved',
+				sensor_config_json: '{}',
+				created_at_ms: 1700000000000,
+				resolved_at_ms: 1700000001000,
+				consumed_at_ms: 1700000001000
+			},
+			{
+				id: 'wait-cycle-2',
+				run_id: runId,
+				attempt_id: 'att-wait-c2',
+				plugin_id: 'github',
+				status: 'resolved',
+				sensor_config_json: '{}',
+				created_at_ms: 1700000004000,
+				resolved_at_ms: 1700000006000,
+				consumed_at_ms: 1700000006000
+			}
+		];
+		const c1Only = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c1',
+			includeParents: false
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c1Only).toHaveLength(1);
+		expect(c1Only[0].headline).toContain('@alice');
+
+		const c2WithParents = buildDecisionTrail({
+			snapshot: snap,
+			runId,
+			selectedAttemptId: 'att-wait-c2',
+			includeParents: true
+		}).filter((i) => i.kind === 'pr_feedback');
+		expect(c2WithParents).toHaveLength(2);
 	});
 });

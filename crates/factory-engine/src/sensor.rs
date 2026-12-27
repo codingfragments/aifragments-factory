@@ -1235,10 +1235,15 @@ pub fn evaluate_poll_batch_in_store_on_node(
     };
 
     // Phase D2 #11: Derive exact deduplicated PR feedback auto-reply targets & durable pending
-    // push-reply obligations STRICTLY from the validated `actionable` feedback consumed by THIS wait!
+    // push-reply obligations STRICTLY when an actual remediation Harness successor is scheduled
+    // (never when retry cap exhaustion or policy routes to `NeedsIntervention`/escalation!).
     let mut feedback_targets: Vec<FeedbackAckTarget> = Vec::new();
     let mut pending_feedback_reply_entries: Vec<TaskMemoryEntry> = Vec::new();
-    if matches!(transition_key, "review_comment" | "changes_requested") {
+    let remediation_scheduled = extra_escalate.is_empty()
+        && successor_attempt
+            .as_ref()
+            .is_some_and(|a| a.stage_kind == StageKind::Harness);
+    if remediation_scheduled && matches!(transition_key, "review_comment" | "changes_requested") {
         let pr_auto_reply = s
             .list_requirements()
             .ok()
@@ -1274,19 +1279,30 @@ pub fn evaluate_poll_batch_in_store_on_node(
                         if clean_author.is_empty() {
                             continue;
                         }
+                        let fallback_sha = updated_prs
+                            .iter()
+                            .chain(change_prs.iter())
+                            .find(|p| p.repo_id == *repo_id && p.pr_number == Some(*pr_number))
+                            .and_then(|p| {
+                                p.remote_head_sha
+                                    .as_deref()
+                                    .or(p.expected_head_sha.as_deref())
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let clean_sha = head_sha.trim();
+                        let resolved_sha = if !clean_sha.is_empty() {
+                            Some(clean_sha.to_string())
+                        } else {
+                            fallback_sha
+                        };
                         let entry = by_repo_pr
                             .entry((repo_id.clone(), *pr_number))
-                            .or_insert_with(|| {
-                                let clean_sha = head_sha.trim();
-                                (
-                                    Vec::new(),
-                                    if clean_sha.is_empty() {
-                                        None
-                                    } else {
-                                        Some(clean_sha.to_string())
-                                    },
-                                )
-                            });
+                            .or_insert_with(|| (Vec::new(), resolved_sha.clone()));
+                        if entry.1.is_none() && resolved_sha.is_some() {
+                            entry.1 = resolved_sha;
+                        }
                         if !entry.0.iter().any(|a| a == clean_author) {
                             entry.0.push(clean_author.to_string());
                         }
@@ -1295,25 +1311,27 @@ pub fn evaluate_poll_batch_in_store_on_node(
                 }
             }
             for ((repo_id, pr_number), (authors, trigger_head_sha)) in by_repo_pr {
-                let payload = serde_json::json!({
-                    "pr_number": pr_number,
-                    "repo_id": repo_id,
-                    "trigger_head_sha": trigger_head_sha,
-                    "authors": authors,
-                    "transition_key": transition_key,
-                })
-                .to_string();
-                pending_feedback_reply_entries.push(TaskMemoryEntry {
-                    id: format!("tm-prrep-{}", Uuid::new_v4().simple()),
-                    run_id: run_id.to_string(),
-                    change_id: Some(change_id.to_string()),
-                    scope_kind: TaskMemoryScopeKind::Change,
-                    mem_key: format!("control/pending_pr_feedback_reply/{repo_id}"),
-                    revision: 1,
-                    content_sha256: sha256_hex(payload.as_bytes()),
-                    content: payload,
-                    updated_at_ms: now_ms,
-                });
+                if let Some(ref tsha) = trigger_head_sha {
+                    let payload = serde_json::json!({
+                        "pr_number": pr_number,
+                        "repo_id": repo_id,
+                        "trigger_head_sha": tsha,
+                        "authors": authors,
+                        "transition_key": transition_key,
+                    })
+                    .to_string();
+                    pending_feedback_reply_entries.push(TaskMemoryEntry {
+                        id: format!("tm-prrep-{}", Uuid::new_v4().simple()),
+                        run_id: run_id.to_string(),
+                        change_id: Some(change_id.to_string()),
+                        scope_kind: TaskMemoryScopeKind::Change,
+                        mem_key: format!("control/pending_pr_feedback_reply/{repo_id}"),
+                        revision: 1,
+                        content_sha256: sha256_hex(payload.as_bytes()),
+                        content: payload,
+                        updated_at_ms: now_ms,
+                    });
+                }
                 feedback_targets.push(FeedbackAckTarget {
                     repo_id,
                     pr_number,
