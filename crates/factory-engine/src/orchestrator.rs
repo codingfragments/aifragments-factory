@@ -28,7 +28,7 @@ use crate::local_delivery::{
 };
 use crate::plan_v2::{
     ReplanOutcome, build_change_workspace, order_changes_by_plan, parse_and_validate_plan_yaml,
-    select_ready_changes, supersede_active_plan_with_optional_draft,
+    select_ready_changes, supersede_active_plan_with_optional_draft_and_outputs,
 };
 use crate::restack::{
     ConflictRepoContext, RestackOutcome, build_conflict_entry_attempt_and_gate,
@@ -2774,15 +2774,10 @@ impl FactoryEngine {
         let workflow = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // P0 #1 & #2 & #6 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
-        // and `conflict_resolve` -> `resolved.diff`) BEFORE transitioning!
-        let (ingested_draft_plan, next_serialized_conflict) = self
-            .ingest_v2_stage_artifacts(store, project, run, &workflow, completed_attempt, now_ms)
-            .await?;
-
         // Phase D1 #24 & #27: Prepare declared Workflow v2 deterministic checks (`cross-arch`,
-        // `living-docs`) AND verified `memory-proposals.json` proposals in memory; persist them
-        // ATOMICALLY inside the completion transition transaction so failed transitions roll back!
+        // `living-docs`) AND verified `memory-proposals.json` proposals BEFORE any consuming
+        // branch (`ingest_v2_stage_artifacts`, plan supersession, or stage transitions) so ALL
+        // completion transitions persist them atomically!
         let completed_stage_spec_pre = find_stage_v2(
             &workflow,
             &completed_attempt.stage_id,
@@ -2879,9 +2874,10 @@ impl FactoryEngine {
                 }
             }
 
-            // Phase D1 #24: Ingest verified `memory-proposals.json` in Workflow v2 whenever this
-            // stage passed AND declared `memory-proposals.json` in `outputs` OR `propose_promotions`!
-            // Uses the bounded, contained, SHA-256-verifying transport artifact reader.
+            // Phase D1 #24: Single authoritative verification path for `memory-proposals.json`
+            // (enforces canonical `artifacts/memory-proposals.json` registration, 256 KiB bound,
+            // contained transport read, SHA-256 digest verification, and missing-file rejection
+            // BOTH for supplied watcher inputs AND direct `None` calls!).
             let allows_proposals = st_spec
                 .outputs
                 .iter()
@@ -2891,20 +2887,14 @@ impl FactoryEngine {
                     .as_ref()
                     .is_some_and(|m| !m.propose_promotions.is_empty());
             if completed_attempt.verdict == Some(StageVerdict::Pass) && allows_proposals {
-                let raw_mem_json: Option<String> = match memory_proposals_json
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(s) => Some(s.to_string()),
-                    None => {
-                        self.read_verified_stage_artifact_utf8(
-                            store,
-                            &completed_attempt.id,
-                            "memory-proposals.json",
-                        )
-                        .await?
-                    }
-                };
+                let raw_mem_json: Option<String> = self
+                    .resolve_verified_stage_artifact_utf8(
+                        store,
+                        &completed_attempt.id,
+                        "memory-proposals.json",
+                        memory_proposals_json,
+                    )
+                    .await?;
                 if let Some(raw_json) = raw_mem_json {
                     let allowed_layers: Option<&[MemoryLayer]> = st_spec
                         .memory
@@ -2924,6 +2914,22 @@ impl FactoryEngine {
                 }
             }
         }
+
+        // P0 #1 & #2 & #6 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
+        // and `conflict_resolve` -> `resolved.diff`) AFTER preparing check/proposal outputs so any
+        // consuming serialized-conflict branch persists them atomically too!
+        let (ingested_draft_plan, next_serialized_conflict) = self
+            .ingest_v2_stage_artifacts(
+                store,
+                project,
+                run,
+                &workflow,
+                completed_attempt,
+                &evaluated_artifacts,
+                &parsed_proposals,
+                now_ms,
+            )
+            .await?;
         let mut outcome = self
             .advance_after_stage_completion_v2_transition(
                 store,
@@ -3121,6 +3127,8 @@ impl FactoryEngine {
                                     prior_attempts,
                                     &fingerprint,
                                     &summary,
+                                    evaluated_artifacts,
+                                    parsed_proposals,
                                     now_ms,
                                 )
                                 .await;
@@ -3269,13 +3277,16 @@ impl FactoryEngine {
                                 )
                             })?;
                         }
-                        match supersede_active_plan_with_optional_draft(
+                        match supersede_active_plan_with_optional_draft_and_outputs(
                             store,
                             &run.id,
                             new_plan_yaml,
                             Some(draft_id.as_str()),
                             workflow.delivery.branch_strategy,
                             workflow.delivery.max_plan_revisions,
+                            Some(completed_attempt.id.as_str()),
+                            evaluated_artifacts,
+                            parsed_proposals,
                             now_ms,
                         )? {
                             ReplanOutcome::BlockedByTakeover { .. } => {
@@ -3403,6 +3414,8 @@ impl FactoryEngine {
                                     prior_attempts,
                                     &fingerprint,
                                     &summary,
+                                    evaluated_artifacts,
+                                    parsed_proposals,
                                     now_ms,
                                 )
                                 .await;
@@ -3424,8 +3437,8 @@ impl FactoryEngine {
                                     RunStatus::NeedsIntervention,
                                     RequirementStatus::WaitingForHuman,
                                     None,
-                                    &[],
-                                    &[],
+                                    evaluated_artifacts,
+                                    parsed_proposals,
                                     now_ms,
                                 )?;
                                 Ok(())
@@ -3959,6 +3972,13 @@ impl FactoryEngine {
                     cid,
                     push_stage,
                     repo_override,
+                    operator_note.as_deref().map(|n| {
+                        (
+                            gated_attempt.stage_id.as_str(),
+                            chosen_transition.as_str(),
+                            n,
+                        )
+                    }),
                     now_ms,
                 )
                 .await;
@@ -4069,8 +4089,28 @@ impl FactoryEngine {
                 started_at_ms: now_ms,
                 ended_at_ms: None,
             };
+            let rec_prompts: Vec<(String, String)> = match operator_note.as_deref() {
+                Some(note_text) => {
+                    let base = build_v2_stage_prompt(
+                        &requirement,
+                        push_stage,
+                        Some("human:resolved_repush"),
+                        &run.workspace,
+                    );
+                    vec![(
+                        push_att.id.clone(),
+                        append_operator_gate_guidance(
+                            base,
+                            &gated_attempt.stage_id,
+                            &chosen_transition,
+                            note_text,
+                        ),
+                    )]
+                }
+                None => Vec::new(),
+            };
             with_store(store, |s| {
-                s.consume_human_stage_decision_and_transition_atomic(
+                s.consume_human_stage_decision_and_transition_with_prompts_atomic(
                     run_id,
                     gate_id,
                     Some(&push_att),
@@ -4082,6 +4122,7 @@ impl FactoryEngine {
                     None,
                     &[],
                     &[],
+                    &rec_prompts,
                     now_ms,
                 )?;
                 Ok(())
@@ -4167,6 +4208,13 @@ impl FactoryEngine {
                             &gated_attempt,
                             gate_id,
                             None,
+                            operator_note.as_deref().map(|n| {
+                                (
+                                    gated_attempt.stage_id.as_str(),
+                                    chosen_transition.as_str(),
+                                    n,
+                                )
+                            }),
                             now_ms,
                         )
                         .await;
@@ -4873,6 +4921,7 @@ impl FactoryEngine {
                                 next_stage,
                                 Some(&gated_attempt.id),
                                 gated_attempt.change_id.as_deref(),
+                                &[],
                                 now_ms,
                             )
                             .await?;
@@ -5135,6 +5184,13 @@ impl FactoryEngine {
                     &gated_attempt,
                     gate_id,
                     edited_plan_yaml.as_deref(),
+                    operator_note.as_deref().map(|n| {
+                        (
+                            gated_attempt.stage_id.as_str(),
+                            chosen_transition.as_str(),
+                            n,
+                        )
+                    }),
                     now_ms,
                 )
                 .await
@@ -8702,6 +8758,7 @@ impl FactoryEngine {
         change_id: &str,
         push_stage: &WorkflowStageSpecV2,
         repo_override: Option<(String, DeliveryMode, Option<String>)>,
+        operator_steering: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
         let outcome = self
@@ -8719,7 +8776,7 @@ impl FactoryEngine {
                 repo_override,
                 &[],
                 &[],
-                None,
+                operator_steering,
                 now_ms,
             )
             .await?;
@@ -8880,6 +8937,7 @@ impl FactoryEngine {
                         next_stage,
                         Some(&parent_attempt.id),
                         change_id,
+                        evaluated_artifacts,
                         now_ms,
                     )
                     .await?;
@@ -9955,6 +10013,7 @@ impl FactoryEngine {
         next_stage: &WorkflowStageSpecV2,
         parent_attempt_id: Option<&str>,
         change_id: Option<&str>,
+        extra_artifacts: &[ArtifactRecord],
         now_ms: i64,
     ) -> EngineResult<Vec<String>> {
         let mut gate_artifact_ids: Vec<String> = with_store(store, |s| {
@@ -9964,6 +10023,7 @@ impl FactoryEngine {
                 change_id,
                 parent_attempt_id,
                 &next_stage.review_artifacts,
+                extra_artifacts,
             )
         })?;
 
@@ -10257,6 +10317,7 @@ impl FactoryEngine {
                                 None,
                                 None,
                                 &outer_stage.review_artifacts,
+                                &[],
                             )?;
                             attach_existing_concurrency_artifact_if_needed(
                                 s,
@@ -10319,6 +10380,7 @@ impl FactoryEngine {
         gated_attempt: &StageAttempt,
         gate_id: &str,
         edited_plan_yaml: Option<&str>,
+        operator_steering: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
         let all_merged = with_store(store, |s| {
@@ -10425,6 +10487,7 @@ impl FactoryEngine {
                             outer_stage,
                             Some(&gated_attempt.id),
                             None,
+                            &[],
                             now_ms,
                         )
                         .await?;
@@ -10460,8 +10523,28 @@ impl FactoryEngine {
                     });
                 }
             };
+            let outer_prompts: Vec<(String, String)> = if outer_att.stage_kind == StageKind::Harness
+            {
+                match operator_steering {
+                    Some((gate_stage, decision, note_text)) => {
+                        let base = build_v2_stage_prompt(
+                            requirement,
+                            outer_stage,
+                            Some("all_changes_merged"),
+                            &run.workspace,
+                        );
+                        vec![(
+                            outer_att.id.clone(),
+                            append_operator_gate_guidance(base, gate_stage, decision, note_text),
+                        )]
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
             with_store(store, |s| {
-                s.consume_human_stage_decision_and_transition_atomic(
+                s.consume_human_stage_decision_and_transition_with_prompts_atomic(
                     &run.id,
                     gate_id,
                     Some(&outer_att),
@@ -10473,6 +10556,7 @@ impl FactoryEngine {
                     None,
                     &[],
                     &[],
+                    &outer_prompts,
                     now_ms,
                 )?;
                 Ok(())
@@ -10509,8 +10593,20 @@ impl FactoryEngine {
                 now_ms,
             )
             .await?;
+        let fanout_prompts = match operator_steering {
+            Some((gate_stage, decision, note_text)) => build_fanout_gate_steering_prompts(
+                requirement,
+                run,
+                workflow,
+                &fanout_attempts,
+                gate_stage,
+                decision,
+                Some(note_text),
+            ),
+            None => Vec::new(),
+        };
         with_store(store, |s| {
-            s.consume_human_stage_decision_and_transition_atomic(
+            s.consume_human_stage_decision_and_transition_with_prompts_atomic(
                 &run.id,
                 gate_id,
                 None,
@@ -10522,6 +10618,7 @@ impl FactoryEngine {
                 Some(workflow.delivery.max_plan_revisions),
                 &materialized_changes,
                 &fanout_attempts,
+                &fanout_prompts,
                 now_ms,
             )?;
             Ok(())
@@ -10567,6 +10664,8 @@ impl FactoryEngine {
         prior_attempts: &[StageAttempt],
         fingerprint: &str,
         summary: &str,
+        evaluated_artifacts: &[ArtifactRecord],
+        parsed_proposals: &[MemoryProposal],
         now_ms: i64,
     ) -> EngineResult<StageAdvanceOutcome> {
         let confirm_stage_id = format!("{}_confirm", parent_attempt.stage_id);
@@ -10627,12 +10726,14 @@ impl FactoryEngine {
             .iter()
             .any(|s| s.kind == StageKind::ChangeLoop);
         with_store(store, |s| {
-            s.transition_completed_attempt_to_human_gate_atomic(
+            s.transition_completed_attempt_to_human_gate_atomic_with_outputs(
                 run_id,
                 &parent_attempt.id,
                 &next_att,
                 &gate,
                 record_sched_intent,
+                evaluated_artifacts,
+                parsed_proposals,
                 now_ms,
             )?;
             Ok(())
@@ -11000,6 +11101,7 @@ impl FactoryEngine {
 
     /// Ingest validated v2 stage artifacts (`plan.yaml`, `pr-result.json`, and `conflict_resolve`
     /// `resolved.diff` materialization for `merge-verifier`) via `NodeTransport` (P0 #1–#4, P1 #2/#3/#5).
+    #[allow(clippy::too_many_arguments)]
     async fn ingest_v2_stage_artifacts(
         &self,
         store: &Mutex<FactoryStore>,
@@ -11007,6 +11109,8 @@ impl FactoryEngine {
         run: &Run,
         workflow: &WorkflowSpecV2,
         completed_attempt: &StageAttempt,
+        evaluated_artifacts: &[ArtifactRecord],
+        parsed_proposals: &[MemoryProposal],
         now_ms: i64,
     ) -> EngineResult<(
         Option<(String, String)>,
@@ -11705,7 +11809,7 @@ impl FactoryEngine {
                     }
                 }
 
-                s.commit_pr_result_ingestion_atomic(
+                s.commit_pr_result_ingestion_atomic_with_outputs(
                     &run.id,
                     cid,
                     &prs_to_upsert,
@@ -11715,6 +11819,8 @@ impl FactoryEngine {
                     next_c_att.as_ref().map(|_| completed_attempt.id.as_str()),
                     next_c_att.as_ref(),
                     next_c_gate.as_ref(),
+                    evaluated_artifacts,
+                    parsed_proposals,
                     now_ms,
                 )?;
                 if let Some(att) = next_c_att {
@@ -13286,30 +13392,56 @@ impl FactoryEngine {
         })
     }
 
-    /// SHA-256 verify and read post-repair completion artifacts (`arch-check.json`, `docs-diff.md`,
-    /// Read a single bounded, containment-checked, SHA-256-verified completion artifact from an
-    /// attempt's `artifacts/` directory via `self.transport` (Phase D1 #24).
-    async fn read_verified_stage_artifact_utf8(
+    /// Single authoritative verification path for a completion artifact (e.g. `memory-proposals.json`).
+    /// Enforces canonical `artifacts/{filename}` registration, 256 KiB bound, contained transport read,
+    /// SHA-256 digest matching, and missing-registered-file rejection for BOTH preloaded watcher inputs
+    /// AND direct `None` fallback calls (Phase D1 #24).
+    async fn resolve_verified_stage_artifact_utf8(
         &self,
         store: &Mutex<FactoryStore>,
         attempt_id: &str,
         filename: &'static str,
+        supplied: Option<&str>,
     ) -> EngineResult<Option<String>> {
         const MAX_CHECK_ARTIFACT_BYTES: usize = 256 * 1024;
         let rel = format!("artifacts/{filename}");
-        let rec_opt: Option<ArtifactRecord> = with_store(store, |s| {
+        let matching_records: Vec<ArtifactRecord> = with_store(store, |s| {
             Ok(s.list_artifacts()?
                 .into_iter()
-                .rev()
-                .find(|a| a.attempt_id == attempt_id && (a.rel_path == rel || a.name == filename)))
+                .filter(|a| a.attempt_id == attempt_id && (a.rel_path == rel || a.name == filename))
+                .collect())
         })?;
-        if let Some(ref rec) = rec_opt
-            && rec.rel_path != rel
-        {
-            return Err(EngineError::InvalidState(format!(
-                "artifact `{filename}` registered with non-canonical rel_path `{}` (expected `{rel}`)",
-                rec.rel_path
-            )));
+        // Reject ANY conflicting/non-canonical registration for this artifact name!
+        for rec in &matching_records {
+            if rec.rel_path != rel {
+                return Err(EngineError::InvalidState(format!(
+                    "artifact `{filename}` registered with non-canonical rel_path `{}` (expected `{rel}`)",
+                    rec.rel_path
+                )));
+            }
+        }
+        let rec_opt = matching_records.last();
+        if let Some(raw) = supplied {
+            if raw.len() > MAX_CHECK_ARTIFACT_BYTES {
+                return Err(EngineError::InvalidState(format!(
+                    "artifact `{filename}` exceeded {MAX_CHECK_ARTIFACT_BYTES}-byte bound"
+                )));
+            }
+            if let Some(rec) = rec_opt {
+                let actual = sha256_hex(raw.as_bytes());
+                if actual != rec.sha256 {
+                    return Err(EngineError::InvalidState(format!(
+                        "artifact `{rel}` SHA-256 mismatch (recorded {}, supplied {actual})",
+                        rec.sha256
+                    )));
+                }
+            }
+            let trimmed = raw.trim();
+            return Ok(if trimmed.is_empty() {
+                None
+            } else {
+                Some(raw.to_string())
+            });
         }
         let artifacts_dir = self
             .work_root
@@ -13322,7 +13454,7 @@ impl FactoryEngine {
             .await?
         {
             Some((bytes, false)) => {
-                if let Some(ref rec) = rec_opt {
+                if let Some(rec) = rec_opt {
                     let actual = sha256_hex(&bytes);
                     if actual != rec.sha256 {
                         return Err(EngineError::InvalidState(format!(
@@ -14941,9 +15073,15 @@ pub(crate) fn resolve_declared_review_artifact_ids(
     change_id: Option<&str>,
     parent_attempt_id: Option<&str>,
     review_artifacts: &[String],
+    extra_artifacts: &[ArtifactRecord],
 ) -> EngineResult<Vec<String>> {
     let run_attempts = s.list_stage_attempts(Some(run_id))?;
-    let all_arts = s.list_artifacts()?;
+    let mut all_arts = s.list_artifacts()?;
+    for extra in extra_artifacts {
+        if !all_arts.iter().any(|a| a.id == extra.id) {
+            all_arts.push(extra.clone());
+        }
+    }
     let mut ids = Vec::new();
     if review_artifacts.is_empty() {
         if let Some(pid) = parent_attempt_id {

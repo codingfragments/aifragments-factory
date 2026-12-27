@@ -206,6 +206,9 @@ stages:
     label: Signoff
     board_column: verify
     max_cycles: 3
+    review_artifacts:
+      - engine-arch-check.json
+      - docs-check.json
     transitions:
       approve: $completed
       revise: implement
@@ -459,19 +462,23 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
             .any(|p| p.target_layer == MemoryLayer::Project)
     );
 
-    // #27: Artifacts persisted with exact expected names.
-    assert!(
-        artifacts
-            .iter()
-            .any(|a| a.attempt_id == review_att_id && a.name == "engine-arch-check.json"),
-        "expected engine-arch-check.json artifact"
-    );
-    assert!(
-        artifacts
-            .iter()
-            .any(|a| a.attempt_id == review_att_id && a.name == "docs-check.json"),
-        "expected docs-check.json artifact"
-    );
+    // #27: Artifacts persisted with exact expected names AND immediately wired into `signoff` gate!
+    let arch_art = artifacts
+        .iter()
+        .find(|a| a.attempt_id == review_att_id && a.name == "engine-arch-check.json")
+        .expect("expected engine-arch-check.json artifact");
+    let docs_art = artifacts
+        .iter()
+        .find(|a| a.attempt_id == review_att_id && a.name == "docs-check.json")
+        .expect("expected docs-check.json artifact");
+    if let GatePayload::HumanStageDecision { artifact_ids, .. } = &open_gate.request {
+        assert!(
+            artifact_ids.contains(&arch_art.id) && artifact_ids.contains(&docs_art.id),
+            "immediate human gate must reference newly generated check artifacts, got {artifact_ids:?}"
+        );
+    } else {
+        panic!("expected HumanStageDecision gate");
+    }
 
     // #6: Resolve the `signoff` human_stage_decision gate with `revise` + operator steering note
     // containing a spoofed closing delimiter to prove escaping + single-render discipline!
@@ -711,6 +718,21 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
         .expect_err("non-canonical rel_path must fail");
     assert!(err.to_string().contains("non-canonical rel_path"), "{err}");
 
+    // Case 1b: Preloaded/supplied watcher string MUST NOT bypass canonical-path or SHA-256 checks!
+    let err = state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            &run_id,
+            &review_att_id,
+            None,
+            None,
+            Some("[]"),
+        )
+        .await
+        .expect_err("supplied JSON must still reject non-canonical rel_path");
+    assert!(err.to_string().contains("non-canonical rel_path"), "{err}");
+
     // Case 2: Registered file missing on disk is rejected!
     {
         let store = state.store.lock().unwrap();
@@ -764,6 +786,85 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
     .to_string();
     std::fs::write(stage_art_dir.join("memory-proposals.json"), &valid_json).unwrap();
     let valid_sha = factory_memory::sha256_hex(valid_json.as_bytes());
+    // Case 5: True post-insert transaction rollback — inside `transition_completed_attempt_to_next`,
+    // `upsert_artifact` and `register_memory_proposal_idempotent` execute BEFORE
+    // `verify_persona_exists_for_new_attempt`. A nonexistent successor persona MUST roll back BOTH!
+    {
+        let store = state.store.lock().unwrap();
+        let bad_next = make_attempt(
+            "att-h-bad-persona",
+            &run_id,
+            None,
+            "implement",
+            StageKind::Harness,
+            SemanticBoardColumn::Implement,
+            1,
+            Some("nonexistent-persona-rollback"),
+            StageAttemptStatus::Queued,
+            None,
+            None,
+            Some("pass"),
+            Some(&review_att_id),
+            now + 300,
+            None,
+        );
+        let rollback_art = ArtifactRecord {
+            id: "art-rollback-check".into(),
+            attempt_id: review_att_id.clone(),
+            name: "engine-arch-check.json".into(),
+            sha256: "a".repeat(64),
+            rel_path: "artifacts/engine-arch-check-rollback.json".into(),
+            mime_type: "application/json".into(),
+            created_at_ms: now + 300,
+        };
+        let rollback_prop = MemoryProposal {
+            id: "mp-rollback-1".into(),
+            run_id: run_id.clone(),
+            target_layer: MemoryLayer::Project,
+            scope_id: "hardening".into(),
+            target_path: "projects/hardening/rules.md".into(),
+            rationale: "Must roll back on failed successor insert".into(),
+            diff_markdown: "## Rules\n- Rollback test.".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: now + 300,
+        };
+        let tx_err = store
+            .transition_completed_attempt_to_next(
+                &run_id,
+                &review_att_id,
+                &bad_next,
+                None,
+                &[rollback_art],
+                &[rollback_prop],
+                now + 300,
+            )
+            .expect_err("missing successor persona must fail inside transaction");
+        assert!(tx_err.to_string().contains("nonexistent-persona-rollback"));
+        assert!(
+            store
+                .is_attempt_current_and_unconsumed(&run_id, &review_att_id)
+                .unwrap(),
+            "parent attempt must remain unconsumed after rollback"
+        );
+        assert!(
+            store
+                .list_memory_proposals()
+                .unwrap()
+                .into_iter()
+                .all(|p| p.run_id != run_id),
+            "no MemoryProposal may survive a post-insert transaction rollback"
+        );
+        assert!(
+            store
+                .list_artifacts()
+                .unwrap()
+                .into_iter()
+                .all(|a| a.id != "art-rollback-check"),
+            "no check ArtifactRecord may survive a post-insert transaction rollback"
+        );
+    }
+
+    // Case 5b: Also verify stale-parent rejection at engine entry leaves no outputs behind!
     {
         let store = state.store.lock().unwrap();
         store
@@ -777,9 +878,6 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
                 created_at_ms: now,
             })
             .unwrap();
-        // Force a transition failure inside `transition_completed_attempt_to_human_gate_atomic_with_outputs`
-        // by inserting a newer attempt in the same scope so `verify_consumable_parent_attempt`
-        // rejects `review_att_id` as stale AFTER checks & proposals were prepared in memory!
         store
             .upsert_stage_attempt(&make_attempt(
                 "att-h-newer",
@@ -831,34 +929,36 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
 #[tokio::test]
 async fn phase_d1_strict_arch_blocking_backtracks_with_effective_reason_and_increments_cycle_count()
 {
-    let tmp = std::env::temp_dir().join(format!(
-        "factory-phase-d1-arch-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let repo_dir = tmp.join("repo-app");
-    let _head = init_git_repo(&repo_dir);
-    Command::new("git")
-        .args(["checkout", "-b", "factory/arch-1"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
-    std::fs::write(repo_dir.join("src/boundary.rs"), "pub fn oops() {}\n").unwrap();
-    Command::new("git")
-        .args(["add", "src/boundary.rs"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
-    Command::new("git")
-        .args(["commit", "-m", "boundary touch"])
-        .current_dir(&repo_dir)
-        .output()
-        .unwrap();
+    for transition_key in ["backtrack_implement", "fail"] {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-phase-d1-arch-{transition_key}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_dir = tmp.join("repo-app");
+        let _head = init_git_repo(&repo_dir);
+        Command::new("git")
+            .args(["checkout", "-b", "factory/arch-1"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(repo_dir.join("src/boundary.rs"), "pub fn oops() {}\n").unwrap();
+        Command::new("git")
+            .args(["add", "src/boundary.rs"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "boundary touch"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
 
-    let (state, _work_root) = build_test_state(&tmp);
-    let now = chrono::Utc::now().timestamp_millis();
+        let (state, _work_root) = build_test_state(&tmp);
+        let now = chrono::Utc::now().timestamp_millis();
 
-    let wf_yaml = r#"
+        let wf_yaml = format!(
+            r#"
 id: d1-arch-v2
 version: 2
 workflow_family: d1-arch
@@ -892,213 +992,215 @@ stages:
           - cross-arch
         transitions:
           pass: $change_done
-          backtrack_implement: implement
-"#;
+          {transition_key}: implement
+"#
+        );
 
-    let project_id = "proj-arch".to_string();
-    let repo_id = "repo-arch".to_string();
-    let req_id = "req-arch".to_string();
-    let run_id = "run-arch".to_string();
-    let plan_id = "plan-arch".to_string();
-    let ch_id = "ch-arch".to_string();
-    let rev_att_id = "att-arch-rev".to_string();
+        let project_id = "proj-arch".to_string();
+        let repo_id = "repo-arch".to_string();
+        let req_id = "req-arch".to_string();
+        let run_id = "run-arch".to_string();
+        let plan_id = "plan-arch".to_string();
+        let ch_id = "ch-arch".to_string();
+        let rev_att_id = "att-arch-rev".to_string();
 
-    let ws = RequirementWorkspace::new(
-        repo_dir.to_string_lossy().into_owned(),
-        vec![RepoWorktree {
-            repo_id: repo_id.clone(),
-            slug: "app".into(),
-            path: repo_dir.to_string_lossy().into_owned(),
-            branch: "factory/arch-1".into(),
-            base_ref: "main".into(),
-        }],
-    )
-    .unwrap();
-
-    {
-        let store = state.store.lock().unwrap();
-        store
-            .upsert_project(&Project {
-                id: project_id.clone(),
-                name: "Arch".into(),
-                slug: "arch".into(),
-                workflow_id: "d1-arch-v2".into(),
-                memory_root: tmp.join("mem").to_string_lossy().into_owned(),
-                trust_project_pi: false,
-                trust_project_workflows: false,
-                strict_arch_blocking: true,
-                default_harness_id: None,
-                created_at_ms: now,
-                workflow_param_defaults: BTreeMap::new(),
-            })
-            .unwrap();
-        store
-            .upsert_repository(&Repository {
-                id: repo_id.clone(),
-                project_id: project_id.clone(),
+        let ws = RequirementWorkspace::new(
+            repo_dir.to_string_lossy().into_owned(),
+            vec![RepoWorktree {
+                repo_id: repo_id.clone(),
                 slug: "app".into(),
-                git_url: None,
-                rel_path: None,
-                local_path: repo_dir.to_string_lossy().into_owned(),
-                default_branch: "main".into(),
-                arch_role: "service".into(),
-                in_repo_memory_paths: vec![],
-                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
-                delivery_mode: RepositoryDeliveryMode::LocalBranch,
-            })
-            .unwrap();
-        store
-            .upsert_requirement(&Requirement {
-                id: req_id.clone(),
-                project_id: project_id.clone(),
-                slug: "arch-story".into(),
-                title: "Arch Story".into(),
-                description: "Test strict_arch_blocking backtrack".into(),
-                target_repo_ids: vec![repo_id.clone()],
-                workflow_family: "d1-arch".into(),
-                status: RequirementStatus::Active,
-                external_ref: None,
-                work_kind: RequirementWorkKind::Feature,
-                priority: RequirementPriority::Normal,
-                labels: vec![],
-                preferred_workflow_id: Some("d1-arch-v2".into()),
-                preferred_workflow_params: BTreeMap::new(),
-                preferred_harness_id: None,
-                external_metadata_json: None,
-                created_at_ms: now,
-            })
-            .unwrap();
-        store
-            .upsert_run(&Run {
-                id: run_id.clone(),
-                requirement_id: req_id.clone(),
-                workflow_id: "d1-arch-v2".into(),
-                workflow_yaml: wf_yaml.into(),
-                workflow_params: BTreeMap::new(),
-                pinned_delivery_modes: BTreeMap::from([(
-                    repo_id.clone(),
-                    DeliveryMode::LocalBranch,
-                )]),
-                auto_merge_when_green: false,
-                harness_id: "pi-plain".into(),
-                node_id: NodeId::local(),
-                node_group_id: None,
-                status: RunStatus::Running,
-                current_stage: "test_review".into(),
-                intervention_reason: None,
-                workspace: ws.clone(),
-                workspace_materialized: true,
-                pr_set: Vec::new(),
-                archived_at_ms: None,
-                parent_run_id: None,
-                created_at_ms: now,
-                updated_at_ms: now,
-            })
-            .unwrap();
-        store
-            .upsert_plan(&Plan {
-                id: plan_id.clone(),
-                run_id: run_id.clone(),
-                version: 1,
-                implicit: false,
-                status: PlanStatus::Active,
-                summary: "1 change".into(),
-                plan_yaml: "plan_version: 1\nsummary: one\nchanges: []\n".into(),
-                delivery_override_json: None,
-                created_at_ms: now,
-                approved_at_ms: Some(now),
-            })
-            .unwrap();
-        store
-            .upsert_change(&Change {
-                id: ch_id.clone(),
-                run_id: run_id.clone(),
-                plan_id: plan_id.clone(),
-                slug: "ch-1".into(),
-                title: "Change 1".into(),
-                target_repos: vec![repo_id.clone()],
-                depends_on: vec![],
-                acceptance_criteria: vec![],
-                workspace: ws,
-                branch_strategy: BranchStrategy::RebaseOnMain,
-                status: ChangeStatus::Running,
-                current_stage: Some("test_review".into()),
-                review_cycle_count: 0,
-                created_at_ms: now,
-                updated_at_ms: now,
-                merged_at_ms: None,
-            })
-            .unwrap();
-        store
-            .upsert_stage_attempt(&make_attempt(
-                &rev_att_id,
-                &run_id,
-                Some(&ch_id),
-                "test_review",
-                StageKind::Harness,
-                SemanticBoardColumn::Verify,
-                1,
-                Some("adversarial-reviewer"),
-                StageAttemptStatus::Succeeded,
-                Some(StageVerdict::Pass),
-                Some("pass"),
-                None,
-                None,
-                now,
-                Some(now + 50),
-            ))
-            .unwrap();
-    }
-
-    let llm_blocker = ArchCheckReport {
-        verdict: ArchCheckVerdict::Fail,
-        violations: vec![ArchViolation {
-            severity: ArchViolationSeverity::HardBlocker,
-            origin: ArchViolationOrigin::LlmInferred,
-            rule_ref: "llm-layer-leak".into(),
-            repo: "app".into(),
-            file: "src/boundary.rs".into(),
-            summary: "Direct DB call from pure layer".into(),
-            suggested_fix: "Route DB access through repository trait".into(),
-        }],
-    };
-
-    let outcome = state
-        .engine
-        .advance_after_stage_completion(
-            &state.store,
-            &run_id,
-            &rev_att_id,
-            Some(llm_blocker),
-            None,
-            None,
+                path: repo_dir.to_string_lossy().into_owned(),
+                branch: "factory/arch-1".into(),
+                base_ref: "main".into(),
+            }],
         )
-        .await
-        .expect("strict arch blocking should backtrack cleanly");
-
-    let next_att = outcome
-        .launched_attempt
-        .expect("should launch backtrack implement attempt");
-    assert_eq!(next_att.stage_id, "implement");
-    assert_eq!(
-        next_att.transition_reason.as_deref(),
-        Some("backtrack_implement"),
-        "must record effective backtrack_implement reason, NOT original pass"
-    );
-
-    let store = state.store.lock().unwrap();
-    let ch = store
-        .list_changes(Some(&run_id), None)
-        .unwrap()
-        .into_iter()
-        .find(|c| c.id == ch_id)
         .unwrap();
-    assert_eq!(
-        ch.review_cycle_count, 1,
-        "strict arch backtrack to implement must increment review_cycle_count"
-    );
 
-    let _ = std::fs::remove_dir_all(&tmp);
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .upsert_project(&Project {
+                    id: project_id.clone(),
+                    name: "Arch".into(),
+                    slug: "arch".into(),
+                    workflow_id: "d1-arch-v2".into(),
+                    memory_root: tmp.join("mem").to_string_lossy().into_owned(),
+                    trust_project_pi: false,
+                    trust_project_workflows: false,
+                    strict_arch_blocking: true,
+                    default_harness_id: None,
+                    created_at_ms: now,
+                    workflow_param_defaults: BTreeMap::new(),
+                })
+                .unwrap();
+            store
+                .upsert_repository(&Repository {
+                    id: repo_id.clone(),
+                    project_id: project_id.clone(),
+                    slug: "app".into(),
+                    git_url: None,
+                    rel_path: None,
+                    local_path: repo_dir.to_string_lossy().into_owned(),
+                    default_branch: "main".into(),
+                    arch_role: "service".into(),
+                    in_repo_memory_paths: vec![],
+                    approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                    delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                })
+                .unwrap();
+            store
+                .upsert_requirement(&Requirement {
+                    id: req_id.clone(),
+                    project_id: project_id.clone(),
+                    slug: "arch-story".into(),
+                    title: "Arch Story".into(),
+                    description: "Test strict_arch_blocking backtrack".into(),
+                    target_repo_ids: vec![repo_id.clone()],
+                    workflow_family: "d1-arch".into(),
+                    status: RequirementStatus::Active,
+                    external_ref: None,
+                    work_kind: RequirementWorkKind::Feature,
+                    priority: RequirementPriority::Normal,
+                    labels: vec![],
+                    preferred_workflow_id: Some("d1-arch-v2".into()),
+                    preferred_workflow_params: BTreeMap::new(),
+                    preferred_harness_id: None,
+                    external_metadata_json: None,
+                    created_at_ms: now,
+                })
+                .unwrap();
+            store
+                .upsert_run(&Run {
+                    id: run_id.clone(),
+                    requirement_id: req_id.clone(),
+                    workflow_id: "d1-arch-v2".into(),
+                    workflow_yaml: wf_yaml,
+                    workflow_params: BTreeMap::new(),
+                    pinned_delivery_modes: BTreeMap::from([(
+                        repo_id.clone(),
+                        DeliveryMode::LocalBranch,
+                    )]),
+                    auto_merge_when_green: false,
+                    harness_id: "pi-plain".into(),
+                    node_id: NodeId::local(),
+                    node_group_id: None,
+                    status: RunStatus::Running,
+                    current_stage: "test_review".into(),
+                    intervention_reason: None,
+                    workspace: ws.clone(),
+                    workspace_materialized: true,
+                    pr_set: Vec::new(),
+                    archived_at_ms: None,
+                    parent_run_id: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                })
+                .unwrap();
+            store
+                .upsert_plan(&Plan {
+                    id: plan_id.clone(),
+                    run_id: run_id.clone(),
+                    version: 1,
+                    implicit: false,
+                    status: PlanStatus::Active,
+                    summary: "1 change".into(),
+                    plan_yaml: "plan_version: 1\nsummary: one\nchanges: []\n".into(),
+                    delivery_override_json: None,
+                    created_at_ms: now,
+                    approved_at_ms: Some(now),
+                })
+                .unwrap();
+            store
+                .upsert_change(&Change {
+                    id: ch_id.clone(),
+                    run_id: run_id.clone(),
+                    plan_id: plan_id.clone(),
+                    slug: "ch-1".into(),
+                    title: "Change 1".into(),
+                    target_repos: vec![repo_id.clone()],
+                    depends_on: vec![],
+                    acceptance_criteria: vec![],
+                    workspace: ws,
+                    branch_strategy: BranchStrategy::RebaseOnMain,
+                    status: ChangeStatus::Running,
+                    current_stage: Some("test_review".into()),
+                    review_cycle_count: 0,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    merged_at_ms: None,
+                })
+                .unwrap();
+            store
+                .upsert_stage_attempt(&make_attempt(
+                    &rev_att_id,
+                    &run_id,
+                    Some(&ch_id),
+                    "test_review",
+                    StageKind::Harness,
+                    SemanticBoardColumn::Verify,
+                    1,
+                    Some("adversarial-reviewer"),
+                    StageAttemptStatus::Succeeded,
+                    Some(StageVerdict::Pass),
+                    Some("pass"),
+                    None,
+                    None,
+                    now,
+                    Some(now + 50),
+                ))
+                .unwrap();
+        }
+
+        let llm_blocker = ArchCheckReport {
+            verdict: ArchCheckVerdict::Fail,
+            violations: vec![ArchViolation {
+                severity: ArchViolationSeverity::HardBlocker,
+                origin: ArchViolationOrigin::LlmInferred,
+                rule_ref: "llm-layer-leak".into(),
+                repo: "app".into(),
+                file: "src/boundary.rs".into(),
+                summary: "Direct DB call from pure layer".into(),
+                suggested_fix: "Route DB access through repository trait".into(),
+            }],
+        };
+
+        let outcome = state
+            .engine
+            .advance_after_stage_completion(
+                &state.store,
+                &run_id,
+                &rev_att_id,
+                Some(llm_blocker),
+                None,
+                None,
+            )
+            .await
+            .expect("strict arch blocking should backtrack cleanly");
+
+        let next_att = outcome
+            .launched_attempt
+            .expect("should launch backtrack implement attempt");
+        assert_eq!(next_att.stage_id, "implement");
+        assert_eq!(
+            next_att.transition_reason.as_deref(),
+            Some(transition_key),
+            "must record effective `{transition_key}` reason, NOT original pass"
+        );
+
+        let store = state.store.lock().unwrap();
+        let ch = store
+            .list_changes(Some(&run_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch_id)
+            .unwrap();
+        assert_eq!(
+            ch.review_cycle_count, 1,
+            "strict arch backtrack ({transition_key}) to implement must increment review_cycle_count"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 #[test]

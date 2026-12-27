@@ -738,8 +738,15 @@ pub(crate) async fn read_verified_completion_artifacts(
         let expected_rel = format!("artifacts/{filename}");
         if let Some(rec) = attempt_artifacts
             .iter()
-            .find(|a| a.rel_path == expected_rel)
+            .rev()
+            .find(|a| a.rel_path == expected_rel || a.name == filename)
         {
+            if rec.rel_path != expected_rel {
+                return Err(CompletionArtifactError::IntegrityOrIo(format!(
+                    "artifact `{filename}` registered with non-canonical rel_path `{}` (expected `{expected_rel}`)",
+                    rec.rel_path
+                )));
+            }
             let (bytes, _) = state
                 .read_verified_artifact(rec, max_bytes, true)
                 .await

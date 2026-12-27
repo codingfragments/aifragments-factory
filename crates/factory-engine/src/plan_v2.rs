@@ -1104,6 +1104,33 @@ pub fn supersede_active_plan_with_optional_draft(
     max_plan_revisions: u32,
     now_ms: i64,
 ) -> EngineResult<ReplanOutcome> {
+    supersede_active_plan_with_optional_draft_and_outputs(
+        store,
+        run_id,
+        new_plan_yaml,
+        existing_draft_id,
+        workflow_branch_strategy,
+        max_plan_revisions,
+        None,
+        &[],
+        &[],
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn supersede_active_plan_with_optional_draft_and_outputs(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    new_plan_yaml: &str,
+    existing_draft_id: Option<&str>,
+    workflow_branch_strategy: BranchStrategy,
+    max_plan_revisions: u32,
+    consume_parent_attempt_id: Option<&str>,
+    artifacts: &[ArtifactRecord],
+    proposals: &[MemoryProposal],
+    now_ms: i64,
+) -> EngineResult<ReplanOutcome> {
     let parsed = parse_and_validate_plan_yaml(new_plan_yaml)?;
     let s = store
         .lock()
@@ -1274,13 +1301,16 @@ pub fn supersede_active_plan_with_optional_draft(
         }
     }
 
-    let superseded_change_ids = s.supersede_plan_atomic(
+    let superseded_change_ids = s.supersede_plan_atomic_with_outputs(
         run_id,
         &active_plan.id,
         &new_plan,
         &carried_merged_changes,
         &new_changes,
         max_plan_revisions,
+        consume_parent_attempt_id,
+        artifacts,
+        proposals,
         now_ms,
     )?;
 

@@ -1143,11 +1143,7 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       };
     };
     const isErrorTurn = e.outcome === "error" || e.message?.stopReason === "error";
-    const isAbortedTurn =
-      e.outcome === "aborted" ||
-      e.outcome === "cancelled" ||
-      e.message?.stopReason === "aborted" ||
-      e.message?.stopReason === "cancelled";
+    const isAbortedTurn = e.outcome === "aborted" || e.message?.stopReason === "aborted";
     const usage = e.message?.usage;
     const inputTokens = usage?.input ?? 0;
     const outputTokens = usage?.output ?? 0;

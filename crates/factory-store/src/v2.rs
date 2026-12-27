@@ -21,6 +21,7 @@ pub(crate) fn is_remediation_implement_attempt(att: &StageAttempt) -> bool {
     matches!(
         norm,
         "backtrack_implement"
+            | "fail"
             | "human:revise"
             | "review_comment"
             | "changes_requested"
@@ -3610,7 +3611,38 @@ impl FactoryStore {
         max_plan_revisions: u32,
         now_ms: i64,
     ) -> StoreResult<Vec<String>> {
+        self.supersede_plan_atomic_with_outputs(
+            run_id,
+            old_plan_id,
+            new_plan,
+            carried_merged_changes,
+            new_changes,
+            max_plan_revisions,
+            None,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn supersede_plan_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        old_plan_id: &str,
+        new_plan: &Plan,
+        carried_merged_changes: &[Change],
+        new_changes: &[Change],
+        max_plan_revisions: u32,
+        consume_parent_attempt_id: Option<&str>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<Vec<String>> {
         self.with_write_tx(|tx| {
+            if let Some(pid) = consume_parent_attempt_id {
+                crate::verify_consumable_parent_attempt(tx, run_id, pid)?;
+            }
             let active = self
                 .get_active_plan(run_id)?
                 .ok_or_else(|| StoreError::NotFound {
@@ -3628,6 +3660,18 @@ impl FactoryStore {
                     "plan revision cap ({max_plan_revisions}) exceeded for run `{run_id}` (active={}, new={})",
                     active.version, new_plan.version
                 )));
+            }
+            if let Some(pid) = consume_parent_attempt_id {
+                tx.execute(
+                    "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
+                    params![now_ms, pid, run_id],
+                )?;
+            }
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
             }
 
             let existing_changes = self.list_changes(Some(run_id), Some(&active.id))?;
@@ -4180,6 +4224,38 @@ impl FactoryStore {
         next_conflict_gate: Option<&GateRecord>,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.commit_pr_result_ingestion_atomic_with_outputs(
+            run_id,
+            change_id,
+            prs_to_upsert,
+            entries_to_upsert,
+            keys_to_delete,
+            mark_children_pending_for_repos,
+            consume_attempt_for_next_conflict,
+            next_conflict_attempt,
+            next_conflict_gate,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_pr_result_ingestion_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        prs_to_upsert: &[ChangeRepoPr],
+        entries_to_upsert: &[TaskMemoryEntry],
+        keys_to_delete: &[(Option<String>, String)],
+        mark_children_pending_for_repos: &[String],
+        consume_attempt_for_next_conflict: Option<&str>,
+        next_conflict_attempt: Option<&StageAttempt>,
+        next_conflict_gate: Option<&GateRecord>,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             for pr in prs_to_upsert {
                 self.upsert_change_repo_pr(pr)?;
@@ -4227,6 +4303,12 @@ impl FactoryStore {
             if let Some(att) = next_conflict_attempt {
                 if let Some(parent_id) = consume_attempt_for_next_conflict {
                     crate::verify_consumable_parent_attempt(tx, run_id, parent_id)?;
+                    for art in artifacts {
+                        self.upsert_artifact(art)?;
+                    }
+                    for prop in proposals {
+                        self.register_memory_proposal_idempotent(prop)?;
+                    }
                     tx.execute(
                         "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
                         params![now_ms, parent_id, run_id],
