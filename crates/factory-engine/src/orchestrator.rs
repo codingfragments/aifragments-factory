@@ -2916,14 +2916,16 @@ impl FactoryEngine {
         }
 
         // P0 #1 & #2 & #6 & P1 #5: Ingest verified stage artifacts (`plan.yaml`, `pr-result.json`,
-        // and `conflict_resolve` -> `resolved.diff`) AFTER preparing check/proposal outputs.
-        // Never advance to a serialized conflict resolver when a blocking cross-arch report must
-        // backtrack or escalate first!
+        // and `conflict_resolve` -> `resolved.diff`) ONLY when the stage is NOT blocked by a
+        // cross-arch hard blocker (preserving conflict-clear obligations & Plan state until a
+        // non-blocking pass remediates and republishes cleanly!).
         let arch_blocks = evaluated_v2_arch
             .as_ref()
             .is_some_and(|r| r.should_auto_backtrack(project.strict_arch_blocking));
-        let (ingested_draft_plan, next_serialized_conflict) = self
-            .ingest_v2_stage_artifacts(
+        let (ingested_draft_plan, next_serialized_conflict) = if arch_blocks {
+            (None, None)
+        } else {
+            self.ingest_v2_stage_artifacts(
                 store,
                 project,
                 run,
@@ -2931,10 +2933,10 @@ impl FactoryEngine {
                 completed_attempt,
                 &evaluated_artifacts,
                 &parsed_proposals,
-                arch_blocks,
                 now_ms,
             )
-            .await?;
+            .await?
+        };
         let mut outcome = self
             .advance_after_stage_completion_v2_transition(
                 store,
@@ -10309,7 +10311,7 @@ impl FactoryEngine {
                     match outer_stage.kind {
                         StageKind::Harness => {
                             let att_id = format!("att-{}", Uuid::new_v4().simple());
-                            s.upsert_stage_attempt(&StageAttempt {
+                            let outer_att = StageAttempt {
                                 id: att_id.clone(),
                                 run_id: run_id.to_string(),
                                 change_id: None,
@@ -10334,25 +10336,29 @@ impl FactoryEngine {
                                 intervention_reason: None,
                                 started_at_ms: now_ms,
                                 ended_at_ms: None,
-                            })?;
-                            if let Some((gate_stage, decision, note_text)) = operator_steering
-                                && let Some(((_, ref req), ref run_rec)) = ctx_opt
-                            {
-                                let base = build_v2_stage_prompt(
-                                    req,
-                                    outer_stage,
-                                    Some("all_changes_merged"),
-                                    &run_rec.workspace,
-                                );
-                                let enriched = append_operator_gate_guidance(
-                                    base, gate_stage, decision, note_text,
-                                );
-                                s.set_attempt_recovery_prompt(&att_id, &enriched)?;
-                            }
-                            s.update_run_status(
+                            };
+                            let steering_prompt: Option<String> =
+                                match (operator_steering, &ctx_opt) {
+                                    (
+                                        Some((gate_stage, decision, note_text)),
+                                        Some(((_, req), run_rec)),
+                                    ) => {
+                                        let base = build_v2_stage_prompt(
+                                            req,
+                                            outer_stage,
+                                            Some("all_changes_merged"),
+                                            &run_rec.workspace,
+                                        );
+                                        Some(append_operator_gate_guidance(
+                                            base, gate_stage, decision, note_text,
+                                        ))
+                                    }
+                                    _ => None,
+                                };
+                            s.queue_outer_harness_attempt_atomic(
                                 run_id,
-                                RunStatus::Running,
-                                Some(&outer_stage.id),
+                                &outer_att,
+                                steering_prompt.as_deref(),
                                 now_ms,
                             )?;
                             Ok(Some(att_id))
@@ -11161,7 +11167,6 @@ impl FactoryEngine {
         completed_attempt: &StageAttempt,
         evaluated_artifacts: &[ArtifactRecord],
         parsed_proposals: &[MemoryProposal],
-        suppress_serialized_conflict_advance: bool,
         now_ms: i64,
     ) -> EngineResult<(
         Option<(String, String)>,
@@ -11860,10 +11865,6 @@ impl FactoryEngine {
                     }
                 }
 
-                if suppress_serialized_conflict_advance {
-                    next_c_att = None;
-                    next_c_gate = None;
-                }
                 s.commit_pr_result_ingestion_atomic_with_outputs(
                     &run.id,
                     cid,
@@ -13482,8 +13483,7 @@ impl FactoryEngine {
                     "artifact `{filename}` exceeded {MAX_CHECK_ARTIFACT_BYTES}-byte bound"
                 )));
             }
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.is_empty() {
                 if let Some(rec) = rec_opt {
                     let actual = sha256_hex(raw.as_bytes());
                     if actual != rec.sha256 {
@@ -13507,7 +13507,11 @@ impl FactoryEngine {
                     rec.sha256
                 )));
             }
-            return Ok(Some(raw.to_string()));
+            return Ok(if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw.to_string())
+            });
         }
         let artifacts_dir = self
             .work_root

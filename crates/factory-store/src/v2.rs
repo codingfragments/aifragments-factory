@@ -3881,6 +3881,34 @@ impl FactoryStore {
         })
     }
 
+    /// Atomically insert an outer `all_merged` Harness attempt, persist its optional steering
+    /// prompt in `recovery_context_json`, and update `runs` in ONE `BEGIN IMMEDIATE` transaction
+    /// (Phase D1 #6).
+    pub fn queue_outer_harness_attempt_atomic(
+        &self,
+        run_id: &str,
+        attempt: &StageAttempt,
+        recovery_prompt: Option<&str>,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        let rec_json = recovery_prompt.map(|p| serde_json::json!({ "prompt": p }).to_string());
+        self.with_write_tx(|tx| {
+            self.upsert_stage_attempt(attempt)?;
+            if let Some(ref payload) = rec_json {
+                tx.execute(
+                    "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2 AND run_id = ?3",
+                    params![payload, attempt.id, run_id],
+                )?;
+            }
+            let running_s = encode_enum(&RunStatus::Running)?;
+            tx.execute(
+                "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                params![running_s, attempt.stage_id, now_ms, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Atomically persist a restack checkpoint (`RebasedPendingPush`) AND its pinned target base
     /// `(base_branch, base_sha)` inside ONE `BEGIN IMMEDIATE` transaction (Track 2C Pass 2 P0 #3:
     /// zero crash gap between PR row and target-base metadata!).

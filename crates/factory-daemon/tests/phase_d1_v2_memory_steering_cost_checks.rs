@@ -696,7 +696,8 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
         .join("artifacts");
     std::fs::create_dir_all(&stage_art_dir).unwrap();
 
-    // Case 0a & 0b: Unregistered non-empty `memory-proposals.json` (supplied OR on-disk) is REJECTED!
+    // Case 0a, 0b & 0c: Unregistered non-empty (and whitespace-only!) `memory-proposals.json`
+    // (supplied OR on-disk) is REJECTED!
     let err = state
         .engine
         .advance_after_stage_completion(
@@ -709,6 +710,20 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
         )
         .await
         .expect_err("unregistered supplied memory-proposals.json must fail");
+    assert!(err.to_string().contains("unregistered artifact"), "{err}");
+
+    let err = state
+        .engine
+        .advance_after_stage_completion(
+            &state.store,
+            &run_id,
+            &review_att_id,
+            None,
+            None,
+            Some(" \n"),
+        )
+        .await
+        .expect_err("unregistered whitespace-only supplied memory-proposals.json must fail");
     assert!(err.to_string().contains("unregistered artifact"), "{err}");
 
     std::fs::write(stage_art_dir.join("memory-proposals.json"), "[]").unwrap();
