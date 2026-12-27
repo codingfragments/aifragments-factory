@@ -113,7 +113,7 @@ Multi-Change Plans configure delivery per **Workflow** (`delivery.branch_strateg
   - Deterministic `DeclaredRule` + `HardBlocker` violations auto-backtrack by default.
   - `LlmInferred` findings surface as actionable `Advisory` cards unless `project.strict_arch_blocking` is enabled.
 - **Living Documentation:** Keeps code-local docs and `in_repo_memory_paths` updated inside each Change's own PR, while cross-cutting narrative docs and Factory Memory Repo distillation run in the closing `doc` stage (`docs-curator`) after all Changes merge.
-- *(Current v0.1.0 wiring note: Automatic Cross-Arch, Living-Docs, and `memory-proposals.json` ingestion runs on the legacy M1a 6-stage engine path; live Workflow v2 stage completion stores `strict_arch_blocking` on projects and displays emitted artifacts in the DAG inspector, with automatic v2 check-runner wiring tracked as an immediate follow-up.)*
+- **Automatic Workflow v2 Check-Runner & Memory Proposal Ingestion:** Workflow v2 stages declaring `checks: [cross-arch, living-docs]` automatically evaluate repository diffs on pass, emit `engine-arch-check.json` and `docs-check.json` atomically with stage transitions, and honor `project.strict_arch_blocking` (auto-backtracking via `backtrack_implement` / `fail` on hard blockers or inferred blockers when strict mode is enabled). Stages declaring `memory-proposals.json` or `memory.propose_promotions` automatically verify SHA-256 digests and ingest allowed durable-layer proposals atomically into SQLite for human review in **Hub → Memory → Proposals**.
 
 ---
 

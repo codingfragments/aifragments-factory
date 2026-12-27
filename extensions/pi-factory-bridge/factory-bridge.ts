@@ -1143,21 +1143,33 @@ export default function factoryBridgeExtension(pi: ExtensionAPI): void {
       };
     };
     const isErrorTurn = e.outcome === "error" || e.message?.stopReason === "error";
+    const isAbortedTurn =
+      e.outcome === "aborted" ||
+      e.outcome === "cancelled" ||
+      e.message?.stopReason === "aborted" ||
+      e.message?.stopReason === "cancelled";
     const usage = e.message?.usage;
     const inputTokens = usage?.input ?? 0;
     const outputTokens = usage?.output ?? 0;
     const cacheReadTokens = usage?.cacheRead ?? 0;
+    const reportedCost: number | null =
+      typeof usage?.cost?.total === "number" ? usage.cost.total : null;
+    const hasPositiveReportedCost = reportedCost !== null && reportedCost > 0;
 
     // Phase D1 #29: Skip emitting synthetic trailing 0-token aborted turn after `factory_complete_stage`
-    // has already completed cleanly so telemetry turn counts stay accurate!
+    // has already completed cleanly (never dropping non-aborted turns or turns with positive cost!).
     const hasBillableUsage =
       usage !== undefined && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0);
-    if (state.stageCompleted && !hasBillableUsage && !isErrorTurn) {
+    if (
+      state.stageCompleted &&
+      isAbortedTurn &&
+      !hasBillableUsage &&
+      !hasPositiveReportedCost &&
+      !isErrorTurn
+    ) {
       return;
     }
 
-    const reportedCost: number | null =
-      typeof usage?.cost?.total === "number" ? usage.cost.total : null;
     let turnCost: number | null = reportedCost;
 
     // P1-9 & Phase D1 #26: Apply fallback pricing whenever billable usage is present and the

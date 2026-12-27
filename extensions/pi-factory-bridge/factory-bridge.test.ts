@@ -1175,7 +1175,7 @@ describe("factory-bridge runtime invariants", () => {
       },
     });
 
-    // Complete stage, then fire synthetic 0-token trailing turn_end (should be suppressed!)
+    // Complete stage, then fire synthetic 0-token aborted turn_end (should be suppressed!)
     await h.tools
       .get("factory_complete_stage")!
       .execute("c-done", { verdict: "pass", summary: "done" }, undefined, undefined, h.ctx);
@@ -1184,6 +1184,18 @@ describe("factory-bridge runtime invariants", () => {
       outcome: "aborted",
       message: { usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0 } } },
     });
+    // Non-aborted 0-token turn post-completion MUST still be emitted!
+    await h.fire("turn_end", {
+      turnIndex: 3,
+      outcome: "success",
+      message: { usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0 } } },
+    });
+    // Aborted turn with positive reported cost MUST still be emitted!
+    await h.fire("turn_end", {
+      turnIndex: 4,
+      outcome: "aborted",
+      message: { usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0.12 } } },
+    });
 
     const events = fs
       .readFileSync(path.join(stageDir, "events.jsonl"), "utf8")
@@ -1191,9 +1203,12 @@ describe("factory-bridge runtime invariants", () => {
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     const turnEnds = events.filter((e) => e.kind === "turn_ended");
-    expect(turnEnds).toHaveLength(1);
+    expect(turnEnds).toHaveLength(3);
     // 0.1M * 15 + 0.01M * 75 + 1.0M * 1.5 = 1.5 + 0.75 + 1.5 = 3.75 USD
     expect(turnEnds[0].cost_usd).toBeCloseTo(3.75, 5);
+    expect(turnEnds[1].turn_index).toBe(3);
+    expect(turnEnds[2].turn_index).toBe(4);
+    expect(turnEnds[2].cost_usd).toBeCloseTo(0.12, 5);
     await h.fire("session_shutdown", {});
   });
 });

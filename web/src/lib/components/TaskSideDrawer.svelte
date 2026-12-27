@@ -933,12 +933,12 @@
 								</div>
 								<label class="block">
 									<span class="sr-only">Operator note for {gate.request.stage_id}</span>
-									<input
-										type="text"
+									<textarea
+										rows="2"
 										bind:value={humanNote[gate.id]}
-										placeholder="Optional operator note…"
-										class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-ctp-text"
-									/>
+										placeholder="Optional steering instructions passed to the next stage…"
+										class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 text-[11px] text-ctp-text placeholder:text-ctp-overlay0"
+									></textarea>
 								</label>
 								<div class="flex flex-wrap gap-1.5">
 									{#each gate.request.transitions as tr (tr)}

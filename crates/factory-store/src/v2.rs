@@ -2157,6 +2157,32 @@ impl FactoryStore {
         complete_flat_singleton: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.complete_change_local_delivery_atomic_with_outputs(
+            run_id,
+            change_id,
+            parent_attempt_id,
+            consuming_gate_id,
+            pr_records,
+            complete_flat_singleton,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_change_local_delivery_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        change_id: &str,
+        parent_attempt_id: Option<&str>,
+        consuming_gate_id: Option<&str>,
+        pr_records: &[ChangeRepoPr],
+        complete_flat_singleton: bool,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             // 1. Verify Run is advanceable & NOT PausedForTakeover!
             let (run_status_s, req_id): (String, String) = tx
@@ -2274,7 +2300,15 @@ impl FactoryStore {
                 )?;
             }
 
-            // 4. Upsert all locally delivered repo records & mark Change::Merged!
+            // 4. Persist evaluated stage artifacts & memory proposals atomically alongside delivery!
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
+
+            // 5. Upsert all locally delivered repo records & mark Change::Merged!
             for pr in pr_records {
                 self.upsert_change_repo_pr(pr)?;
             }
@@ -2332,8 +2366,38 @@ impl FactoryStore {
         record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.transition_completed_attempt_to_human_gate_atomic_with_outputs(
+            run_id,
+            parent_attempt_id,
+            next_attempt,
+            gate,
+            record_schedule_loop_intent,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_human_gate_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        next_attempt: &StageAttempt,
+        gate: &GateRecord,
+        record_schedule_loop_intent: bool,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
             tx.execute(
                 "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, parent_attempt_id, run_id],
@@ -2390,8 +2454,38 @@ impl FactoryStore {
         record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.transition_completed_attempt_to_external_wait_atomic_with_outputs(
+            run_id,
+            parent_attempt_id,
+            next_attempt,
+            wait,
+            record_schedule_loop_intent,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_external_wait_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        next_attempt: &StageAttempt,
+        wait: &ExternalWait,
+        record_schedule_loop_intent: bool,
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
             tx.execute(
                 "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, parent_attempt_id, run_id],
@@ -2448,8 +2542,38 @@ impl FactoryStore {
         initial_attempts: &[StageAttempt],
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.transition_completed_attempt_to_change_loop_atomic_with_outputs(
+            run_id,
+            parent_attempt_id,
+            plan_to_activate,
+            changes_to_upsert,
+            initial_attempts,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_completed_attempt_to_change_loop_atomic_with_outputs(
+        &self,
+        run_id: &str,
+        parent_attempt_id: &str,
+        plan_to_activate: Option<&Plan>,
+        changes_to_upsert: &[Change],
+        initial_attempts: &[StageAttempt],
+        artifacts: &[ArtifactRecord],
+        proposals: &[MemoryProposal],
+        now_ms: i64,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             crate::verify_consumable_parent_attempt(tx, run_id, parent_attempt_id)?;
+            for art in artifacts {
+                self.upsert_artifact(art)?;
+            }
+            for prop in proposals {
+                self.register_memory_proposal_idempotent(prop)?;
+            }
             tx.execute(
                 "UPDATE stage_attempts SET consumed_at_ms = ?1 WHERE id = ?2 AND run_id = ?3",
                 params![now_ms, parent_attempt_id, run_id],
@@ -2581,6 +2705,45 @@ impl FactoryStore {
             max_plan_revisions,
             fanout_changes,
             fanout_attempts,
+            &[],
+            false,
+            now_ms,
+        )
+    }
+
+    /// Atomically consume a resolved `HumanStageDecision` gate, create successor/fanout attempts,
+    /// AND persist per-attempt steering prompts in `recovery_context_json` in the SAME SQLite
+    /// transaction (Phase D1 #6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_human_stage_decision_and_transition_with_prompts_atomic(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        next_attempt: Option<&StageAttempt>,
+        next_human_gate: Option<&GateRecord>,
+        next_wait: Option<&ExternalWait>,
+        terminal_run_status: Option<RunStatus>,
+        updated_plan_yaml: Option<&str>,
+        plan_to_activate: Option<&Plan>,
+        max_plan_revisions: Option<u32>,
+        fanout_changes: &[Change],
+        fanout_attempts: &[StageAttempt],
+        recovery_prompts: &[(String, String)],
+        now_ms: i64,
+    ) -> StoreResult<(String, String)> {
+        self.consume_human_stage_decision_and_transition_atomic_inner(
+            run_id,
+            gate_id,
+            next_attempt,
+            next_human_gate,
+            next_wait,
+            terminal_run_status,
+            updated_plan_yaml,
+            plan_to_activate,
+            max_plan_revisions,
+            fanout_changes,
+            fanout_attempts,
+            recovery_prompts,
             false,
             now_ms,
         )
@@ -2611,6 +2774,7 @@ impl FactoryStore {
             None,
             &[],
             &[],
+            &[],
             record_schedule_loop_intent,
             now_ms,
         )
@@ -2630,6 +2794,7 @@ impl FactoryStore {
         max_plan_revisions: Option<u32>,
         fanout_changes: &[Change],
         fanout_attempts: &[StageAttempt],
+        recovery_prompts: &[(String, String)],
         record_schedule_loop_intent: bool,
         now_ms: i64,
     ) -> StoreResult<(String, String)> {
@@ -2946,6 +3111,13 @@ impl FactoryStore {
                 for att in fanout_attempts {
                     self.upsert_stage_attempt(att)?;
                 }
+                for (att_id, prompt_text) in recovery_prompts {
+                    let payload = serde_json::json!({ "prompt": prompt_text }).to_string();
+                    tx.execute(
+                        "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2 AND run_id = ?3",
+                        params![payload, att_id, run_id],
+                    )?;
+                }
                 let changes = self.list_changes(Some(run_id), None)?;
                 let agg = encode_enum(&aggregate_run_status_from_changes(&changes))?;
                 let first_stage = fanout_attempts
@@ -2958,6 +3130,13 @@ impl FactoryStore {
                 )?;
             } else if let Some(next_att) = next_attempt {
                 self.upsert_stage_attempt(next_att)?;
+                for (att_id, prompt_text) in recovery_prompts {
+                    let payload = serde_json::json!({ "prompt": prompt_text }).to_string();
+                    tx.execute(
+                        "UPDATE stage_attempts SET recovery_context_json = ?1 WHERE id = ?2 AND run_id = ?3",
+                        params![payload, att_id, run_id],
+                    )?;
+                }
                 if let Some(ng) = next_human_gate {
                     let _ = self.register_gate_request(ng)?;
                 }
