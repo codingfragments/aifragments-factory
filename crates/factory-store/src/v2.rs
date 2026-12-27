@@ -3900,11 +3900,7 @@ impl FactoryStore {
                     params![payload, attempt.id, run_id],
                 )?;
             }
-            let running_s = encode_enum(&RunStatus::Running)?;
-            tx.execute(
-                "UPDATE runs SET status = ?1, current_stage = ?2, updated_at_ms = ?3 WHERE id = ?4",
-                params![running_s, attempt.stage_id, now_ms, run_id],
-            )?;
+            self.update_run_status(run_id, RunStatus::Running, Some(&attempt.stage_id), now_ms)?;
             Ok(())
         })
     }

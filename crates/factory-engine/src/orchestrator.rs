@@ -3004,9 +3004,14 @@ impl FactoryEngine {
             });
         }
 
+        let arch_blocks = evaluated_v2_arch
+            .is_some_and(|r| r.should_auto_backtrack(project.strict_arch_blocking));
+
         // P0 #1 & P0 #4: Track verified conflict-resolution milestones (`merge_verify` & `test_review`)
-        // strictly using the immutable repo identity bound to this attempt chain!
-        if completed_attempt.verdict == Some(StageVerdict::Pass)
+        // strictly using the immutable repo identity bound to this attempt chain — NEVER on an
+        // architecture-blocked completion!
+        if !arch_blocks
+            && completed_attempt.verdict == Some(StageVerdict::Pass)
             && let Some(ref cid) = completed_attempt.change_id
         {
             self.record_conflict_verification_progress(
@@ -3072,8 +3077,10 @@ impl FactoryEngine {
 
         // P1 #3: When a revised `implement` completes inside an active conflict chain (after
         // `test_review -> backtrack_implement` or `pr_signoff -> revise`), route the newly
-        // materialized commit back through `merge_verify` before allowing signoff & publication!
-        if completed_attempt.stage_id == "implement"
+        // materialized commit back through `merge_verify` before allowing signoff & publication —
+        // NEVER overriding an architecture-blocked backtrack!
+        if !arch_blocks
+            && completed_attempt.stage_id == "implement"
             && completed_attempt.verdict == Some(StageVerdict::Pass)
             && matches!(target, V2TransitionTarget::Stage(ref s) if s != "merge_verify")
             && let Some(ref cid) = completed_attempt.change_id
