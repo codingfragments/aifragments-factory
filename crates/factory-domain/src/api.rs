@@ -1268,3 +1268,70 @@ pub struct UpdateRunAutoMergeResponse {
     pub run: Run,
     pub message: String,
 }
+
+// ---- Phase D3 (#21, #22, #23): Project README Reader & Non-Destructive "Test This" Scratch Worktrees ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectReadmeEntry {
+    pub repo_id: String,
+    pub repo_slug: String,
+    pub filename: String,
+    pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectReadmeResponse {
+    pub project_id: String,
+    pub project_name: String,
+    pub readmes: Vec<ProjectReadmeEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TestThisRequest {
+    /// Optional repository ID to scope the scratch worktree (defaults to all project repos or the Run's repos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo_id: Option<String>,
+    /// Optional git ref or commit SHA to check out detached (defaults to merged commit for `run_id` or repository `default_branch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_ref: Option<String>,
+    /// Optional completed Run ID whose merged commit / target repos should be checked out (`Test Locally` on Done Stories — #21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    /// Spawn a Rex terminal pane inside the created scratch worktree when Rex is available (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub launch_rex: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TestThisWorktreeEntry {
+    pub repo_id: String,
+    pub repo_slug: String,
+    pub git_ref: String,
+    pub scratch_path: String,
+    pub fish_cd_cmd: String,
+    pub cleanup_cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mux_handle: Option<MuxHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manual_focus_command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TestThisResponse {
+    pub ok: bool,
+    pub project_id: String,
+    pub entries: Vec<TestThisWorktreeEntry>,
+}

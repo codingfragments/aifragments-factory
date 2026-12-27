@@ -7,7 +7,10 @@
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
+	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { stringify as stringifyYaml } from 'yaml';
+	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import { resolveModelsForPersonaOnHarness } from '$lib/harnesses';
 	import type {
 		MemoryAwarenessEvent,
@@ -241,6 +244,20 @@
 	// ---- Workflow Catalog table + native modal <dialog> side-panel / full-screen drawer state ----
 	let inspectedWorkflowId = $state<string | null>(null);
 	let workflowDetailFullscreen = $state(false);
+	let hubYamlModal = $state<{ title: string; subtitle: string; data: ParsedStructuredData } | null>(
+		null
+	);
+
+	function openWorkflowYamlInspector(wf: NonNullable<typeof inspectedWorkflow>) {
+		const raw = stringifyYaml(wf);
+		const parsed = parseStructuredData(raw, 'yaml');
+		if (!parsed) return;
+		hubYamlModal = {
+			title: `${wf.id}.yaml`,
+			subtitle: `Workflow v${wf.version} · ${wf.workflow_family}`,
+			data: parsed
+		};
+	}
 	let workflowFilter = $state<WorkflowUseCaseFilter>('all');
 	let workflowSearch = $state('');
 	let workflowPageSize = $state<WorkflowPageSize>('all');
@@ -1114,6 +1131,13 @@
 								</span>
 							</div>
 							<div class="flex items-center gap-2 text-xs">
+								<button
+									type="button"
+									onclick={() => openWorkflowYamlInspector(inspectedWorkflow)}
+									class="rounded-md border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2.5 py-1 font-mono text-[11px] font-medium text-ctp-lavender cursor-pointer"
+								>
+									Inspect YAML ⤢
+								</button>
 								<button
 									type="button"
 									onclick={() => (workflowDetailFullscreen = !workflowDetailFullscreen)}
@@ -2452,6 +2476,14 @@
 	open={nodeTestModalOpen}
 	initialNodeId={nodeTestModalNodeId}
 	onClose={() => (nodeTestModalOpen = false)}
+/>
+
+<StructuredDataPopupModal
+	open={hubYamlModal !== null}
+	title={hubYamlModal?.title ?? 'Structured YAML'}
+	subtitle={hubYamlModal?.subtitle ?? ''}
+	data={hubYamlModal?.data ?? null}
+	onClose={() => (hubYamlModal = null)}
 />
 
 <dialog

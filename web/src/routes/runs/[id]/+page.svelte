@@ -14,6 +14,7 @@
 	import DecisionTrailPanel from '$lib/components/DecisionTrailPanel.svelte';
 	import GateSubmittingBanner from '$lib/components/GateSubmittingBanner.svelte';
 	import InitialPromptContextModal from '$lib/components/InitialPromptContextModal.svelte';
+	import MarkdownPopupModal from '$lib/components/MarkdownPopupModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
@@ -23,7 +24,7 @@
 	import { buildDecisionTrail, extractRunPrFeedbackEvents } from '$lib/decisions';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
-	import type { ParsedStructuredData } from '$lib/structured-data';
+	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import { formatFriendlyStageName, getAttemptTerminalState } from '$lib/task-display';
 	import {
 		isWorkflowExecutableHarness,
@@ -281,6 +282,57 @@
 	let editedPlanYaml = $state<Record<string, string>>({});
 	let gateSteeringNote = $state<Record<string, string>>({});
 	let pollingRunPrs = $state(false);
+	let fullBriefPopup = $state<{ title: string; subtitle: string; markdown: string } | null>(null);
+
+	function formatRunBriefMarkdown(req: {
+		title: string;
+		goal: string;
+		tray?: {
+			running_summary?: string | null;
+			key_context: string[];
+			open_questions: string[];
+		} | null;
+		chunks: Array<{
+			title: string;
+			purpose?: string | null;
+			main_point: string;
+			key_points: string[];
+			details?: string | null;
+			remember: string[];
+		}>;
+	}): string {
+		const lines: string[] = [`# ${req.title}`, '', req.goal, ''];
+		if (req.tray) {
+			if (req.tray.running_summary) lines.push(`> ${req.tray.running_summary}`, '');
+			if (req.tray.key_context.length > 0) {
+				lines.push('**Context:** ' + req.tray.key_context.join(' · '), '');
+			}
+		}
+		req.chunks.forEach((c, idx) => {
+			lines.push(`## ${idx + 1}. ${c.title}`, '');
+			if (c.purpose) lines.push(`*${c.purpose}*`, '');
+			lines.push(c.main_point, '');
+			for (const kp of c.key_points) lines.push(`- ${kp}`);
+			if (c.key_points.length > 0) lines.push('');
+			if (c.details) lines.push(c.details, '');
+			if (c.remember.length > 0) lines.push(`**Remember:** ${c.remember.join(' · ')}`, '');
+		});
+		return lines.join('\n');
+	}
+
+	const latestRunPlan = $derived.by(() => {
+		if (!run) return null;
+		const list = (missionStore.snapshot.plans ?? [])
+			.filter((p) => p.run_id === run.id)
+			.sort((a, b) => b.version - a.version);
+		return list[0] ?? null;
+	});
+
+	function inspectPlanYaml(rawYaml: string, label: string) {
+		const parsed = parseStructuredData(rawYaml, 'yaml');
+		if (!parsed) return;
+		openStructuredModal(label, run?.id ?? '', parsed);
+	}
 
 	const selectedAttemptPrFeedback = $derived.by(() => {
 		if (!run || !selectedSessionAttempt) return [];
@@ -735,6 +787,13 @@
 					<div class="flex flex-wrap items-center gap-2 text-xs text-ctp-subtext0">
 						<a href="/" class="hover:text-ctp-text">← Swimlane Board</a>
 						<span aria-hidden="true">·</span>
+						<a
+							href={`/?run=${encodeURIComponent(run.id)}`}
+							class="rounded border border-ctp-lavender/40 bg-ctp-lavender/10 hover:bg-ctp-lavender/20 px-2 py-0.2 font-medium text-ctp-lavender"
+						>
+							Show on Board →
+						</a>
+						<span aria-hidden="true">·</span>
 						<a href="/runs" class="hover:text-ctp-text">All Runs</a>
 						{#if project}
 							<span aria-hidden="true">·</span>
@@ -944,12 +1003,15 @@
 				</div>
 			{/if}
 
-			<!-- Item #10: Manual Local Test / Worktree Inspection Helper on Verify & PR/Merge -->
-			{#if inspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || activePlanPrs.length > 0)}
+			<!-- Item #10 + Phase D3 #21: Manual Local Test / Scratch Worktree Helper on Verify, PR/Merge, & Done Stories -->
+			{#if inspectWorktrees.length > 0 && (latestAttempt?.board_column === 'verify' || latestAttempt?.board_column === 'pr_and_merge' || activePlanPrs.length > 0 || run.status === 'completed')}
 				<div class="pt-2 border-t border-ctp-surface0/70">
 					<WorktreeInspectPanel
 						worktrees={inspectWorktrees}
 						repositories={missionStore.snapshot.repositories}
+						projectId={project?.id ?? ''}
+						projectName={project?.name ?? ''}
+						runId={run.id}
 					/>
 				</div>
 			{/if}
@@ -1331,9 +1393,24 @@
 							{@const chunkQs = briefReq.chunks.flatMap((c) => c.questions)}
 							{@const allBriefQs = [...chunkQs, ...briefReq.summary_questions]}
 							<div class="space-y-3">
-								<div>
-									<div class="text-sm font-semibold text-ctp-text">{briefReq.title}</div>
-									<p class="text-xs text-ctp-subtext1">{briefReq.goal}</p>
+								<div class="flex flex-wrap items-start justify-between gap-2">
+									<div>
+										<div class="text-sm font-semibold text-ctp-text">{briefReq.title}</div>
+										<p class="text-xs text-ctp-subtext1">{briefReq.goal}</p>
+									</div>
+									<button
+										type="button"
+										onclick={() => {
+											fullBriefPopup = {
+												title: briefReq.title,
+												subtitle: briefReq.goal,
+												markdown: formatRunBriefMarkdown(briefReq)
+											};
+										}}
+										class="shrink-0 rounded border border-ctp-lavender/50 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2.5 py-1 text-[11px] font-medium text-ctp-lavender cursor-pointer"
+									>
+										Read Full Briefing ⤢
+									</button>
 								</div>
 
 								{#if briefReq.tray}
@@ -1829,11 +1906,31 @@
 								{/if}
 
 								{#if hsd.allow_plan_edit}
+									{@const draftPlanYaml =
+										(editedPlanYaml[gate.id] ?? '').trim() || latestRunPlan?.plan_yaml || ''}
 									<div class="space-y-2">
-										<label class="block space-y-1 text-xs">
+										<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 											<span class="text-[11px] font-semibold text-ctp-subtext0">
 												Optional `plan.yaml` Override (validated before resolution):
 											</span>
+											{#if draftPlanYaml}
+												<button
+													type="button"
+													onclick={() =>
+														inspectPlanYaml(
+															draftPlanYaml,
+															(editedPlanYaml[gate.id] ?? '').trim()
+																? 'Edited plan.yaml'
+																: `Drafted plan.yaml (v${latestRunPlan?.version ?? 1})`
+														)}
+													class="rounded border border-ctp-lavender/45 bg-ctp-lavender/12 hover:bg-ctp-lavender/22 px-2 py-0.5 font-mono text-[10.5px] font-medium text-ctp-lavender cursor-pointer"
+												>
+													Inspect YAML ⤢
+												</button>
+											{/if}
+										</div>
+										<label class="block space-y-1 text-xs">
+											<span class="sr-only">Optional plan.yaml override</span>
 											<textarea
 												rows="5"
 												bind:value={editedPlanYaml[gate.id]}
@@ -2297,6 +2394,13 @@
 				data={structuredModal?.data ?? null}
 				onClose={() => (structuredModal = null)}
 			/>
+			<MarkdownPopupModal
+				open={fullBriefPopup !== null}
+				title={fullBriefPopup?.title ?? 'Briefing'}
+				subtitle={fullBriefPopup?.subtitle ?? ''}
+				content={fullBriefPopup?.markdown ?? ''}
+				onClose={() => (fullBriefPopup = null)}
+			/>
 		</section>
 
 		<div class="grid {historyView === 'list' ? 'lg:grid-cols-3' : 'lg:grid-cols-1'} gap-5">
@@ -2350,6 +2454,11 @@
 					</div>
 
 					{#if latestAttempt && !isTerminal}
+						<div class="flex flex-wrap items-center gap-2 text-[11px]">
+							<span class="rounded border border-ctp-peach/45 bg-ctp-peach/12 px-2 py-0.5 font-mono text-ctp-peach">
+								Target: {formatFriendlyStageName(latestAttempt.stage_id, latestAttempt.stage_label)} #{latestAttempt.attempt_no}
+							</span>
+						</div>
 						<form onsubmit={handleSteer} class="flex gap-2">
 							<select
 								bind:value={steerMode}

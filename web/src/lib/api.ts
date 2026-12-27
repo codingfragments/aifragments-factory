@@ -60,6 +60,7 @@ import type {
 	PlanConcurrencyReport,
 	PollPrRequest,
 	PollPrResponse,
+	ProjectReadmeResponse,
 	PromoteRunToStackedResponse,
 	PromoteFeedbackRequest,
 	PromoteFeedbackResponse,
@@ -84,6 +85,8 @@ import type {
 	SteerMode,
 	SteerStageRequest,
 	StopHarnessTestResponse,
+	TestThisRequest,
+	TestThisResponse,
 	UpdateDefaultHarnessRequest,
 	UpdateDefaultHarnessResponse,
 	UpdateFeedbackStatusRequest,
@@ -1161,6 +1164,33 @@ export const factoryApi = {
 			`${base}/api/nodes/${encodeURIComponent(nodeId)}/paths`,
 			{
 				method: 'PUT',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async getProjectReadme(
+		projectId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<ProjectReadmeResponse> {
+		return fetchJson<ProjectReadmeResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}/readme`,
+			{ signal }
+		);
+	},
+
+	async launchProjectTestThis(
+		projectId: string,
+		payload: TestThisRequest = {},
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<TestThisResponse> {
+		return fetchJson<TestThisResponse>(
+			`${base}/api/projects/${encodeURIComponent(projectId)}/test-this`,
+			{
+				method: 'POST',
 				body: JSON.stringify(payload),
 				signal
 			}

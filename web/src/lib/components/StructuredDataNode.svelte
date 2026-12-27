@@ -57,16 +57,32 @@
 	const effectiveExpanded = $derived(hasSearch ? true : expanded);
 	const visible = $derived(!hasSearch || nodeMatchesSearch(label, value, searchQuery));
 
-	// Per-string Markdown & nested-JSON controls (Item #2 locked decision)
+	// Per-string Markdown & nested JSON/YAML controls (Item #2 + Phase D3 #4)
 	const strValue = $derived(typeof value === 'string' ? value : null);
 	const autoMarkdown = $derived(
 		strValue !== null ? isMarkdownStringValue(strValue, label ?? undefined) : false
 	);
-	const nestedStructured = $derived(
-		strValue !== null && (strValue.trim().startsWith('{') || strValue.trim().startsWith('['))
-			? parseStructuredData(strValue, 'json')
-			: null
-	);
+	const nestedStructured = $derived.by(() => {
+		if (strValue === null) return null;
+		const trimmed = strValue.trim();
+		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+			const asJson = parseStructuredData(strValue, 'json');
+			if (asJson) return asJson;
+		}
+		// Detect multi-line YAML documents embedded inside JSON strings (e.g. `plan_yaml`, `workflow_yaml`)
+		if (
+			trimmed.includes('\n') &&
+			/^[a-zA-Z0-9_.-]+\s*:/m.test(trimmed) &&
+			!trimmed.startsWith('# ') &&
+			!trimmed.startsWith('## ')
+		) {
+			const asYaml = parseStructuredData(strValue, 'yaml');
+			if (asYaml && typeof asYaml.value === 'object' && asYaml.value !== null) {
+				return asYaml;
+			}
+		}
+		return null;
+	});
 	let mdOverride = $state<boolean | null>(null);
 	let parseNested = $state(false);
 	let copied = $state(false);
@@ -156,7 +172,7 @@
 					{#if strValue !== null}
 						{#if parseNested && nestedStructured}
 							<span class="rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 px-1.5 py-0.2 font-mono text-[9.5px] text-ctp-sapphire">
-								parsed JSON
+								parsed {nestedStructured.format.toUpperCase()}
 							</span>
 						{:else if !renderAsMarkdown}
 							{#if strValue.includes('\n')}
@@ -187,7 +203,7 @@
 							onclick={() => (parseNested = !parseNested)}
 							class="rounded border border-ctp-sapphire/40 bg-ctp-sapphire/12 hover:bg-ctp-sapphire/22 px-1.5 py-0.2 font-mono text-ctp-sapphire cursor-pointer"
 						>
-							{parseNested ? 'String' : 'Parse JSON'}
+							{parseNested ? 'String' : `Parse ${nestedStructured.format.toUpperCase()}`}
 						</button>
 					{/if}
 					{#if showMdToggle && !parseNested}

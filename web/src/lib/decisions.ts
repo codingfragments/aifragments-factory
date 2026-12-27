@@ -26,7 +26,10 @@ export interface DecisionTrailItem {
 		| 'stage_approval'
 		| 'harness_selection'
 		| 'ai_verdict'
-		| 'pr_feedback';
+		| 'pr_feedback'
+		| 'operator_steer'
+		| 'operator_handback'
+		| 'operator_comment';
 	kindLabel: string;
 	attemptId: string;
 	stageId: string;
@@ -521,6 +524,60 @@ export function buildDecisionTrail(params: {
 			qaPairs: [],
 			note: null,
 			externalUrl: ev.commentUrl
+		});
+	}
+
+	// 4. Operator steerings, follow-ups, handback notes & run comments (Phase D3 #13)
+	for (const rc of snapshot.run_comments ?? []) {
+		if (rc.run_id !== runId) continue;
+		const linkedAtt = rc.attempt_id ? attemptById.get(rc.attempt_id) : undefined;
+		if (selectedAttemptId && (!linkedAtt || !scopeIds.has(linkedAtt.id))) {
+			continue;
+		}
+		const trimmed = rc.body.trim();
+		if (!trimmed) continue;
+		let kind: DecisionTrailItem['kind'] = 'operator_comment';
+		let kindLabel = 'Operator Comment';
+		let headline = 'Operator note recorded';
+		let detail = trimmed;
+		if (trimmed.startsWith('[steer:interrupt]')) {
+			kind = 'operator_steer';
+			kindLabel = 'Live Steer';
+			headline = 'Operator interrupted active turn with steering';
+			detail = trimmed.slice('[steer:interrupt]'.length).trim();
+		} else if (trimmed.startsWith('[steer:follow_up]')) {
+			kind = 'operator_steer';
+			kindLabel = 'Follow-Up Steer';
+			headline = 'Operator queued follow-up steering';
+			detail = trimmed.slice('[steer:follow_up]'.length).trim();
+		} else if (trimmed.startsWith('[handback]')) {
+			kind = 'operator_handback';
+			kindLabel = 'Handback Note';
+			headline = 'Operator handed control back with note';
+			detail = trimmed.slice('[handback]'.length).trim();
+		}
+		const stId = linkedAtt?.stage_id ?? rc.stage_id ?? 'run';
+		const stName = formatFriendlyStageName(stId, linkedAtt?.stage_label);
+		const chSlug = linkedAtt?.change_id
+			? (changeSlugById.get(linkedAtt.change_id) ?? linkedAtt.change_id)
+			: null;
+		items.push({
+			id: `comment:${rc.id}`,
+			actor: 'human',
+			kind,
+			kindLabel,
+			attemptId: linkedAtt?.id ?? selectedAttempt?.id ?? runAttempts[0]?.id ?? '',
+			stageId: stId,
+			stageName: stName,
+			attemptNo: linkedAtt?.attempt_no ?? 1,
+			changeSlug: chSlug,
+			isFromParentStage: Boolean(selectedAttemptId && linkedAtt && linkedAtt.id !== selectedAttemptId),
+			status: 'recorded',
+			tsMs: rc.created_at_ms,
+			headline,
+			detail: detail || null,
+			qaPairs: [],
+			note: null
 		});
 	}
 

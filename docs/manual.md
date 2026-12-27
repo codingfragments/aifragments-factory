@@ -453,6 +453,19 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Out-of-process PR plugins implementing `pr.comment` automatically post concise status replies on PR feedback pickup and after pushing the remediation commit, stamped with `<!-- factory:bot-reply -->` (ignored by `pr.poll` to guarantee zero self-trigger loops; configurable per Project via **Auto-reply to PR review comments**).
   - Trigger on-demand PR polling in place from `/runs/[id]` or `TaskSideDrawer` via **↻ Poll Now** (`POST /api/runs/{id}/poll-pr` / `factory run poll-pr <run_id>`), filter `/prs` defaulting to **Open**, sync externally closed PRs even on cancelled/superseded Runs, manually **Hide / Unhide** PR records (`POST /api/prs/{id}/hide` / `factory pr hide`), and pass optional custom `--subject` / `--message` commit messages on Active Merge.
 
+### 3.16 Board, DAG, Briefing, YAML & Local Testing UX (Phase D3)
+- **DAG Clarity & Navigation (`#5`, `#3`, `#17`):**
+  - Task-History DAG swimlane titles and subtitles are clipped cleanly with SVG `<clipPath>` + truncation tooltips, and edge labels render inside dark rounded pills so crossing edges remain legible.
+  - `/runs/[id]` includes a **Show on Board →** link back to the Kanban card, and chamfered Change sub-cards on the Board expose direct subtask-level **Rex ↗** buttons whenever a live mux pane exists.
+- **Briefing, Markdown & YAML Inspection (`#1`, `#2`, `#4`):**
+  - `MarkdownView` applies a smart expansion threshold so short blurbs avoid redundant `⤢ Expand` buttons, while `brief` gates provide **Read Full Briefing ⤢** and controlled `<details>` expansion state in `TaskSideDrawer` that survives SSE refreshes.
+  - `plan_signoff` (full view & drawer) and Hub → Workflows include **Inspect YAML ⤢** structural tree viewers, and `StructuredDataNode` supports nested **Parse YAML** toggles alongside **Parse JSON**.
+- **Steering Audit & Target Transparency (`#13`):**
+  - Live UI steerings, follow-ups, and handback notes persist as tagged `run_comments` and render chronologically in **Decisions & Q&A**, while Quick Steer surfaces an explicit **Target: `<stage> #<attempt>`** pill.
+- **Non-Destructive Local Testing & Project README Reader (`#21`, `#22`, `#23`):**
+  - **Test Locally** is enabled on **Done** Stories (in addition to Verify / PR & Merge), and Projects expose **Test This ↗** (`POST /api/projects/{id}/test-this`) to create an isolated detached scratch worktree under `<work_root>/tmp/` (at a Story's merged commit or default branch) and optionally launch an interactive Rex shell pane without touching user checkouts.
+  - Click **README** on any Project (Board swimlane or Hub → Projects) to read repository `README.md` files via `GET /api/projects/{id}/readme`.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

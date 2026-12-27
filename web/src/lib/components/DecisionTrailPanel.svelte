@@ -51,6 +51,12 @@
 				return 'border-ctp-mauve/50 bg-ctp-mauve/15 text-ctp-mauve';
 			case 'pr_feedback':
 				return 'border-ctp-blue/45 bg-ctp-blue/15 text-ctp-blue';
+			case 'operator_steer':
+				return 'border-ctp-peach/45 bg-ctp-peach/15 text-ctp-peach';
+			case 'operator_handback':
+				return 'border-ctp-teal/45 bg-ctp-teal/15 text-ctp-teal';
+			case 'operator_comment':
+				return 'border-ctp-surface2 bg-ctp-surface0 text-ctp-subtext1';
 			default:
 				return 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender';
 		}

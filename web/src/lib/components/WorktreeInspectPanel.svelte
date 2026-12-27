@@ -1,16 +1,28 @@
 <script lang="ts">
 	import { buildWorktreeInspectCommands, type WorktreeInspectCommands } from '$lib/runs-list';
 	import type { RepoWorktree, Repository } from '$lib/generated';
+	import TestThisModal from './TestThisModal.svelte';
 
 	interface Props {
 		worktrees: RepoWorktree[];
 		repositories: Repository[];
+		projectId?: string;
+		projectName?: string;
+		runId?: string | null;
 		compact?: boolean;
 	}
 
-	let { worktrees, repositories, compact = false }: Props = $props();
+	let {
+		worktrees,
+		repositories,
+		projectId = '',
+		projectName = '',
+		runId = null,
+		compact = false
+	}: Props = $props();
 
 	let open = $state(false);
+	let testModalOpen = $state(false);
 	let copiedKey = $state<string | null>(null);
 
 	const repoById = $derived(new Map(repositories.map((r) => [r.id, r])));
@@ -43,15 +55,27 @@
 
 {#if items.length > 0}
 	<div class={compact ? 'space-y-1.5' : 'space-y-2'}>
-		<button
-			type="button"
-			aria-expanded={open}
-			onclick={() => (open = !open)}
-			class="inline-flex items-center gap-1.5 rounded-md border border-ctp-teal/50 bg-ctp-teal/12 hover:bg-ctp-teal/20 px-2.5 py-1 text-xs font-medium text-ctp-teal cursor-pointer"
-		>
-			<span>Test Locally</span>
-			<span class="text-[10px] opacity-80">{open ? '▴' : '▾'}</span>
-		</button>
+		<div class="flex flex-wrap items-center gap-1.5">
+			<button
+				type="button"
+				aria-expanded={open}
+				onclick={() => (open = !open)}
+				class="inline-flex items-center gap-1.5 rounded-md border border-ctp-teal/50 bg-ctp-teal/12 hover:bg-ctp-teal/20 px-2.5 py-1 text-xs font-medium text-ctp-teal cursor-pointer"
+			>
+				<span>Test Locally</span>
+				<span class="text-[10px] opacity-80">{open ? '▴' : '▾'}</span>
+			</button>
+			{#if projectId}
+				<button
+					type="button"
+					onclick={() => (testModalOpen = true)}
+					title="Create an isolated detached scratch worktree under <work_root>/tmp/ and optionally open Rex"
+					class="inline-flex items-center gap-1 rounded-md border border-ctp-lavender/50 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2.5 py-1 text-xs font-medium text-ctp-lavender cursor-pointer"
+				>
+					Scratch Worktree / Rex ↗
+				</button>
+			{/if}
+		</div>
 
 		{#if open}
 			<div class="rounded-lg border border-ctp-surface1 bg-ctp-base p-3 space-y-3 text-xs">
@@ -135,4 +159,14 @@
 			</div>
 		{/if}
 	</div>
+{/if}
+
+{#if projectId}
+	<TestThisModal
+		open={testModalOpen}
+		{projectId}
+		projectName={projectName || projectId}
+		{runId}
+		onClose={() => (testModalOpen = false)}
+	/>
 {/if}

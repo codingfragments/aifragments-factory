@@ -89,6 +89,8 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/projects/{id}/effective-delivery",
             get(get_project_effective_delivery),
         )
+        .route("/api/projects/{id}/readme", get(get_project_readme))
+        .route("/api/projects/{id}/test-this", post(post_project_test_this))
         .route(
             "/api/projects/{id}",
             put(put_update_project).delete(delete_project),
@@ -946,7 +948,19 @@ async fn post_steer_stage(
         },
     };
 
+    let steer_audit_body: Option<String> = match &command {
+        HarnessCommand::Steer { message } => Some(format!("[steer:interrupt] {}", message.trim())),
+        HarnessCommand::FollowUp { message } => {
+            Some(format!("[steer:follow_up] {}", message.trim()))
+        }
+        HarnessCommand::Abort { .. } => None,
+        _ => None,
+    };
+
     if state.demo_mode {
+        if let Some(ref audit_body) = steer_audit_body {
+            record_stage_audit_comment(&state, &attempt, audit_body);
+        }
         state.broadcast(DaemonSseEvent::StateUpdated {
             reason: "demo_steer".into(),
             ts_ms: chrono::Utc::now().timestamp_millis(),
@@ -1030,6 +1044,15 @@ async fn post_steer_stage(
         .dispatch_inbox_command(&attempt_id, &handle, command)
         .await?;
 
+    // Phase D3 #13: Persist UI steer / follow-up note durably so Decisions & Q&A surfaces it!
+    if let Some(ref audit_body) = steer_audit_body {
+        record_stage_audit_comment(&state, &attempt, audit_body);
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "stage_steered".into(),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+
     Ok(Json(CommandAck {
         ok: true,
         seq,
@@ -1050,6 +1073,13 @@ async fn post_handback_stage(
             attempt.status
         )));
     }
+
+    let handback_note = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("[handback] {s}"));
 
     if state.demo_mode {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1076,6 +1106,9 @@ async fn post_handback_stage(
             store.upsert_stage_attempt(&attempt)?;
             store.update_run_status(&attempt.run_id, next_run, None, now_ms)?;
         }
+        if let Some(ref body) = handback_note {
+            record_stage_audit_comment(&state, &attempt, body);
+        }
         state.broadcast(DaemonSseEvent::StateUpdated {
             reason: "demo_handback".into(),
             ts_ms: now_ms,
@@ -1100,11 +1133,45 @@ async fn post_handback_stage(
         )
         .await?;
 
+    // Phase D3 #13: Persist non-empty handback note durably for Decisions & Q&A!
+    if let Some(ref body) = handback_note {
+        record_stage_audit_comment(&state, &attempt, body);
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "stage_handback".into(),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+
     Ok(Json(CommandAck {
         ok: true,
         seq,
         dispatch_failures: Vec::new(),
     }))
+}
+
+fn record_stage_audit_comment(state: &AppState, attempt: &StageAttempt, raw_body: &str) {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let body: String = trimmed
+        .chars()
+        .take(factory_store::FactoryStore::MAX_RUN_COMMENT_CHARS)
+        .collect();
+    if let Ok(store) = state.store.lock()
+        && let Ok(runs) = store.list_runs()
+        && let Some(run) = runs.into_iter().find(|r| r.id == attempt.run_id)
+    {
+        let _ = store.insert_run_comment(&RunComment {
+            id: format!("rc-{}", Uuid::new_v4().simple()),
+            run_id: attempt.run_id.clone(),
+            requirement_id: run.requirement_id,
+            stage_id: Some(attempt.stage_id.clone()),
+            attempt_id: Some(attempt.id.clone()),
+            body,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
 }
 
 async fn post_focus_rex(
@@ -8171,4 +8238,515 @@ async fn get_project_effective_delivery(
             other => ApiError::Internal(other.to_string()),
         })?;
     Ok(Json(resp))
+}
+
+fn resolve_local_node_for_project_ops(
+    store: &factory_store::FactoryStore,
+    default_work_root: &str,
+) -> ApiResult<(Node, Vec<NodeProjectRoot>, Vec<NodeRepoOverride>)> {
+    let mut node = store
+        .list_nodes()?
+        .into_iter()
+        .find(|n| n.id == NodeId::local())
+        .unwrap_or(Node {
+            id: NodeId::local(),
+            label: "local".into(),
+            transport_kind: TransportKind::Local,
+            mux_kind: MuxKind::Rex,
+            ssh_host: None,
+            work_root: String::new(),
+            projects_root: None,
+            max_concurrent_stages: None,
+            provided_harnesses: Vec::new(),
+            health: NodeHealth {
+                status: NodeStatus::Online,
+                message: None,
+                git_available: true,
+                mux_available: true,
+                harness_available: true,
+                checked_at_ms: chrono::Utc::now().timestamp_millis(),
+            },
+        });
+    let groups = store.list_node_groups()?;
+    let eff = resolve_effective_node_paths(&node, &groups, default_work_root)
+        .map_err(ApiError::Conflict)?;
+    node.work_root = if let Some(rest) = eff.work_root.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        std::path::PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        eff.work_root
+    };
+    node.projects_root = eff.projects_root;
+    Ok((
+        node,
+        store.list_node_project_roots()?,
+        store.list_node_repo_overrides()?,
+    ))
+}
+
+/// Phase D3 #23: Read bounded `README.md` content for all repositories in a project via
+/// containment-checked `NodeTransport` reads (or `git show HEAD:README.md` for bare mirrors).
+async fn get_project_readme(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<ProjectReadmeResponse>> {
+    const MAX_README_BYTES: usize = 256 * 1024;
+    validate_safe_id(&project_id, "project_id")?;
+
+    let (project, repos, node_rec, proj_roots, repo_overrides) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let project = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+        let repos: Vec<Repository> = store
+            .list_repositories()?
+            .into_iter()
+            .filter(|r| r.project_id == project.id)
+            .collect();
+        let default_wr = state.work_root.to_string_lossy().into_owned();
+        let (node_rec, proj_roots, repo_overrides) =
+            resolve_local_node_for_project_ops(&store, &default_wr)?;
+        (project, repos, node_rec, proj_roots, repo_overrides)
+    };
+
+    if state.demo_mode {
+        let demo_readmes = repos
+            .into_iter()
+            .map(|r| ProjectReadmeEntry {
+                repo_id: r.id,
+                repo_slug: r.slug.clone(),
+                filename: "README.md".into(),
+                content: format!(
+                    "# {} ({})\n\nDemo project README preview.\n\n- Default branch: `{}`\n- Arch role: `{}`\n",
+                    project.name, r.slug, r.default_branch, r.arch_role
+                ),
+                truncated: false,
+            })
+            .collect();
+        return Ok(Json(ProjectReadmeResponse {
+            project_id: project.id,
+            project_name: project.name,
+            readmes: demo_readmes,
+        }));
+    }
+
+    let mut readmes = Vec::new();
+    for repo in repos {
+        let Ok(resolved) = factory_engine::NodeRepoResolver::resolve(
+            &node_rec,
+            &project,
+            &repo,
+            &proj_roots,
+            &repo_overrides,
+        ) else {
+            continue;
+        };
+        let repo_dir = StdPath::new(&resolved.git_dir);
+        let mut found = None;
+        if !resolved.is_managed_mirror {
+            for candidate in ["README.md", "readme.md", "README.MD", "README"] {
+                if let Ok(Some((bytes, truncated))) = state
+                    .transport
+                    .read_bounded_contained_file(repo_dir, candidate, MAX_README_BYTES)
+                    .await
+                {
+                    found = Some((
+                        candidate.to_string(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        truncated,
+                    ));
+                    break;
+                }
+            }
+        } else {
+            for candidate in ["README.md", "readme.md", "README.MD", "README"] {
+                let spec = format!("{}:{candidate}", resolved.base_ref);
+                if let Ok(out) = state
+                    .transport
+                    .exec(
+                        &[
+                            "git".into(),
+                            "-C".into(),
+                            resolved.git_dir.clone(),
+                            "show".into(),
+                            spec,
+                        ],
+                        None,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .await
+                    && out.exit_code == 0
+                {
+                    let mut text = out.stdout;
+                    let truncated = text.len() > MAX_README_BYTES;
+                    if truncated {
+                        let mut end = MAX_README_BYTES;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                    }
+                    found = Some((candidate.to_string(), text, truncated));
+                    break;
+                }
+            }
+        }
+        if let Some((filename, content, truncated)) = found {
+            readmes.push(ProjectReadmeEntry {
+                repo_id: repo.id,
+                repo_slug: repo.slug,
+                filename,
+                content,
+                truncated,
+            });
+        }
+    }
+
+    Ok(Json(ProjectReadmeResponse {
+        project_id: project.id,
+        project_name: project.name,
+        readmes,
+    }))
+}
+
+fn validate_safe_test_git_ref(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err("git_ref must be 1..=200 characters".into());
+    }
+    if trimmed.starts_with('-') || trimmed.contains("..") || trimmed.contains("@{") {
+        return Err("git_ref must not start with '-' or contain '..' / '@{'".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '^' | '~'))
+    {
+        return Err(
+            "git_ref contains unsupported characters (allowed: A-Z, a-z, 0-9, . _ - / ^ ~)".into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Phase D3 #21 & #22: Create an isolated detached scratch worktree under `<effective_work_root>/tmp/`
+/// for testing a Project's default branch OR a completed Story's merged commit — NEVER mutating
+/// user-owned source checkouts — and optionally launch a Rex terminal pane inside it.
+async fn post_project_test_this(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<TestThisResponse>> {
+    validate_safe_id(&project_id, "project_id")?;
+    let req: TestThisRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        TestThisRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::BadRequest(format!("invalid TestThisRequest JSON: {err}")))?
+    };
+    if let Some(ref rid) = req.repo_id
+        && !rid.trim().is_empty()
+    {
+        validate_safe_id(rid.trim(), "repo_id")?;
+    }
+    if let Some(ref run_id) = req.run_id
+        && !run_id.trim().is_empty()
+    {
+        validate_safe_id(run_id.trim(), "run_id")?;
+    }
+    let explicit_ref = match req
+        .git_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(r) => Some(validate_safe_test_git_ref(r).map_err(ApiError::BadRequest)?),
+        None => None,
+    };
+
+    let (project, target_repos, run_merge_refs, node_rec, proj_roots, repo_overrides) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let project = store
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| ApiError::NotFound(format!("project `{project_id}`")))?;
+        let all_repos: Vec<Repository> = store
+            .list_repositories()?
+            .into_iter()
+            .filter(|r| r.project_id == project.id)
+            .collect();
+
+        let mut run_merge_refs: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut run_repo_filter: Option<std::collections::BTreeSet<String>> = None;
+        if let Some(ref rid) = req.run_id
+            && !rid.trim().is_empty()
+        {
+            let run_id_clean = rid.trim();
+            let run = store
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id_clean)
+                .ok_or_else(|| ApiError::NotFound(format!("run `{run_id_clean}`")))?;
+            let req_rec = store
+                .list_requirements()?
+                .into_iter()
+                .find(|rq| rq.id == run.requirement_id);
+            if req_rec.as_ref().map(|r| r.project_id.as_str()) != Some(project.id.as_str()) {
+                return Err(ApiError::BadRequest(format!(
+                    "run `{run_id_clean}` does not belong to project `{project_id}`"
+                )));
+            }
+            let rids: std::collections::BTreeSet<String> = run
+                .workspace
+                .repos
+                .iter()
+                .map(|w| w.repo_id.clone())
+                .collect();
+            if !rids.is_empty() {
+                run_repo_filter = Some(rids);
+            }
+            // Prefer the latest merged commit SHA recorded for each repo in this Run!
+            let mut prs: Vec<ChangeRepoPr> = store
+                .list_change_repo_prs(None)?
+                .into_iter()
+                .filter(|p| p.run_id == run_id_clean)
+                .collect();
+            prs.sort_by_key(|p| std::cmp::Reverse(p.updated_at_ms));
+            for pr in prs {
+                if !run_merge_refs.contains_key(&pr.repo_id)
+                    && let Some(sha) = pr
+                        .merge_commit_sha
+                        .as_deref()
+                        .or(pr.remote_head_sha.as_deref())
+                        .or(pr.expected_head_sha.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Ok(clean) = validate_safe_test_git_ref(sha)
+                {
+                    run_merge_refs.insert(pr.repo_id.clone(), clean);
+                }
+            }
+        }
+
+        let repos: Vec<Repository> = all_repos
+            .into_iter()
+            .filter(|r| {
+                if let Some(ref want_repo) = req.repo_id
+                    && !want_repo.trim().is_empty()
+                {
+                    return r.id == want_repo.trim() || r.slug == want_repo.trim();
+                }
+                if let Some(ref run_rids) = run_repo_filter {
+                    return run_rids.contains(&r.id);
+                }
+                true
+            })
+            .collect();
+        if repos.is_empty() {
+            return Err(ApiError::NotFound(
+                "no matching repositories found in project".into(),
+            ));
+        }
+
+        let default_wr = state.work_root.to_string_lossy().into_owned();
+        let (node_rec, proj_roots, repo_overrides) =
+            resolve_local_node_for_project_ops(&store, &default_wr)?;
+        (
+            project,
+            repos,
+            run_merge_refs,
+            node_rec,
+            proj_roots,
+            repo_overrides,
+        )
+    };
+
+    let want_rex = req.launch_rex.unwrap_or(true);
+    let tmp_root = std::path::PathBuf::from(&node_rec.work_root).join("tmp");
+    let short_tag = &Uuid::new_v4().simple().to_string()[..8];
+    let mut entries = Vec::new();
+
+    if state.demo_mode {
+        for repo in target_repos {
+            let target_ref = explicit_ref
+                .clone()
+                .or_else(|| run_merge_refs.get(&repo.id).cloned())
+                .unwrap_or_else(|| repo.default_branch.clone());
+            let scratch = tmp_root
+                .join(format!("test-{}-{}-{short_tag}", project.slug, repo.slug))
+                .to_string_lossy()
+                .into_owned();
+            entries.push(TestThisWorktreeEntry {
+                repo_id: repo.id,
+                repo_slug: repo.slug,
+                git_ref: target_ref,
+                fish_cd_cmd: format!("cd {}", shell_quote_single(&scratch)),
+                cleanup_cmd: format!("rm -rf {}", shell_quote_single(&scratch)),
+                scratch_path: scratch,
+                mux_handle: None,
+                manual_focus_command: None,
+            });
+        }
+        return Ok(Json(TestThisResponse {
+            ok: true,
+            project_id: project.id,
+            entries,
+        }));
+    }
+
+    state.transport.ensure_dir(&tmp_root).await.map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to create scratch tmp dir `{}`: {e}",
+            tmp_root.display()
+        ))
+    })?;
+
+    for repo in target_repos {
+        let resolved = factory_engine::NodeRepoResolver::resolve(
+            &node_rec,
+            &project,
+            &repo,
+            &proj_roots,
+            &repo_overrides,
+        )
+        .map_err(|e| ApiError::Conflict(e.to_string()))?;
+        if resolved.is_managed_mirror {
+            factory_engine::NodeRepoResolver::ensure_mirror_ready(
+                state.transport.as_ref(),
+                &resolved,
+                None,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+        let requested_ref = explicit_ref
+            .clone()
+            .or_else(|| run_merge_refs.get(&repo.id).cloned())
+            .unwrap_or_else(|| resolved.base_ref.clone());
+        let safe_ref = validate_safe_test_git_ref(&requested_ref).map_err(ApiError::BadRequest)?;
+        let scratch_dir = tmp_root.join(format!("test-{}-{}-{short_tag}", project.slug, repo.slug));
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
+
+        let mut effective_ref = safe_ref.clone();
+        let mut wt_out = state
+            .transport
+            .exec(
+                &[
+                    "git".into(),
+                    "-C".into(),
+                    resolved.git_dir.clone(),
+                    "worktree".into(),
+                    "add".into(),
+                    "--detach".into(),
+                    scratch_str.clone(),
+                    effective_ref.clone(),
+                ],
+                None,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        if wt_out.exit_code != 0 && explicit_ref.is_none() && effective_ref != resolved.base_ref {
+            effective_ref = resolved.base_ref.clone();
+            wt_out = state
+                .transport
+                .exec(
+                    &[
+                        "git".into(),
+                        "-C".into(),
+                        resolved.git_dir.clone(),
+                        "worktree".into(),
+                        "add".into(),
+                        "--detach".into(),
+                        scratch_str.clone(),
+                        effective_ref.clone(),
+                    ],
+                    None,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+        }
+        if wt_out.exit_code != 0 {
+            return Err(ApiError::Conflict(format!(
+                "failed to create isolated scratch worktree for `{}` at `{effective_ref}`: {}",
+                repo.slug,
+                wt_out.stderr.trim()
+            )));
+        }
+
+        let mut mux_handle = None;
+        let mut manual_focus_command = None;
+        if want_rex {
+            let sess_label = format!("test-{}", project.slug);
+            if let Ok(sess_id) = state.mux.ensure_session(&sess_label, &scratch_str).await {
+                let shell_cmd = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "/bin/sh".into());
+                if let Ok(handle) = state
+                    .mux
+                    .spawn_block(
+                        &sess_id,
+                        SpawnSpec {
+                            session_label: sess_label.clone(),
+                            window_label: format!("test-{}", repo.slug),
+                            block_label: format!("test-{}", repo.slug),
+                            cwd: scratch_str.clone(),
+                            command: vec![shell_cmd],
+                            env: std::collections::BTreeMap::new(),
+                            keep_open: true,
+                        },
+                    )
+                    .await
+                {
+                    manual_focus_command = Some(format!(
+                        "rex attach {} --block {}",
+                        shell_quote_single(&handle.session_id),
+                        shell_quote_single(&handle.block_id)
+                    ));
+                    mux_handle = Some(handle);
+                }
+            }
+        }
+
+        let cleanup_cmd = format!(
+            "git -C {} worktree remove --force {}",
+            shell_quote_single(&resolved.git_dir),
+            shell_quote_single(&scratch_str)
+        );
+        entries.push(TestThisWorktreeEntry {
+            repo_id: repo.id,
+            repo_slug: repo.slug,
+            git_ref: effective_ref,
+            fish_cd_cmd: format!("cd {}", shell_quote_single(&scratch_str)),
+            cleanup_cmd,
+            scratch_path: scratch_str,
+            mux_handle,
+            manual_focus_command,
+        });
+    }
+
+    Ok(Json(TestThisResponse {
+        ok: true,
+        project_id: project.id,
+        entries,
+    }))
 }
