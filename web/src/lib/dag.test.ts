@@ -374,12 +374,13 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 			window_id: 'win-1',
 			block_id: 'blk-live-1'
 		};
-		// 2. Controller detected strictly by canonical Rust stage ID (with custom/null persona)
+		// 2. Controller detected strictly by literal canonical Rust wire stage ID (with custom persona)
+		expect(CONTROLLER_RECOVER_STAGE_ID).toBe('factory-controller-recover');
 		snapshot.stage_attempts.push({
 			...baseAtt,
 			id: 'att-ctrl-stage-only',
 			change_id: null,
-			stage_id: CONTROLLER_RECOVER_STAGE_ID,
+			stage_id: 'factory-controller-recover',
 			stage_label: 'Controller Recovery',
 			persona_id: 'custom-recoverer',
 			status: 'running',
@@ -411,6 +412,20 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 			mux_handle: null,
 			status: 'waiting_for_external',
 			started_at_ms: baseAtt.started_at_ms + 53_000,
+			ended_at_ms: null
+		});
+		snapshot.stage_attempts.push({
+			...baseAtt,
+			id: 'att-human-no-harness',
+			change_id: activeChange.id,
+			stage_id: 'pr_signoff',
+			stage_kind: 'human',
+			stage_label: 'PR Sign-off',
+			persona_id: null,
+			harness_id: null,
+			mux_handle: null,
+			status: 'waiting_for_human',
+			started_at_ms: baseAtt.started_at_ms + 54_000,
 			ended_at_ms: null
 		});
 		// 5. Running attempt under a SUPERSEDED plan/change MUST NOT count toward `activeAgentCount`!
@@ -452,6 +467,7 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(dag.nodes.find((n) => n.id === 'att:att-ctrl-stage-only')?.isController).toBe(true);
 		expect(dag.nodes.find((n) => n.id === 'att:att-ctrl-persona-only')?.isController).toBe(true);
 		expect(dag.nodes.find((n) => n.id === 'att:att-wait-no-harness')?.activeHarnessId).toBeNull();
+		expect(dag.nodes.find((n) => n.id === 'att:att-human-no-harness')?.activeHarnessId).toBeNull();
 	});
 
 	it('computes 1-step / 2-step / full neighborhoods, centered viewport bounds, and keyboard cursor navigation (Phase D5 fb-e7666c2e)', () => {

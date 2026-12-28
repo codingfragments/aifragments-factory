@@ -167,6 +167,8 @@
 	}
 
 	function handleTablistKeydown(e: KeyboardEvent) {
+		// Never swallow browser/OS modified shortcuts (e.g. Alt+Left browser Back)!
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
 			return;
 		}
@@ -450,7 +452,7 @@
 										</button>
 									{/if}
 								{/if}
-								{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canMutate}
+								{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canFocusRex}
 									<button
 										type="button"
 										onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}

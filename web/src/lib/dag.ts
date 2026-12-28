@@ -159,7 +159,7 @@ const LANE_HEADER_OFFSET = 26;
 export const CONTROLLER_RECOVER_STAGE_ID = 'factory-controller-recover';
 export const FACTORY_CONTROLLER_PERSONA_ID = 'factory-controller';
 
-function isLiveAttemptStatus(status: StageAttempt['status']): boolean {
+export function isLiveAttemptStatus(status: StageAttempt['status']): boolean {
 	return (
 		status === 'running' ||
 		status === 'queued' ||

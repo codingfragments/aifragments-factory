@@ -14,7 +14,7 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
-	import { isRunWaitingWithoutPrSensor } from '$lib/dag';
+	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
 	import { canPromoteRunToStacked } from '$lib/prs';
@@ -685,7 +685,7 @@
 				>
 					DAG Mindmap ⤢
 				</button>
-				{#if focusableAttempt?.mux_handle && missionStore.canMutate}
+				{#if focusableAttempt?.mux_handle && isLiveAttemptStatus(focusableAttempt.status) && missionStore.canFocusRex}
 					<button
 						type="button"
 						onclick={() => void missionStore.focusRex(focusableAttempt.id)}

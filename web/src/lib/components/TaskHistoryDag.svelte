@@ -239,7 +239,7 @@
 
 	function handleRexClick(e: MouseEvent, node: DagNode) {
 		e.stopPropagation();
-		if (!node.attempt || !missionStore.canMutate) return;
+		if (!node.attempt || !missionStore.canFocusRex) return;
 		void missionStore.focusRex(node.attempt.id);
 	}
 
@@ -247,7 +247,7 @@
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
 			e.stopPropagation();
-			if (!node.attempt || !missionStore.canMutate) return;
+			if (!node.attempt || !missionStore.canFocusRex) return;
 			void missionStore.focusRex(node.attempt.id);
 		}
 	}
@@ -676,7 +676,7 @@
 						node.kind === 'attempt' &&
 						node.isLive &&
 						node.hasRexHandle &&
-						missionStore.canMutate}
+						missionStore.canFocusRex}
 					{@const harnessChip =
 						node.kind === 'attempt' && node.activeHarnessId
 							? node.isController
@@ -946,7 +946,7 @@
 								</button>
 							{/if}
 						{/if}
-						{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canMutate}
+						{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canFocusRex}
 							<button
 								type="button"
 								onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}

@@ -23,7 +23,7 @@
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
-	import { isRunWaitingWithoutPrSensor } from '$lib/dag';
+	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import {
 		buildDecisionTrail,
 		extractRunPrFeedbackEvents,
@@ -831,7 +831,7 @@
 					>
 						Initial Prompt &amp; Context
 					</button>
-					{#if selectedSessionAttempt?.mux_handle && missionStore.canMutate}
+					{#if selectedSessionAttempt?.mux_handle && isLiveAttemptStatus(selectedSessionAttempt.status) && missionStore.canFocusRex}
 						<button
 							type="button"
 							onclick={() => void missionStore.focusRex(selectedSessionAttempt!.id)}
