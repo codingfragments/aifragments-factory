@@ -120,8 +120,10 @@ Multi-Change Plans configure delivery per **Workflow** (`delivery.branch_strateg
 ## 5. Personas, Failover, Budgets & 3-Layer Opt-In MCP Security
 
 A **Persona** is a harness-agnostic execution profile managed via Web Hub (`/hub?tab=personas`) or `factory persona`:
-- **8 Protected Built-In Roles** *(editable, protected from deletion with `409 Conflict`)*:
-  `staff-explorer`, `staff-architect`, `careful-implementer`, `test-verifier`, `adversarial-reviewer`, `merge-verifier`, `release-operator`, and `docs-curator`.
+- **10 Protected Built-In Roles** *(editable, protected from deletion with `409 Conflict`)*:
+  `staff-explorer`, `spec-analyst`, `staff-architect`, `careful-implementer`, `test-verifier`, `adversarial-reviewer`, `merge-verifier`, `release-operator`, `docs-curator`, and `factory-controller`.
+- **Decoupled Role vs. Stage Instructions:** Personas own role identity, judgment heuristics, and tuned thinking defaults (`careful-implementer: medium`, `release-operator: low`, `docs-curator: low`, `architect/reviewer/merge-verifier/controller: high`), while Workflow v2 stages declare stage-specific deliverables and rules via `instructions`.
+- **Zero-Inbound Worker Context Tools:** On every harness launch, the Coordinator stages secret-free `<stage_dir>/inputs/stage-context.json` (`<= 128 KiB`) and latest verified scope artifacts (`inputs/prior-artifacts/`, `<= 256 KiB/file`, `1 MiB` total cap). `pi-factory-bridge` exposes 4 read-only zero-network tools (`factory_get_run_context`, `factory_get_plan`, `factory_read_artifact`, `factory_get_feedback`) behind a transport-agnostic `ContextProvider` seam.
 - **Ordered Model Failover & Budget Caps:** Primary model plus ordered fallback chain (`provider/model-id:thinking`) with automatic failover after `max_transient_errors_before_failover` transient errors (`429`, `5xx`, timeouts) and hard per-stage USD budget caps (`stage_budget_cap_usd`).
 - **Security & Isolation Hygiene:**
   - **No Secret Leakage:** Secrets are never placed in CLI argv, `rex --env`, or Execution Bundles. MCP servers specify `env_passthrough` by **environment variable name only** (resolved on the worker at runtime).

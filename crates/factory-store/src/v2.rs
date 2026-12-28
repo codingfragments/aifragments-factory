@@ -452,6 +452,44 @@ impl FactoryStore {
         collect_rows(rows)
     }
 
+    /// Return recent external PR/sensor ledger entries scoped strictly to PRs owned by `run_id`
+    /// so high activity on unrelated runs can never displace feedback for this run (Phase D4 P2).
+    pub fn list_external_event_ledger_for_run(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<ExternalEventLedgerEntry>> {
+        let cap = i64::try_from(limit.min(2_000)).unwrap_or(200);
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.provider, e.repo_id, e.pr_number, e.external_event_id, e.event_type,
+                    e.head_sha, e.payload_json, e.observed_at_ms, e.consumed_by_wait_id
+             FROM external_event_ledger e
+             WHERE EXISTS (
+                 SELECT 1 FROM change_repo_prs p
+                 WHERE p.run_id = ?1
+                   AND p.repo_id = e.repo_id
+                   AND p.pr_number = e.pr_number
+             )
+             ORDER BY e.observed_at_ms DESC, e.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![run_id, cap], |r| {
+            Ok(ExternalEventLedgerEntry {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                repo_id: r.get(2)?,
+                pr_number: r.get(3)?,
+                external_event_id: r.get(4)?,
+                event_type: r.get(5)?,
+                head_sha: r.get(6)?,
+                payload_json: r.get(7)?,
+                observed_at_ms: r.get(8)?,
+                consumed_by_wait_id: r.get(9)?,
+            })
+        })?;
+        collect_rows(rows)
+    }
+
     pub fn get_change_repo_pr(&self, pr_id: &str) -> StoreResult<Option<ChangeRepoPr>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,

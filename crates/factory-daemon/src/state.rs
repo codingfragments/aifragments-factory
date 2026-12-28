@@ -1695,9 +1695,11 @@ impl AppState {
         // built-in defaults (so `--empty` stays genuinely empty!). Legacy uninitialized dirs retain
         // the backwards-compatible built-in seeding behavior.
         // Sync built-in & disk harness profiles FIRST so persona harness-reference checks succeed.
-        if store.get_harness_profile(DEFAULT_HARNESS_ID)?.is_none() {
-            store.upsert_harness_profile(&builtin_pi_plain_profile())?;
-        }
+        // Upgrade unmodified legacy pre-D4 `pi-plain` persona_models entries (adding `spec-analyst`
+        // and tuning unchanged defaults for `careful-implementer`, `release-operator`, `docs-curator`)
+        // Sync disk-backed harness types & profiles into SQLite FIRST, then run the non-destructive
+        // Phase D4 `pi-plain` upgrade so an existing pre-D4 `harnesses/pi-plain.yaml` on disk never
+        // overwrites the upgraded defaults (and is persisted back to disk when upgraded)!
         if let Some(cfg_dir) = self.live_data_root() {
             let type_cfgs = crate::config_dir::load_config_harness_types(&cfg_dir)
                 .map_err(ApiError::Internal)?;
@@ -1726,6 +1728,83 @@ impl AppState {
                         "invalid `default_harness_id` `{def_hid}` in config.yaml: {err}"
                     ))
                 })?;
+            }
+        }
+        let fresh_plain = builtin_pi_plain_profile();
+        match store.get_harness_profile(DEFAULT_HARNESS_ID)? {
+            None => {
+                store.upsert_harness_profile(&fresh_plain)?;
+            }
+            Some(mut existing_plain) => {
+                let mut changed = false;
+                if !existing_plain.persona_models.contains_key("spec-analyst")
+                    && let Some(sa_chain) = fresh_plain.persona_models.get("spec-analyst")
+                {
+                    existing_plain
+                        .persona_models
+                        .insert("spec-analyst".into(), sa_chain.clone());
+                    changed = true;
+                }
+                let legacy_sonnet = |t: ThinkingLevel| ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: t,
+                };
+                let legacy_astra = |t: ThinkingLevel| ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: t,
+                };
+                let legacy_chains: [(&str, Vec<ModelSpec>); 3] = [
+                    (
+                        "careful-implementer",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::High),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                    (
+                        "release-operator",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::Medium),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                    (
+                        "docs-curator",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::Medium),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                ];
+                for (pid, old_chain) in legacy_chains {
+                    if existing_plain.persona_models.get(pid) == Some(&old_chain)
+                        && let Some(new_chain) = fresh_plain.persona_models.get(pid)
+                    {
+                        existing_plain
+                            .persona_models
+                            .insert(pid.into(), new_chain.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    store.upsert_harness_profile(&existing_plain)?;
+                    if let Some(cfg_dir) = self.live_data_root() {
+                        let (_, exists) = crate::config_dir::resolve_harness_file_path(
+                            &cfg_dir,
+                            DEFAULT_HARNESS_ID,
+                        )
+                        .map_err(ApiError::Internal)?;
+                        if exists {
+                            crate::config_dir::write_harness_profile_yaml(
+                                &cfg_dir,
+                                &existing_plain,
+                            )
+                            .map_err(ApiError::Internal)?;
+                        }
+                    }
+                }
             }
         }
 
@@ -2053,58 +2132,65 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
         make(
             "staff-explorer",
             "Staff Explorer",
-            "Discover affected code paths, ADRs, and constraints",
-            "Inspect affected repositories, ask clarifying questions via factory_ask, emit discovery.md, and call factory_complete_stage.",
+            "Map affected code paths, invariants, dependencies, and unknowns rapidly",
+            "You are a Staff Explorer. Inspect the affected repositories systematically using targeted searches and reads (batch independent reads; avoid redundant directory sweeps). Surface exact file paths, existing patterns, architectural constraints, and genuine ambiguities. Use interactive tools only for real blockers that the codebase cannot answer. Emit ONLY the artifacts declared in Stage Instructions / Expected Artifacts via factory_emit_artifact, then call factory_complete_stage immediately.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+        ),
+        make(
+            "spec-analyst",
+            "Specification & Requirements Analyst",
+            "Author crisp requirements, PRDs, spec deltas, and structured research syntheses",
+            "You are a Specification & Requirements Analyst. Distill user goals, codebase realities, and domain constraints into unambiguous acceptance criteria, non-goals, edge cases, and testable specs. Use interactive tools (factory_ask/factory_brief/factory_grill) when product or scope trade-offs require an explicit human decision. Keep deliverables concise and structured. Emit ONLY the artifacts declared in Expected Artifacts via factory_emit_artifact, then call factory_complete_stage.",
             ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
         ),
         make(
             "staff-architect",
             "Staff Architect",
-            "Draft minimal, boundary-safe implementation plans and interactive briefings",
-            "Produce plan.md, stress-test ambiguities via factory_brief/factory_grill, and call factory_complete_stage.",
+            "Design minimal, boundary-safe architectures, trade-offs, and ordered Change DAG plans",
+            "You are a Staff Architect. Design clean, minimal, boundary-respecting technical plans grounded in real repository files and project memory. Stress-test risky assumptions and irreversible interfaces with the operator when interactive tools are enabled. Decompose multi-part work into small, independent, conflict-free Changes with accurate dependencies and acceptance criteria. Follow the exact artifact schemas specified in Stage Instructions / Expected Artifacts via factory_emit_artifact, then call factory_complete_stage.",
             ("anthropic", "claude-opus-4-6", ThinkingLevel::High),
         ),
         make(
             "careful-implementer",
             "Careful Implementer",
-            "Execute approved plans cleanly with targeted tests",
-            "Implement the approved plan in the isolated worktree, verify builds/tests, and call factory_complete_stage.",
-            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::High),
+            "Execute scoped changes cleanly with focused tests and minimal turn overhead",
+            "You are a Careful Implementer working inside an isolated git worktree. Read only the files and prior context you need (use factory_get_plan / factory_get_feedback / factory_read_artifact when helpful), implement the scoped Change cleanly following project and repository conventions, add focused tests, and verify formatting, lint, typechecks, and unit tests in batched commands before finishing. Never leave stray files or alter unrelated code. Emit any declared artifacts via factory_emit_artifact and call factory_complete_stage as soon as checks are green.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
         ),
         make(
             "test-verifier",
             "Test Verifier",
-            "Run unit and integration tests and emit test-report.json",
-            "Run repository test suites, emit test-report.json, and call factory_complete_stage with pass or backtrack_implement.",
+            "Author focused failing/regression tests and verify build, lint, and test suites",
+            "You are a Test Verifier. Reproduce bugs reliably, author crisp executable test specifications, and run targeted plus full repository test suites with clear pass/fail evidence. Report exact failing assertions, root causes, and reproduction commands without making speculative production edits unless instructed by the stage. Emit ONLY the declared artifacts via factory_emit_artifact and call factory_complete_stage.",
             ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
         ),
         make(
             "adversarial-reviewer",
             "Adversarial Reviewer",
-            "Code review, Cross-Architecture check, and Living-Docs sync",
-            "Review diffs, emit review.md / arch-check.json / docs-diff.md / memory-proposals.json, and call factory_complete_stage.",
+            "Independent code review, test verification, edge-case hunting, and cumulative sign-off reporting",
+            "You are an Adversarial Reviewer. Treat every diff skeptically: inspect full changed files, verify builds/tests/linters directly, hunt for logic bugs, security/path/concurrency edge cases, boundary violations, and drift from project/repo memory rules. Distinguish real blockers from nits; backtrack only for genuine correctness, security, or spec failures with concrete file/line fixes. Never assume v1 artifact names — emit ONLY the artifacts declared in Stage Instructions / Expected Artifacts via factory_emit_artifact, then call factory_complete_stage.",
             ("openai", "gpt-6.3-astra", ThinkingLevel::High),
         ),
         make(
             "merge-verifier",
             "Merge Conflict Verifier",
             "Semantic rebase/conflict resolution verification against full untruncated diffs",
-            "Inspect conflict-report.md, original.diff, parent-merge.diff, and resolved.diff under inputs/, verify zero dropped parent fixes or regressions, emit merge-verify.md, and call factory_complete_stage with pass or fail.",
+            "You are a Merge Conflict Verifier. Audit conflict resolutions against full untruncated diffs (original, parent-merge, and resolved) under inputs/, verifying zero dropped parent fixes, zero semantic regressions, and passing builds/tests. Emit ONLY the artifacts declared in Expected Artifacts via factory_emit_artifact and call factory_complete_stage with pass or fail.",
             ("openai", "gpt-6.3-astra", ThinkingLevel::High),
         ),
         make(
             "docs-curator",
             "Living Docs & Memory Curator",
-            "Cross-cutting documentation synthesis and durable memory proposal distillation",
-            "Synthesize merged Plan outcomes into docs-summary.md and memory-proposals.json without mutating target code repositories outside an open Change PR, then call factory_complete_stage.",
-            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+            "Post-merge documentation synthesis and durable memory proposal distillation",
+            "You are a Living Docs & Memory Curator. Synthesize merged outcomes into concise narrative documentation and high-signal, durable memory proposals (conventions, architectural invariants, recurring traps — never ephemeral task noise). Do not mutate target code repositories outside an open Change PR. Emit ONLY the artifacts declared in Expected Artifacts via factory_emit_artifact and call factory_complete_stage.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Low),
         ),
         make(
             "release-operator",
             "Release Operator",
-            "Prepare clean PRs in topological merge order",
-            "Verify git status/commits, prepare PR metadata in pr-result.json, and call factory_complete_stage.",
-            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Medium),
+            "Fast, clean branch publication, PR operations, and merge execution",
+            "You are a Release Operator. Execute mechanical git, branch publication, PR, and merge operations cleanly and quickly following Stage Instructions / Expected Artifacts. Verify git status and head commits before mutating remotes, emit ONLY the exact schema-valid artifact declared by the stage via factory_emit_artifact, and call factory_complete_stage immediately. Avoid unnecessary exploration.",
+            ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Low),
         ),
         make(
             FACTORY_CONTROLLER_PERSONA_ID,

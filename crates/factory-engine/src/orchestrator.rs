@@ -671,6 +671,7 @@ impl FactoryEngine {
             return Err(err);
         }
 
+        let v1_prompt = build_v1_stage_prompt(&first_stage, 1, None, &requirement);
         let launch_res = self
             .launch_stage_attempt(
                 store,
@@ -679,10 +680,7 @@ impl FactoryEngine {
                 &run,
                 &attempt,
                 &first_persona,
-                &format!(
-                    "# Stage: {}\n\n## Requirement: {}\n\n{}\n",
-                    first_stage.id, requirement.title, requirement.description
-                ),
+                &v1_prompt,
             )
             .await;
 
@@ -988,13 +986,11 @@ impl FactoryEngine {
                 reason,
             } => {
                 let target_stage = find_stage(&workflow, target_stage_id)?;
-                let mut prompt = format!(
-                    "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
-                    target_stage_id,
-                    next_attempt_no,
-                    reason,
-                    requirement.title,
-                    requirement.description
+                let mut prompt = build_v1_stage_prompt(
+                    target_stage,
+                    *next_attempt_no,
+                    Some(reason),
+                    &requirement,
                 );
                 let recovery_prompt = operator_note.as_deref().map(|note_text| {
                     let decision_lbl = if approved {
@@ -1220,13 +1216,11 @@ impl FactoryEngine {
                     Ok((persona, next_attempt))
                 })?;
 
-                let prompt = format!(
-                    "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
-                    target_stage_id,
-                    next_attempt_no,
-                    reason,
-                    requirement.title,
-                    requirement.description
+                let prompt = build_v1_stage_prompt(
+                    target_stage,
+                    *next_attempt_no,
+                    Some(reason),
+                    requirement,
                 );
                 let launched = match self
                     .launch_stage_attempt(
@@ -1784,6 +1778,25 @@ impl FactoryEngine {
             )?;
         }
 
+        // Compute allowed transitions ONCE so `stage-context.json` and `StageLaunchConfig`
+        // (validated by `factory_complete_stage`) can never diverge!
+        let allowed_transitions = compute_stage_allowed_transitions(run, attempt);
+
+        // Phase D4 #14: Stage bounded, secret-free `inputs/stage-context.json` (<= 128 KiB) and
+        // latest verified scope artifacts under `inputs/prior-artifacts/` (<= 256 KiB/file, 1 MiB cap)
+        // for zero-inbound read-only worker context tools!
+        self.stage_worker_context_inputs(
+            store,
+            project,
+            requirement,
+            run,
+            attempt,
+            persona,
+            &stage_dir,
+            &allowed_transitions,
+        )
+        .await?;
+
         // P1 #4: If this Workflow v2 stage declares `artifact_inputs` (e.g. `conflict_resolve` or
         // `merge_verify`), verify EVERY required input against its independently pinned `manifest_sha256`
         // from coordinator SQLite and materialize the verified files into `stages/<attempt.id>/inputs/`
@@ -1880,33 +1893,6 @@ impl FactoryEngine {
         effective_persona.models = resolved_harness_profile
             .effective_models_for_persona(persona)
             .to_vec();
-
-        // Item #8: Resolve declared outgoing transition keys for this stage so `factory-bridge.ts`
-        // can fail-fast inside `factory_complete_stage` if the model echoes an invalid key like `human:approve`!
-        let allowed_transitions: Vec<String> = if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
-            vec![
-                "reingest".into(),
-                "retry_stage".into(),
-                "escalate".into(),
-            ]
-        } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
-            parse_and_validate_workflow_v2(&run.workflow_yaml)
-                .ok()
-                .and_then(|wf| {
-                    find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
-                        .ok()
-                        .map(|st| {
-                            let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
-                            if !keys.iter().any(|k| k == "$needs_intervention") {
-                                keys.push("$needs_intervention".into());
-                            }
-                            keys
-                        })
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
 
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
@@ -2961,6 +2947,74 @@ impl FactoryEngine {
                         created_at_ms: now_ms,
                     });
                     evaluated_v2_docs = Some(summary);
+                }
+
+                // Phase D4 #19 & P0-1: Propagate any verification error on `verification-report.md`
+                // (never silently replacing a corrupt/mismatched registered report!), append the
+                // deterministic Engine Checks Summary footer inside bounded markers, and write to
+                // an immutable content-addressed filename so the original file is NEVER mutated
+                // before the consuming SQLite transition commits!
+                let declares_verify_report = st_spec
+                    .outputs
+                    .iter()
+                    .any(|o| o.trim().trim_start_matches("artifacts/") == "verification-report.md");
+                if declares_verify_report
+                    && (evaluated_v2_arch.is_some() || evaluated_v2_docs.is_some())
+                {
+                    let existing_report = self
+                        .resolve_verified_stage_artifact_utf8(
+                            store,
+                            &completed_attempt.id,
+                            "verification-report.md",
+                            None,
+                        )
+                        .await?
+                        .unwrap_or_else(|| {
+                            format!(
+                                "# Verification Report — `{}` (Attempt #{})\n\n_(Stage passed; no narrative report was emitted by the agent.)_\n",
+                                completed_attempt.stage_id, completed_attempt.attempt_no
+                            )
+                        });
+                    let merged_md = append_engine_checks_footer(
+                        &existing_report,
+                        evaluated_v2_arch.as_ref(),
+                        evaluated_v2_docs.as_ref(),
+                    );
+                    let merged_bytes = merged_md.as_bytes();
+                    let sha = sha256_hex(merged_bytes);
+                    let file_name = format!("verification-report-{}.md", &sha[..16]);
+                    let rel_path = format!("artifacts/{file_name}");
+                    let existing_art_id: Option<String> = with_store(store, |s| {
+                        Ok(s.list_artifacts()?
+                            .into_iter()
+                            .rev()
+                            .find(|a| {
+                                a.attempt_id == completed_attempt.id
+                                    && a.name == "verification-report.md"
+                            })
+                            .map(|a| a.id))
+                    })?;
+                    let art_id = existing_art_id.unwrap_or_else(|| {
+                        format!(
+                            "art-vrep-{}",
+                            &sha256_hex(
+                                format!("{}:verification-report.md", completed_attempt.id)
+                                    .as_bytes()
+                            )[..16]
+                        )
+                    });
+                    self.transport
+                        .write_file_atomic(&stage_artifacts_dir.join(&file_name), merged_bytes)
+                        .await?;
+                    evaluated_artifacts.push(ArtifactRecord {
+                        id: art_id,
+                        attempt_id: completed_attempt.id.clone(),
+                        name: "verification-report.md".into(),
+                        sha256: sha,
+                        rel_path,
+                        mime_type: "text/markdown".into(),
+                        created_at_ms: now_ms,
+                    });
                 }
             }
 
@@ -13863,6 +13917,447 @@ impl FactoryEngine {
         }
     }
 
+    /// Stage bounded, secret-free `inputs/stage-context.json` (`<= 128 KiB`) and latest verified
+    /// prior scope artifacts (`<= 256 KiB/file`, `1 MiB` total cap) into `<stage_dir>/inputs/`
+    /// for zero-inbound worker harness tools (`factory_get_run_context`, `factory_get_plan`,
+    /// `factory_read_artifact`, `factory_get_feedback` — Phase D4 #14).
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_worker_context_inputs(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        requirement: &Requirement,
+        run: &Run,
+        attempt: &StageAttempt,
+        persona: &ResolvedPersona,
+        stage_dir: &Path,
+        allowed_transitions: &[String],
+    ) -> EngineResult<()> {
+        const MAX_CONTEXT_JSON_BYTES: usize = 128 * 1024;
+        const MAX_PRIOR_ARTIFACT_BYTES: usize = 256 * 1024;
+        const MAX_PRIOR_ARTIFACTS_TOTAL_BYTES: usize = 1024 * 1024;
+
+        let inputs_dir = stage_dir.join("inputs");
+        let prior_dir = inputs_dir.join("prior-artifacts");
+        self.transport.ensure_dir(&prior_dir).await?;
+
+        let (
+            active_plan,
+            changes,
+            all_prs,
+            all_attempts,
+            all_artifacts,
+            all_gates,
+            run_comments,
+            ext_events,
+        ) = with_store(store, |s| {
+            let active_plan = s.get_active_plan(&run.id)?.or_else(|| {
+                s.list_plans(Some(&run.id))
+                    .ok()?
+                    .into_iter()
+                    .max_by_key(|p| p.version)
+            });
+            let changes = match active_plan.as_ref() {
+                Some(p) => s.list_changes(Some(&run.id), Some(&p.id))?,
+                None => s.list_changes(Some(&run.id), None)?,
+            };
+            let all_prs: Vec<ChangeRepoPr> = s
+                .list_change_repo_prs(None)?
+                .into_iter()
+                .filter(|pr| pr.run_id == run.id)
+                .collect();
+            let all_attempts = s.list_stage_attempts(Some(&run.id))?;
+            let all_artifacts = s.list_artifacts()?;
+            let all_gates: Vec<GateRecord> = s
+                .list_gates(false)?
+                .into_iter()
+                .filter(|g| g.run_id == run.id && g.status == GateStatus::Resolved)
+                .collect();
+            let run_comments = s.list_run_comments(Some(&run.id))?;
+            let ext_events = s.list_external_event_ledger_for_run(&run.id, 200)?;
+            Ok((
+                active_plan,
+                changes,
+                all_prs,
+                all_attempts,
+                all_artifacts,
+                all_gates,
+                run_comments,
+                ext_events,
+            ))
+        })?;
+
+        let attempt_by_id: std::collections::BTreeMap<&str, &StageAttempt> =
+            all_attempts.iter().map(|a| (a.id.as_str(), a)).collect();
+
+        // Select the latest verified artifact per name in `(run_id, change_id)` scope (falling
+        // back to Run-level `change_id: None` artifacts for Change-scoped stages).
+        let mut latest_by_name: std::collections::BTreeMap<
+            String,
+            (&ArtifactRecord, &StageAttempt),
+        > = std::collections::BTreeMap::new();
+        for art in &all_artifacts {
+            if art.attempt_id == attempt.id {
+                continue;
+            }
+            let Some(prod_att) = attempt_by_id.get(art.attempt_id.as_str()).copied() else {
+                continue;
+            };
+            // Phase D4 P1-1: Accept BOTH `Succeeded` attempts AND explicitly backtracked review
+            // attempts (`BacktrackImplement` / `BacktrackPlan`) so remediation cycles receive the
+            // failing review's `verification-report.md`! Aborted/unrelated crashes stay excluded.
+            let eligible_producer = prod_att.status == StageAttemptStatus::Succeeded
+                || (prod_att.status == StageAttemptStatus::Failed
+                    && matches!(
+                        prod_att.verdict,
+                        Some(StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan)
+                    ));
+            if !eligible_producer {
+                continue;
+            }
+            let in_scope = match (&attempt.change_id, &prod_att.change_id) {
+                (Some(cur_cid), Some(prod_cid)) => cur_cid == prod_cid,
+                (Some(_), None) => true,
+                (None, None) => true,
+                (None, Some(_)) => true,
+            };
+            if !in_scope {
+                continue;
+            }
+            let clean_name = art.name.trim();
+            if clean_name.is_empty()
+                || clean_name.contains('/')
+                || clean_name.contains('\\')
+                || clean_name.contains("..")
+                || clean_name.chars().any(|c| c.is_control())
+            {
+                continue;
+            }
+            let replace = match latest_by_name.get(clean_name) {
+                None => true,
+                Some((prev_art, prev_att)) => {
+                    let prev_same_change = prev_att.change_id == attempt.change_id;
+                    let cur_same_change = prod_att.change_id == attempt.change_id;
+                    if cur_same_change != prev_same_change {
+                        cur_same_change
+                    } else {
+                        (art.created_at_ms, prod_att.attempt_no)
+                            > (prev_art.created_at_ms, prev_att.attempt_no)
+                    }
+                }
+            };
+            if replace {
+                latest_by_name.insert(clean_name.to_string(), (art, prod_att));
+            }
+        }
+
+        // Phase D4 P2: Prioritize high-signal review & planning artifacts first so the 1 MiB
+        // staging cap never drops `verification-report.md` or `plan.yaml`, and list any omitted names!
+        let artifact_priority = |name: &str| -> u8 {
+            match name {
+                "verification-report.md" => 0,
+                "plan.yaml" => 1,
+                "plan.md" => 2,
+                "discovery.md" => 3,
+                "decisions.md" => 4,
+                "engine-arch-check.json" => 5,
+                "docs-check.json" => 6,
+                "test-report.json" => 7,
+                _ => 20,
+            }
+        };
+        let mut ordered_candidates: Vec<(String, (&ArtifactRecord, &StageAttempt))> =
+            latest_by_name.into_iter().collect();
+        ordered_candidates.sort_by(|a, b| {
+            artifact_priority(&a.0)
+                .cmp(&artifact_priority(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut staged_artifacts_meta: Vec<serde_json::Value> = Vec::new();
+        let mut omitted_artifacts: Vec<String> = Vec::new();
+        let mut total_staged_bytes = 0usize;
+        let pinned_stages_root = self.run_work_root(run).join("stages");
+        for (name, (art, prod_att)) in ordered_candidates {
+            if total_staged_bytes >= MAX_PRIOR_ARTIFACTS_TOTAL_BYTES {
+                omitted_artifacts.push(name);
+                continue;
+            }
+            let src_stage_dir = pinned_stages_root.join(&art.attempt_id);
+            let rel_within_artifacts = art
+                .rel_path
+                .strip_prefix("artifacts/")
+                .unwrap_or(art.rel_path.as_str());
+            if rel_within_artifacts.is_empty()
+                || rel_within_artifacts.contains('/')
+                || rel_within_artifacts.contains('\\')
+                || rel_within_artifacts.contains("..")
+            {
+                continue;
+            }
+            let remaining = MAX_PRIOR_ARTIFACTS_TOTAL_BYTES.saturating_sub(total_staged_bytes);
+            let cap = remaining.min(MAX_PRIOR_ARTIFACT_BYTES);
+            if cap == 0 {
+                omitted_artifacts.push(name);
+                continue;
+            }
+            let src_arts_dir = src_stage_dir.join("artifacts");
+            let Ok(Some((bytes, truncated))) = self
+                .transport
+                .read_bounded_contained_file(&src_arts_dir, rel_within_artifacts, cap)
+                .await
+            else {
+                continue;
+            };
+            if truncated {
+                omitted_artifacts.push(name);
+                continue;
+            }
+            if sha256_hex(&bytes) != art.sha256 {
+                continue;
+            }
+            let dest_path = prior_dir.join(&name);
+            if self
+                .transport
+                .write_file_atomic(&dest_path, &bytes)
+                .await
+                .is_ok()
+            {
+                total_staged_bytes = total_staged_bytes.saturating_add(bytes.len());
+                staged_artifacts_meta.push(serde_json::json!({
+                    "name": name,
+                    "staged_file": name,
+                    "attempt_id": art.attempt_id,
+                    "stage_id": prod_att.stage_id,
+                    "attempt_no": prod_att.attempt_no,
+                    "size_bytes": bytes.len(),
+                    "sha256": art.sha256,
+                }));
+            }
+        }
+
+        let current_change = attempt
+            .change_id
+            .as_deref()
+            .and_then(|cid| changes.iter().find(|c| c.id == cid));
+        let run_pr_keys: std::collections::BTreeSet<(String, u32)> = all_prs
+            .iter()
+            .filter_map(|p| Some((p.repo_id.clone(), p.pr_number?)))
+            .collect();
+
+        let pr_comments_json: Vec<serde_json::Value> = ext_events
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev.event_type.as_str(),
+                    "review_comment" | "changes_requested"
+                ) && run_pr_keys.contains(&(ev.repo_id.clone(), ev.pr_number))
+            })
+            .filter_map(|ev| {
+                let parsed = serde_json::from_str::<serde_json::Value>(&ev.payload_json).ok()?;
+                if let Some(ref cur_cid) = attempt.change_id
+                    && let Some(ev_cid) = parsed.get("change_id").and_then(|v| v.as_str())
+                    && ev_cid != cur_cid
+                {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "repo_id": ev.repo_id,
+                    "pr_number": ev.pr_number,
+                    "event_type": ev.event_type,
+                    "author": sanitize_worker_context_text(parsed.get("author").and_then(|v| v.as_str()).unwrap_or("reviewer")),
+                    "body": sanitize_worker_context_text(parsed.get("body").and_then(|v| v.as_str()).unwrap_or("")),
+                    "path": parsed.get("path").and_then(|v| v.as_str()).map(sanitize_worker_context_text),
+                    "line": parsed.get("line").and_then(|v| v.as_u64()),
+                    "comment_url": parsed
+                        .get("comment_url")
+                        .and_then(|v| v.as_str())
+                        .and_then(sanitize_worker_https_url),
+                    "ts_ms": ev.observed_at_ms,
+                }))
+            })
+            .take(50)
+            .collect();
+
+        // Phase D4 P0-3: Project gate responses strictly to allowlisted worker-safe fields and
+        // scrub any secret-looking patterns before writing worker-visible `stage-context.json`!
+        let gate_decisions_json: Vec<serde_json::Value> = all_gates
+            .into_iter()
+            .map(|g| {
+                let stage_id = attempt_by_id
+                    .get(g.attempt_id.as_str())
+                    .map(|a| a.stage_id.as_str())
+                    .unwrap_or("");
+                serde_json::json!({
+                    "gate_id": g.id,
+                    "stage_id": stage_id,
+                    "gate_type": g.gate_type,
+                    "response": g.response.as_ref().map(project_worker_safe_gate_response),
+                    "resolved_at_ms": g.resolved_at_ms,
+                })
+            })
+            .collect();
+
+        let operator_comments_json: Vec<serde_json::Value> = run_comments
+            .into_iter()
+            .map(|c| {
+                serde_json::json!({
+                    "stage_id": c.stage_id,
+                    "attempt_id": c.attempt_id,
+                    "body": sanitize_worker_context_text(&c.body),
+                    "created_at_ms": c.created_at_ms,
+                })
+            })
+            .collect();
+
+        let safe_workflow_params: std::collections::BTreeMap<String, serde_json::Value> = run
+            .workflow_params
+            .iter()
+            .filter(|(k, _)| !is_sensitive_worker_key(k))
+            .map(|(k, v)| {
+                let safe_v = match v {
+                    WorkflowParamValue::String(s) => {
+                        serde_json::Value::String(sanitize_worker_context_text(s))
+                    }
+                    WorkflowParamValue::Bool(b) => serde_json::Value::Bool(*b),
+                    WorkflowParamValue::Int(i) => serde_json::json!(i),
+                };
+                (k.clone(), safe_v)
+            })
+            .collect();
+
+        let changes_json: Vec<serde_json::Value> = changes
+            .iter()
+            .map(|c| {
+                let c_prs: Vec<serde_json::Value> = all_prs
+                    .iter()
+                    .filter(|p| p.change_id == c.id)
+                    .map(|p| {
+                        serde_json::json!({
+                            "repo_slug": p.repo_slug,
+                            "pr_number": p.pr_number,
+                            "state": p.state,
+                            "pr_url": p.pr_url.as_deref().and_then(sanitize_worker_https_url),
+                            "branch": p.branch,
+                            "base_branch": p.base_branch,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": c.id,
+                    "slug": c.slug,
+                    "title": sanitize_worker_context_text(&c.title),
+                    "status": c.status,
+                    "current_stage": c.current_stage,
+                    "depends_on": c.depends_on,
+                    "review_cycle_count": c.review_cycle_count,
+                    "prs": c_prs,
+                })
+            })
+            .collect();
+
+        let plan_json = active_plan.as_ref().map(|p| {
+            serde_json::json!({
+                "plan_id": p.id,
+                "version": p.version,
+                "status": p.status,
+                "summary": sanitize_worker_context_text(&p.summary),
+                "plan_yaml": sanitize_worker_context_text(&p.plan_yaml),
+                "changes": changes_json,
+            })
+        });
+
+        let mut ctx_val = serde_json::json!({
+            "schema_version": 1,
+            "run": {
+                "run_id": run.id,
+                "requirement_id": requirement.id,
+                "requirement_slug": requirement.slug,
+                "requirement_title": sanitize_worker_context_text(&requirement.title),
+                "project_id": project.id,
+                "project_slug": project.slug,
+                "project_name": project.name,
+                "workflow_id": run.workflow_id,
+                "workflow_params": safe_workflow_params,
+                "pinned_delivery_modes": run.pinned_delivery_modes,
+                "stage_id": attempt.stage_id,
+                "stage_label": attempt.stage_label,
+                "attempt_id": attempt.id,
+                "attempt_no": attempt.attempt_no,
+                "change_id": attempt.change_id,
+                "change_slug": current_change.map(|c| c.slug.as_str()),
+                "review_cycle_count": current_change.map(|c| c.review_cycle_count).unwrap_or(0),
+                "allowed_transitions": allowed_transitions,
+                "stage_budget_cap_usd": persona.stage_budget_cap_usd,
+            },
+            "plan": plan_json,
+            "artifacts": staged_artifacts_meta,
+            "omitted_artifacts": omitted_artifacts,
+            "feedback": {
+                "gate_decisions": gate_decisions_json,
+                "operator_comments": operator_comments_json,
+                "pr_comments": pr_comments_json,
+            },
+        });
+
+        // Phase D4 P1-2: Hard guaranteed <= 128 KiB valid JSON cap on `stage-context.json`!
+        let mut bytes = serde_json::to_vec_pretty(&ctx_val)?;
+        if bytes.len() > MAX_CONTEXT_JSON_BYTES {
+            if let Some(p_obj) = ctx_val.get_mut("plan").and_then(|v| v.as_object_mut()) {
+                p_obj.insert(
+                    "plan_yaml".into(),
+                    serde_json::Value::String(
+                        "(omitted due to 128 KiB cap — call factory_read_artifact(name='plan.yaml'))".into(),
+                    ),
+                );
+            }
+            bytes = serde_json::to_vec(&ctx_val)?;
+        }
+        if bytes.len() > MAX_CONTEXT_JSON_BYTES {
+            if let Some(fb) = ctx_val.get_mut("feedback").and_then(|v| v.as_object_mut()) {
+                fb.insert("gate_decisions".into(), serde_json::json!([]));
+                fb.insert("operator_comments".into(), serde_json::json!([]));
+            }
+            bytes = serde_json::to_vec(&ctx_val)?;
+        }
+        if bytes.len() > MAX_CONTEXT_JSON_BYTES {
+            if let Some(fb) = ctx_val.get_mut("feedback").and_then(|v| v.as_object_mut()) {
+                fb.insert("pr_comments".into(), serde_json::json!([]));
+            }
+            if let Some(p_obj) = ctx_val.get_mut("plan").and_then(|v| v.as_object_mut()) {
+                if let Some(sum) = p_obj.get("summary").and_then(|v| v.as_str()) {
+                    let short: String = sum.chars().take(512).collect();
+                    p_obj.insert("summary".into(), serde_json::Value::String(short));
+                }
+                p_obj.insert("changes".into(), serde_json::json!([]));
+            }
+            bytes = serde_json::to_vec(&ctx_val)?;
+        }
+        if bytes.len() > MAX_CONTEXT_JSON_BYTES {
+            let minimal = serde_json::json!({
+                "schema_version": 1,
+                "truncated": true,
+                "run": {
+                    "run_id": run.id,
+                    "stage_id": attempt.stage_id,
+                    "attempt_id": attempt.id,
+                    "attempt_no": attempt.attempt_no,
+                    "change_id": attempt.change_id,
+                    "allowed_transitions": allowed_transitions,
+                },
+                "plan": null,
+                "artifacts": [],
+                "feedback": { "gate_decisions": [], "operator_comments": [], "pr_comments": [] }
+            });
+            bytes = serde_json::to_vec(&minimal)?;
+        }
+
+        self.transport
+            .write_file_atomic(&inputs_dir.join("stage-context.json"), &bytes)
+            .await?;
+        Ok(())
+    }
+
     /// `memory-proposals.json`) via `self.transport` after controller repair publication (PR 0 P0 #4).
     async fn read_verified_completion_inputs_on_transport(
         &self,
@@ -14055,24 +14550,34 @@ impl FactoryEngine {
                     prompt,
                 )
             } else {
-                let legacy_max_retries = parse_and_validate_workflow(&run.workflow_yaml)
-                    .ok()
-                    .and_then(|wf| {
-                        find_stage(&wf, &stuck_attempt.stage_id)
-                            .ok()
-                            .map(|st| st.max_retries.saturating_add(1))
-                    });
-                let pid = stuck_attempt.persona_id.clone().ok_or_else(|| {
-                    EngineError::InvalidState(format!(
-                        "stage `{}` has no persona to retry",
-                        stuck_attempt.stage_id
-                    ))
-                })?;
-                let prompt = build_v2_stage_prompt_fallback(
-                    requirement,
-                    &stuck_attempt.stage_id,
-                    Some(transition_reason),
-                );
+                let legacy_wf = parse_and_validate_workflow(&run.workflow_yaml).ok();
+                let legacy_stage = legacy_wf
+                    .as_ref()
+                    .and_then(|wf| find_stage(wf, &stuck_attempt.stage_id).ok());
+                let legacy_max_retries = legacy_stage.map(|st| st.max_retries.saturating_add(1));
+                let pid = stuck_attempt
+                    .persona_id
+                    .clone()
+                    .or_else(|| legacy_stage.map(|st| st.persona.clone()))
+                    .ok_or_else(|| {
+                        EngineError::InvalidState(format!(
+                            "stage `{}` has no persona to retry",
+                            stuck_attempt.stage_id
+                        ))
+                    })?;
+                let prompt = match legacy_stage {
+                    Some(st) => build_v1_stage_prompt(
+                        st,
+                        next_attempt_no,
+                        Some(transition_reason),
+                        requirement,
+                    ),
+                    None => build_v2_stage_prompt_fallback(
+                        requirement,
+                        &stuck_attempt.stage_id,
+                        Some(transition_reason),
+                    ),
+                };
                 (
                     pid,
                     legacy_max_retries,
@@ -15277,15 +15782,30 @@ fn build_v2_stage_prompt(
         out.push_str(&valid_keys.join(", "));
         out.push_str(". Never echo an incoming trigger (e.g. `human:approve` or `sensor:…`) as `transition`.");
     }
-    if let Some(prompt) = stage
-        .prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
+    let combined_instructions: Option<String> = match (
+        stage
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        stage
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(instr), Some(prompt)) if instr != prompt => Some(format!("{instr}\n\n{prompt}")),
+        (Some(instr), _) => Some(instr.to_string()),
+        (None, Some(prompt)) => Some(prompt.to_string()),
+        (None, None) => None,
+    };
+    if let Some(instr) = combined_instructions {
         out.push_str("\n\n## Stage Instructions\n");
-        out.push_str(prompt);
+        out.push_str(&instr);
     }
+    out.push_str(
+        "\n\n## Factory Context Tools (Read-Only, Zero-Network)\nUse `factory_get_run_context`, `factory_get_plan`, `factory_read_artifact` (omit `name` to list prior verified artifacts), and `factory_get_feedback` whenever you need Run/Plan state, prior artifacts, or review/operator feedback without guessing.",
+    );
     if !stage.outputs.is_empty() {
         out.push_str(
             "\n\n## Expected Artifacts\nEmit via `factory_emit_artifact(name=..., content=...)` (writes to the stage's managed `artifacts/` directory — do NOT look for an `artifacts/` folder inside the git repo working directory): ",
@@ -15312,6 +15832,295 @@ fn build_v2_stage_prompt(
         );
     }
     out
+}
+
+fn build_v1_stage_prompt(
+    stage: &WorkflowStageSpec,
+    attempt_no: u32,
+    reason: Option<&str>,
+    req: &Requirement,
+) -> String {
+    let mut out = match reason {
+        Some(r) => format!(
+            "# Stage: {} (Attempt #{attempt_no})\nTransition: {r}\n\n## Requirement: {}\n\n{}\n",
+            stage.id, req.title, req.description
+        ),
+        None => format!(
+            "# Stage: {}\n\n## Requirement: {}\n\n{}\n",
+            stage.id, req.title, req.description
+        ),
+    };
+    if !stage.outputs.is_empty() {
+        out.push_str(
+            "\n## Expected Artifacts\nEmit via `factory_emit_artifact(name=..., content=...)`: ",
+        );
+        out.push_str(
+            &stage
+                .outputs
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+fn compute_stage_allowed_transitions(run: &Run, attempt: &StageAttempt) -> Vec<String> {
+    if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+        vec!["reingest".into(), "retry_stage".into(), "escalate".into()]
+    } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
+        parse_and_validate_workflow_v2(&run.workflow_yaml)
+            .ok()
+            .and_then(|wf| {
+                find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
+                    .ok()
+                    .map(|st| {
+                        let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
+                        if !keys.iter().any(|k| k == "$needs_intervention") {
+                            keys.push("$needs_intervention".into());
+                        }
+                        keys
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_sensitive_worker_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "credential",
+        "private_key",
+        "auth",
+        "cookie",
+        "bearer",
+        "access_key",
+        "signing_key",
+        "session_key",
+    ]
+    .iter()
+    .any(|pat| kl.contains(pat))
+}
+
+fn contains_sensitive_token_shape(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let has_kv_secret = [
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "access_token=",
+        "auth_token=",
+        "private_key=",
+        "authorization:",
+        "bearer ",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat));
+    let has_token_prefix = [
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "npm_",
+        "pypi-",
+    ]
+    .iter()
+    .any(|pref| lower.contains(pref));
+    has_kv_secret || has_token_prefix
+}
+
+fn sanitize_worker_context_text(raw: &str) -> String {
+    // Scrub common credential/secret token shapes AND complete multiline PEM blocks (including
+    // inline PEM openers like `key="-----BEGIN ... PRIVATE KEY-----"`) before writing
+    // worker-visible `stage-context.json`!
+    let mut out = String::with_capacity(raw.len());
+    let mut in_pem_block = false;
+    for line in raw.split_inclusive('\n') {
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+        if in_pem_block {
+            if line.contains("-----END ") && line.contains("-----") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        if line.contains("-----BEGIN ") && (line.contains("PRIVATE KEY") || line.contains("SECRET"))
+        {
+            if !line.contains("-----END ") {
+                in_pem_block = true;
+            }
+            out.push_str("[REDACTED_PEM_BLOCK]");
+            out.push_str(newline);
+            continue;
+        }
+        if contains_sensitive_token_shape(line) {
+            out.push_str("[REDACTED_SENSITIVE_LINE]");
+            out.push_str(newline);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn sanitize_worker_https_url(raw: &str) -> Option<String> {
+    // Reject ANY whitespace or control characters BEFORE trimming!
+    if raw.is_empty()
+        || !raw.starts_with("https://")
+        || raw.len() > 600
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let after_scheme = &raw["https://".len()..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    let rest = &after_scheme[auth_end..];
+    let (path_and_query, frag_opt) = match rest.split_once('#') {
+        Some((pq, f)) => (pq, Some(f)),
+        None => (rest, None),
+    };
+    let path_only = path_and_query
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(path_and_query);
+    if !path_only.is_empty() && !path_only.starts_with('/') {
+        return None;
+    }
+    // Screen preserved URL path against sensitive token shapes!
+    if contains_sensitive_token_shape(path_only) {
+        return None;
+    }
+    // Preserve ONLY benign anchor fragments (e.g. `#discussion_r123`, `#issuecomment-456`) with
+    // strictly `[A-Za-z0-9_-]` chars AND zero sensitive token prefixes!
+    let safe_frag = frag_opt.filter(|f| {
+        !f.is_empty()
+            && f.len() <= 80
+            && f.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && !contains_sensitive_token_shape(f)
+    });
+    match safe_frag {
+        Some(f) => Some(format!("https://{authority}{path_only}#{f}")),
+        None => Some(format!("https://{authority}{path_only}")),
+    }
+}
+
+fn sanitize_worker_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(sanitize_worker_context_text(s)),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_worker_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, val) in map {
+                if is_sensitive_worker_key(k) {
+                    continue;
+                }
+                clean.insert(k.clone(), sanitize_worker_json_value(val));
+            }
+            serde_json::Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+fn project_worker_safe_gate_response(resp: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = resp.as_object() else {
+        return serde_json::Value::Null;
+    };
+    // Strictly allowlist worker-relevant human gate fields (dropping arbitrary unallowlisted keys!).
+    let mut projected = serde_json::Map::new();
+    for key in ["transition", "approved", "note", "feedback", "answers"] {
+        if let Some(val) = obj.get(key) {
+            projected.insert(key.to_string(), sanitize_worker_json_value(val));
+        }
+    }
+    serde_json::Value::Object(projected)
+}
+
+fn append_engine_checks_footer(
+    existing_markdown: &str,
+    arch: Option<&ArchCheckReport>,
+    docs: Option<&DocsCheckSummary>,
+) -> String {
+    const START_MARK: &str = "<!-- factory:engine-checks-start -->";
+    const END_MARK: &str = "<!-- factory:engine-checks-end -->";
+
+    // Build the bounded coordinator-owned footer block.
+    let mut block = String::from(START_MARK);
+    block.push_str("\n---\n## Engine Verification Summary (Coordinator-Verified)\n");
+    if let Some(rep) = arch {
+        block.push_str(&format!(
+            "\n### Cross-Architecture Check\n- **Verdict:** `{:?}` ({} violation(s))\n",
+            rep.verdict,
+            rep.violations.len()
+        ));
+        for v in &rep.violations {
+            block.push_str(&format!(
+                "  - `[{:?} / {:?}]` **{}** (`{}:{}`): {}\n",
+                v.severity, v.origin, v.rule_ref, v.repo, v.file, v.summary
+            ));
+        }
+    }
+    if let Some(doc) = docs {
+        block.push_str(&format!(
+            "\n### Living Documentation Check\n- **Status:** `{:?}` ({} code file(s) changed, {} doc file(s) updated)\n- **Summary:** {}\n",
+            doc.status,
+            doc.code_files_changed,
+            doc.docs_files_changed.len(),
+            doc.summary
+        ));
+    }
+    block.push_str(END_MARK);
+
+    // Replace ONLY the bounded marker region when present (preserving any narrative written after
+    // a prior cycle's footer — Phase D4 P1-3!).
+    if let Some(start_idx) = existing_markdown.find(START_MARK)
+        && let Some(end_rel) = existing_markdown[start_idx..].find(END_MARK)
+    {
+        let end_idx = start_idx + end_rel + END_MARK.len();
+        let before = existing_markdown[..start_idx].trim_end();
+        let after = existing_markdown[end_idx..].trim();
+        return if after.is_empty() {
+            format!("{before}\n\n{block}\n")
+        } else {
+            format!("{before}\n\n{after}\n\n{block}\n")
+        };
+    }
+
+    format!("{}\n\n{block}\n", existing_markdown.trim_end())
 }
 
 fn load_run_context(

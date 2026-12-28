@@ -161,12 +161,12 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::High,
+                    thinking: ThinkingLevel::Medium,
                 },
                 ModelSpec {
                     provider: "openai".into(),
                     id: "gpt-6.3-astra".into(),
-                    thinking: ThinkingLevel::High,
+                    thinking: ThinkingLevel::Medium,
                 },
                 ModelSpec {
                     provider: "google".into(),
@@ -232,19 +232,19 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
         ResolvedPersona {
             id: "release-operator".into(),
             name: "Release Operator".into(),
-            role: "Prepare PR descriptions, verify clean branches, and emit pr-result.json".into(),
-            system_instructions: "Open clean PRs in topological merge order after human sign-off."
+            role: "Prepare clean branch pushes, PRs, and merge executions".into(),
+            system_instructions: "Open clean PRs or execute merges in topological order."
                 .into(),
             models: vec![
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
                 ModelSpec {
                     provider: "openai".into(),
                     id: "gpt-6.3-astra".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
             ],
             max_transient_errors_before_failover: 2,
@@ -287,6 +287,30 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
             mcp_allowlist: McpAllowlist::default(),
         },
         ResolvedPersona {
+            id: "spec-analyst".into(),
+            name: "Specification & Requirements Analyst".into(),
+            role: "Author crisp requirements, PRDs, spec deltas, and structured research syntheses"
+                .into(),
+            system_instructions: "Distill goals, constraints, and edge cases into unambiguous acceptance criteria and non-goals.".into(),
+            models: vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+            max_transient_errors_before_failover: 2,
+            stage_budget_cap_usd: Some(2.50),
+            skills: vec![],
+            extensions: vec!["factory-bridge.ts".into()],
+            mcp_allowlist: McpAllowlist::default(),
+        },
+        ResolvedPersona {
             id: "docs-curator".into(),
             name: "Docs Curator".into(),
             role: "Keep evergreen architecture docs, living glossaries, and repository runbooks synchronized with code changes".into(),
@@ -297,12 +321,12 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
                 ModelSpec {
                     provider: "google".into(),
                     id: "gemini-2.5-pro".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
             ],
             max_transient_errors_before_failover: 2,

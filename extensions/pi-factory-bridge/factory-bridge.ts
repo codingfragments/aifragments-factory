@@ -2200,6 +2200,381 @@ function readContainedRegularArtifact(
   }
 }
 
+/**
+ * Phase D4 #14: Transport-agnostic read-only Worker Context Provider seam.
+ *
+ * In Phase D4, `BundleContextProvider` serves 100% zero-inbound reads strictly from
+ * coordinator-pushed `<stage_dir>/inputs/stage-context.json` and `<stage_dir>/inputs/prior-artifacts/`
+ * (M2 SSH safe with zero inbound network calls). In Phase D5 / Track 4, an optional
+ * coordinator-initiated outbound `ssh -R` reverse-tunnel provider can implement the exact same
+ * interface for live two-way daemon queries without needing a public IP on the operator's laptop.
+ */
+interface WorkerContextBundle {
+  schema_version?: number;
+  run?: Record<string, unknown>;
+  plan?: Record<string, unknown> | null;
+  artifacts?: Array<{
+    name: string;
+    staged_file: string;
+    attempt_id: string;
+    stage_id: string;
+    attempt_no: number;
+    size_bytes: number;
+    sha256: string;
+  }>;
+  feedback?: {
+    gate_decisions?: unknown[];
+    operator_comments?: unknown[];
+    pr_comments?: unknown[];
+  };
+}
+
+interface WorkerContextProvider {
+  getRunContext(): Record<string, unknown> | null;
+  getPlan(): Record<string, unknown> | null;
+  listArtifacts(): NonNullable<WorkerContextBundle["artifacts"]>;
+  readArtifact(
+    name: string,
+    maxBytes?: number
+  ):
+    | { ok: true; name: string; content: string; truncated: boolean; bytes_read: number; size_bytes: number }
+    | { ok: false; error: string };
+  getFeedback(): NonNullable<WorkerContextBundle["feedback"]>;
+}
+
+const MAX_STAGE_CONTEXT_BYTES = 128 * 1024;
+const DEFAULT_READ_ARTIFACT_BYTES = 32 * 1024;
+const MAX_READ_ARTIFACT_BYTES = 128 * 1024;
+
+class BundleContextProvider implements WorkerContextProvider {
+  private readonly stageDir: string;
+  private readonly inputsDir: string;
+  private readonly priorArtifactsDir: string;
+
+  constructor(stageDir: string) {
+    this.stageDir = stageDir;
+    this.inputsDir = path.join(stageDir, "inputs");
+    this.priorArtifactsDir = path.join(this.inputsDir, "prior-artifacts");
+  }
+
+  /**
+   * Verify that every directory component beneath `stageDir` is a non-symlink real directory
+   * physically contained inside canonicalized `stageDir` (Phase D4 P0-2).
+   */
+  private resolveContainedSubdir(segments: string[]): string | null {
+    let realStageRoot: string;
+    try {
+      realStageRoot = fs.realpathSync(this.stageDir);
+    } catch {
+      return null;
+    }
+    let cur = realStageRoot;
+    for (const seg of segments) {
+      const next = path.join(cur, seg);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(next);
+      } catch {
+        return null;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return null;
+      }
+      let realNext: string;
+      try {
+        realNext = fs.realpathSync(next);
+      } catch {
+        return null;
+      }
+      if (path.dirname(realNext) !== cur || !realNext.startsWith(`${realStageRoot}${path.sep}`)) {
+        return null;
+      }
+      cur = realNext;
+    }
+    return cur;
+  }
+
+  private openBoundedContainedFile(
+    realDir: string,
+    filename: string,
+    maxBytes: number
+  ): { ok: true; content: string; truncated: boolean; bytesRead: number; sizeBytes: number } | { ok: false; error: string } {
+    const candidate = path.resolve(realDir, filename);
+    if (path.dirname(candidate) !== realDir) {
+      return { ok: false, error: `Path '${filename}' escapes trusted stage inputs directory.` };
+    }
+    let fd: number | null = null;
+    try {
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      fd = fs.openSync(candidate, flags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        return { ok: false, error: `Refusing non-regular file '${filename}'.` };
+      }
+      const limit = Math.max(1, Math.min(MAX_READ_ARTIFACT_BYTES, Math.floor(maxBytes)));
+      const buf = Buffer.alloc(limit + 1);
+      let totalRead = 0;
+      while (totalRead < buf.length) {
+        const n = fs.readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      const truncated = totalRead > limit;
+      let validLen = Math.min(totalRead, limit);
+      // Trim trailing incomplete multibyte UTF-8 sequence when truncated mid-codepoint!
+      if (truncated && validLen > 0) {
+        let back = 0;
+        while (back < 3 && validLen - back > 0 && (buf[validLen - 1 - back] & 0xc0) === 0x80) {
+          back += 1;
+        }
+        if (validLen - back > 0) {
+          const lead = buf[validLen - 1 - back];
+          const expected =
+            (lead & 0x80) === 0 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+          if (back + 1 < expected) {
+            validLen -= back + 1;
+          }
+        }
+      }
+      const slice = buf.subarray(0, validLen);
+      return {
+        ok: true,
+        content: slice.toString("utf8"),
+        truncated,
+        bytesRead: validLen,
+        sizeBytes: st.size,
+      };
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "ENOENT") {
+        return {
+          ok: false,
+          error: `Prior artifact '${filename}' not found. Call factory_read_artifact without 'name' to list available artifacts.`,
+        };
+      }
+      if (code === "ELOOP") {
+        return { ok: false, error: `Refusing symlinked artifact '${filename}'.` };
+      }
+      return { ok: false, error: `Failed reading '${filename}': ${String(err)}` };
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private loadBundle(): WorkerContextBundle | null {
+    const realInputs = this.resolveContainedSubdir(["inputs"]);
+    if (!realInputs) return null;
+    const read = this.openBoundedContainedFile(
+      realInputs,
+      "stage-context.json",
+      MAX_STAGE_CONTEXT_BYTES
+    );
+    if (!read.ok || read.truncated) return null;
+    try {
+      const parsed = JSON.parse(read.content) as unknown;
+      return typeof parsed === "object" && parsed !== null
+        ? (parsed as WorkerContextBundle)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getRunContext(): Record<string, unknown> | null {
+    return this.loadBundle()?.run ?? null;
+  }
+
+  getPlan(): Record<string, unknown> | null {
+    return this.loadBundle()?.plan ?? null;
+  }
+
+  listArtifacts(): NonNullable<WorkerContextBundle["artifacts"]> {
+    return this.loadBundle()?.artifacts ?? [];
+  }
+
+  readArtifact(
+    rawName: string,
+    maxBytes?: number
+  ):
+    | { ok: true; name: string; content: string; truncated: boolean; bytes_read: number; size_bytes: number }
+    | { ok: false; error: string } {
+    const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+    const cleanName = trimmed.startsWith("artifacts/") ? trimmed.slice("artifacts/".length) : trimmed;
+    if (
+      !cleanName ||
+      cleanName.includes("/") ||
+      cleanName.includes("\\") ||
+      cleanName.includes("..") ||
+      /[\x00-\x1f\x7f]/.test(cleanName)
+    ) {
+      return {
+        ok: false,
+        error: "Invalid artifact name: must be a plain filename without path separators or '..'",
+      };
+    }
+    const realPrior = this.resolveContainedSubdir(["inputs", "prior-artifacts"]);
+    if (!realPrior) {
+      return {
+        ok: false,
+        error: `Prior artifacts directory is missing or failed stage containment check for '${cleanName}'.`,
+      };
+    }
+    const limit =
+      typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes >= 1
+        ? Math.min(MAX_READ_ARTIFACT_BYTES, Math.floor(maxBytes))
+        : DEFAULT_READ_ARTIFACT_BYTES;
+    const read = this.openBoundedContainedFile(realPrior, cleanName, limit);
+    if (!read.ok) return read;
+    return {
+      ok: true,
+      name: cleanName,
+      content: read.content,
+      truncated: read.truncated,
+      bytes_read: read.bytesRead,
+      size_bytes: read.sizeBytes,
+    };
+  }
+
+  getFeedback(): NonNullable<WorkerContextBundle["feedback"]> {
+    const fb = this.loadBundle()?.feedback;
+    return {
+      gate_decisions: fb?.gate_decisions ?? [],
+      operator_comments: fb?.operator_comments ?? [],
+      pr_comments: fb?.pr_comments ?? [],
+    };
+  }
+}
+
+  const contextProvider: WorkerContextProvider = new BundleContextProvider(state.stageDir);
+
+  pi.registerTool({
+    name: "factory_get_run_context",
+    label: "Factory Get Run Context",
+    description:
+      "Read-only zero-network tool returning Run/Requirement/Project metadata, pinned workflow_params & delivery_modes, current stage/attempt/review_cycle_count, allowed transitions, and budget cap from the coordinator-staged stage-context bundle.",
+    parameters: {
+      type: "object",
+      properties: {},
+    } as never,
+    async execute() {
+      const ctx = contextProvider.getRunContext();
+      if (!ctx) {
+        return {
+          content: [{ type: "text", text: "No stage-context.json bundle was staged for this attempt." }],
+          details: { present: false },
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(ctx, null, 2) }],
+        details: { present: true },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_get_plan",
+    label: "Factory Get Plan",
+    description:
+      "Read-only zero-network tool returning the active Plan YAML, Change DAG (depends_on, statuses, current stages, review_cycle_count), and sibling PR numbers/states.",
+    parameters: {
+      type: "object",
+      properties: {},
+    } as never,
+    async execute() {
+      const plan = contextProvider.getPlan();
+      if (!plan) {
+        return {
+          content: [{ type: "text", text: "No active Plan has been drafted or activated for this Run yet." }],
+          details: { present: false },
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(plan, null, 2) }],
+        details: { present: true },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_read_artifact",
+    label: "Factory Read Prior Artifact",
+    description:
+      "Read-only zero-network tool for inspecting prior verified stage artifacts (e.g. discovery.md, plan.yaml, prior verification-report.md, engine-arch-check.json). Omit 'name' to list all available staged prior artifacts.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Optional artifact filename (omit to list all staged prior artifacts).",
+        },
+        max_bytes: {
+          type: "number",
+          description: "Optional byte limit (default 32768, max 131072).",
+        },
+      },
+    } as never,
+    async execute(_callId, rawParams) {
+      const params = (rawParams ?? {}) as { name?: string; max_bytes?: number };
+      if (!params.name || !params.name.trim()) {
+        const list = contextProvider.listArtifacts();
+        return {
+          content: [{ type: "text", text: JSON.stringify({ artifacts: list }, null, 2) }],
+          details: { count: list.length },
+        };
+      }
+      const res = contextProvider.readArtifact(params.name, params.max_bytes);
+      if (!res.ok) {
+        return {
+          content: [{ type: "text", text: res.error }],
+          isError: true,
+          details: { error: res.error },
+        };
+      }
+      const header = res.truncated
+        ? `[${res.name} — truncated to ${res.bytes_read} of ${res.size_bytes} bytes]\n\n`
+        : "";
+      return {
+        content: [{ type: "text", text: `${header}${res.content}` }],
+        details: {
+          name: res.name,
+          truncated: res.truncated,
+          bytes_read: res.bytes_read,
+          size_bytes: res.size_bytes,
+        },
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "factory_get_feedback",
+    label: "Factory Get Feedback",
+    description:
+      "Read-only zero-network tool returning prior human gate decisions/Q&A, operator comments/steerings, and coalesced PR review comments (with author, path, line, and comment_url).",
+    parameters: {
+      type: "object",
+      properties: {},
+    } as never,
+    async execute() {
+      const fb = contextProvider.getFeedback();
+      return {
+        content: [{ type: "text", text: JSON.stringify(fb, null, 2) }],
+        details: {
+          gate_count: fb.gate_decisions?.length ?? 0,
+          pr_comment_count: fb.pr_comments?.length ?? 0,
+        },
+      };
+    },
+  });
+
   pi.registerTool({
     name: "factory_emit_artifact",
     label: "Factory Emit Artifact",

@@ -193,7 +193,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
     {
         let store = state.store.lock().unwrap();
         store
-            .upsert_harness_profile(&sample_pi_profile("pi-gw", vec!["staff-explorer"]))
+            .upsert_harness_profile(&sample_pi_profile("pi-gw", vec!["test-verifier"]))
             .unwrap();
         store
             .upsert_harness_profile(&sample_pi_profile("pi-alt", vec![]))
@@ -537,7 +537,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
     let rule = HarnessFallbackRule {
         id: "explorer-gw-to-alt".into(),
         priority: 10,
-        persona_id: "staff-explorer".into(),
+        persona_id: "test-verifier".into(),
         from_harness_id: Some("pi-gw".into()),
         target_harness_ids: vec!["pi-alt".into()],
         enabled: true,

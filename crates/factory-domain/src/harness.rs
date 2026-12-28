@@ -336,12 +336,16 @@ pub fn builtin_pi_plain_profile() -> HarnessProfile {
             vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
         ),
         (
+            "spec-analyst".to_string(),
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+        ),
+        (
             "staff-architect".to_string(),
             vec![sonnet(ThinkingLevel::High), astra(ThinkingLevel::High)],
         ),
         (
             "careful-implementer".to_string(),
-            vec![sonnet(ThinkingLevel::High), astra(ThinkingLevel::Medium)],
+            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
         ),
         (
             "adversarial-reviewer".to_string(),
@@ -357,11 +361,11 @@ pub fn builtin_pi_plain_profile() -> HarnessProfile {
         ),
         (
             "release-operator".to_string(),
-            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+            vec![sonnet(ThinkingLevel::Low), astra(ThinkingLevel::Low)],
         ),
         (
             "docs-curator".to_string(),
-            vec![sonnet(ThinkingLevel::Medium), astra(ThinkingLevel::Medium)],
+            vec![sonnet(ThinkingLevel::Low), astra(ThinkingLevel::Low)],
         ),
         (
             "factory-controller".to_string(),

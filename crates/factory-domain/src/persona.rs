@@ -7,6 +7,7 @@ use ts_rs::TS;
 /// These cannot be deleted via the Persona CRUD API.
 pub const BUILTIN_PERSONA_IDS: &[&str] = &[
     "staff-explorer",
+    "spec-analyst",
     "staff-architect",
     "careful-implementer",
     "adversarial-reviewer",

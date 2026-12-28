@@ -221,6 +221,7 @@
         "persona": "staff-explorer",
         "harness": null,
         "prompt": null,
+        "instructions": "Map affected repositories, key files, existing patterns, and technical constraints concisely. Batch file reads; ask clarifying questions only for genuine blockers. Emit `discovery.md` and finish promptly.",
         "max_retries": 2,
         "max_cycles": null,
         "interactive_tools": [],
@@ -285,6 +286,7 @@
         "persona": "staff-architect",
         "harness": null,
         "prompt": null,
+        "instructions": "Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`, `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is already crystal clear. Emit `decisions.md` capturing locked decisions and non-goals.",
         "max_retries": 3,
         "max_cycles": null,
         "interactive_tools": [
@@ -346,6 +348,7 @@
         "persona": "staff-architect",
         "harness": null,
         "prompt": null,
+        "instructions": "Decompose the work into small, clean, independently reviewable Changes with accurate `depends_on` and `acceptance_criteria`. Emit both a concise narrative `plan.md` and strictly schema-valid `plan.yaml` via `factory_emit_artifact`.",
         "max_retries": 4,
         "max_cycles": null,
         "interactive_tools": [],
@@ -475,6 +478,7 @@
             "persona": "careful-implementer",
             "harness": null,
             "prompt": null,
+            "instructions": "Implement strictly the current Change's scope in the isolated worktree following project and repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback` and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and targeted tests in batched commands before completing.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -541,6 +545,7 @@
             "persona": "adversarial-reviewer",
             "harness": null,
             "prompt": null,
+            "instructions": "Verify builds, linters, and test suites directly, then perform an adversarial review of the full Change diff against project/repo memory rules and acceptance criteria. On retry or remediation cycles, read the prior `verification-report.md` via `factory_read_artifact` and emit an updated cumulative `verification-report.md` preserving prior-cycle findings and their resolution status. Do not emit `memory-proposals.json` in this stage.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -550,16 +555,44 @@
               "living-docs"
             ],
             "outputs": [
+              "verification-report.md",
               "test-report.json",
-              "review.md",
-              "arch-check.json",
-              "docs-diff.md"
+              "arch-check.json"
             ],
             "artifact_inputs": [],
             "review_artifacts": [],
             "allow_plan_edit": false,
             "require_human_confirm": false,
-            "memory": null,
+            "memory": {
+              "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "persona",
+                  "keys": [],
+                  "max_bytes": 6144
+                },
+                {
+                  "scope": "task",
+                  "keys": [
+                    "initiative.plan_spec",
+                    "change.impl_notes"
+                  ],
+                  "max_bytes": 10240
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
             "sensor": null,
             "source": null,
             "execution": null,
@@ -589,9 +622,9 @@
             "outputs": [],
             "artifact_inputs": [],
             "review_artifacts": [
-              "review.md",
+              "verification-report.md",
               "engine-arch-check.json",
-              "docs-diff.md"
+              "docs-check.json"
             ],
             "allow_plan_edit": false,
             "require_human_confirm": false,
@@ -616,6 +649,7 @@
             "persona": "release-operator",
             "harness": null,
             "prompt": null,
+            "instructions": "Verify clean git status, push the Change branch, open or update the Pull Request with a concise summary, emit strictly schema-valid `pr-result.json`, and complete immediately.",
             "max_retries": 3,
             "max_cycles": null,
             "interactive_tools": [],
@@ -862,6 +896,7 @@
         "persona": "docs-curator",
         "harness": null,
         "prompt": null,
+        "instructions": "Synthesize merged Change outcomes into `docs-summary.md` and emit high-signal durable `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls only). Never edit repository files outside an open Change PR.",
         "max_retries": 2,
         "max_cycles": null,
         "interactive_tools": [],
@@ -1019,9 +1054,10 @@
         "label": "Reproduce Bug",
         "kind": "harness",
         "board_column": "discover",
-        "persona": "staff-explorer",
+        "persona": "test-verifier",
         "harness": null,
         "prompt": null,
+        "instructions": "Reproduce the reported defect with a minimal failing test or deterministic command and capture exact root cause + file/line evidence in `repro.md`.",
         "max_retries": 2,
         "max_cycles": null,
         "interactive_tools": [],
@@ -1053,6 +1089,7 @@
         "persona": "careful-implementer",
         "harness": null,
         "prompt": null,
+        "instructions": "Implement the minimal root-cause fix plus a regression test verifying the reproduction passes.",
         "max_retries": 4,
         "max_cycles": null,
         "interactive_tools": [],
@@ -1082,6 +1119,7 @@
         "persona": "adversarial-reviewer",
         "harness": null,
         "prompt": null,
+        "instructions": "Verify the regression test and full suite pass, audit the fix for edge cases, and emit cumulative `verification-report.md` plus `test-report.json`.",
         "max_retries": 3,
         "max_cycles": null,
         "interactive_tools": [],
@@ -1090,14 +1128,30 @@
           "cross-arch"
         ],
         "outputs": [
-          "test-report.json",
-          "review.md"
+          "verification-report.md",
+          "test-report.json"
         ],
         "artifact_inputs": [],
         "review_artifacts": [],
         "allow_plan_edit": false,
         "require_human_confirm": false,
-        "memory": null,
+        "memory": {
+          "read": [
+            {
+              "scope": "project",
+              "keys": [],
+              "max_bytes": 8192
+            },
+            {
+              "scope": "repository",
+              "keys": [],
+              "max_bytes": 8192
+            }
+          ],
+          "write": [],
+          "propose_promotions": [],
+          "in_repo_memory_editable": false
+        },
         "sensor": null,
         "source": null,
         "execution": null,
@@ -1414,6 +1468,7 @@
             "persona": "adversarial-reviewer",
             "harness": null,
             "prompt": null,
+            "instructions": "Verify tests, strict cross-architecture boundaries, and refactor safety against project/repo conventions; emit cumulative `verification-report.md` preserving prior-cycle findings.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -1423,15 +1478,36 @@
               "living-docs"
             ],
             "outputs": [
+              "verification-report.md",
               "test-report.json",
-              "review.md",
               "arch-check.json"
             ],
             "artifact_inputs": [],
             "review_artifacts": [],
             "allow_plan_edit": false,
             "require_human_confirm": false,
-            "memory": null,
+            "memory": {
+              "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "persona",
+                  "keys": [],
+                  "max_bytes": 6144
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
             "sensor": null,
             "source": null,
             "execution": null,
@@ -1460,7 +1536,7 @@
             "outputs": [],
             "artifact_inputs": [],
             "review_artifacts": [
-              "review.md",
+              "verification-report.md",
               "engine-arch-check.json",
               "merge-verify.md"
             ],
@@ -1768,9 +1844,10 @@
         "label": "Interactive Briefing & Grill",
         "kind": "harness",
         "board_column": "discover",
-        "persona": "staff-architect",
+        "persona": "spec-analyst",
         "harness": null,
         "prompt": null,
+        "instructions": "Synthesize research findings into structured options, trade-offs, and open risks via `factory_brief`/`factory_grill`, then record locked conclusions in `decisions.md`.",
         "max_retries": 3,
         "max_cycles": null,
         "interactive_tools": [
@@ -2488,6 +2565,11 @@
             "require_human_confirm": false,
             "memory": {
               "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
                 {
                   "scope": "repository",
                   "keys": [],
@@ -3231,6 +3313,11 @@
             "memory": {
               "read": [
                 {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
+                {
                   "scope": "repository",
                   "keys": [],
                   "max_bytes": 8192
@@ -3746,7 +3833,7 @@
         "label": "Author Spec Delta & Plan",
         "kind": "harness",
         "board_column": "plan",
-        "persona": "staff-architect",
+        "persona": "spec-analyst",
         "harness": null,
         "prompt": "Author an explicit ADDED/MODIFIED/REMOVED spec delta (spec-delta.md) against current-specs.md and decompose delivery into plan.md and plan.yaml.",
         "max_retries": 4,
@@ -3947,7 +4034,7 @@
             "board_column": "verify",
             "persona": "adversarial-reviewer",
             "harness": null,
-            "prompt": "Verify tests, backward compatibility, cross-architecture rules, and living spec updates against spec-delta.md.",
+            "prompt": "Verify tests, backward compatibility, cross-architecture rules, and living spec updates against spec-delta.md; emit cumulative verification-report.md.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -3957,16 +4044,31 @@
               "living-docs"
             ],
             "outputs": [
+              "verification-report.md",
               "test-report.json",
-              "review.md",
-              "arch-check.json",
-              "docs-diff.md"
+              "arch-check.json"
             ],
             "artifact_inputs": [],
             "review_artifacts": [],
             "allow_plan_edit": false,
             "require_human_confirm": false,
-            "memory": null,
+            "memory": {
+              "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 12288
+                },
+                {
+                  "scope": "repository",
+                  "keys": [],
+                  "max_bytes": 12288
+                }
+              ],
+              "write": [],
+              "propose_promotions": [],
+              "in_repo_memory_editable": false
+            },
             "sensor": null,
             "source": null,
             "execution": null,
@@ -3996,9 +4098,9 @@
             "artifact_inputs": [],
             "review_artifacts": [
               "spec-delta.md",
-              "review.md",
+              "verification-report.md",
               "engine-arch-check.json",
-              "docs-diff.md"
+              "docs-check.json"
             ],
             "allow_plan_edit": false,
             "require_human_confirm": false,
@@ -4583,6 +4685,11 @@
             "memory": {
               "read": [
                 {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
+                {
                   "scope": "repository",
                   "keys": [],
                   "max_bytes": 8192
@@ -4944,7 +5051,7 @@
         "label": "Analyst: Project Brief",
         "kind": "harness",
         "board_column": "discover",
-        "persona": "staff-explorer",
+        "persona": "spec-analyst",
         "harness": null,
         "prompt": "Act as BMAD Analyst: map target repositories, user context, constraints, and open risks into project-brief.md.",
         "max_retries": 2,
@@ -5003,7 +5110,7 @@
         "label": "PM: Product Requirements (PRD)",
         "kind": "harness",
         "board_column": "discover",
-        "persona": "staff-architect",
+        "persona": "spec-analyst",
         "harness": null,
         "prompt": "Act as BMAD Product Manager: refine goals, user journeys, non-goals, and functional/non-functional acceptance criteria interactively; emit prd.md.",
         "max_retries": 3,
@@ -5364,11 +5471,10 @@
               "living-docs"
             ],
             "outputs": [
+              "verification-report.md",
               "qa-report.md",
               "test-report.json",
-              "review.md",
-              "arch-check.json",
-              "docs-diff.md"
+              "arch-check.json"
             ],
             "artifact_inputs": [],
             "review_artifacts": [],
@@ -5436,10 +5542,10 @@
             "artifact_inputs": [],
             "review_artifacts": [
               "dev-notes.md",
+              "verification-report.md",
               "qa-report.md",
-              "review.md",
               "engine-arch-check.json",
-              "docs-diff.md"
+              "docs-check.json"
             ],
             "allow_plan_edit": false,
             "require_human_confirm": false,

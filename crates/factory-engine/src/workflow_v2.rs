@@ -146,6 +146,10 @@ stages:
     board_column: discover
     persona: staff-explorer
     max_retries: 2
+    instructions: >-
+      Map affected repositories, key files, existing patterns, and technical constraints concisely.
+      Batch file reads; ask clarifying questions only for genuine blockers. Emit `discovery.md` and
+      finish promptly.
     memory:
       read:
         - { scope: global, max_bytes: 8192 }
@@ -164,6 +168,10 @@ stages:
     persona: staff-architect
     max_retries: 3
     interactive_tools: [ask, brief, grill]
+    instructions: >-
+      Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`,
+      `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is
+      already crystal clear. Emit `decisions.md` capturing locked decisions and non-goals.
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -180,6 +188,10 @@ stages:
     board_column: plan
     persona: staff-architect
     max_retries: 4
+    instructions: >-
+      Decompose the work into small, clean, independently reviewable Changes with accurate `depends_on`
+      and `acceptance_criteria`. Emit both a concise narrative `plan.md` and strictly schema-valid
+      `plan.yaml` via `factory_emit_artifact`.
     memory:
       read:
         - { scope: global, max_bytes: 8192 }
@@ -220,6 +232,11 @@ stages:
         board_column: implement
         persona: careful-implementer
         max_retries: 4
+        instructions: >-
+          Implement strictly the current Change's scope in the isolated worktree following project and
+          repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback`
+          and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and
+          targeted tests in batched commands before completing.
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
@@ -239,7 +256,19 @@ stages:
         persona: adversarial-reviewer
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
-        outputs: [test-report.json, review.md, arch-check.json, docs-diff.md]
+        instructions: >-
+          Verify builds, linters, and test suites directly, then perform an adversarial review of the
+          full Change diff against project/repo memory rules and acceptance criteria. On retry or
+          remediation cycles, read the prior `verification-report.md` via `factory_read_artifact` and
+          emit an updated cumulative `verification-report.md` preserving prior-cycle findings and their
+          resolution status. Do not emit `memory-proposals.json` in this stage.
+        memory:
+          read:
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+            - { scope: task, keys: [initiative.plan_spec, change.impl_notes], max_bytes: 10240 }
+        outputs: [verification-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -250,7 +279,7 @@ stages:
         board_column: pr_and_merge
         when: "param.auto_push_pr == false"
         max_cycles: 5
-        review_artifacts: [review.md, engine-arch-check.json, docs-diff.md]
+        review_artifacts: [verification-report.md, engine-arch-check.json, docs-check.json]
         transitions:
           approve: push_pr
           revise: implement
@@ -260,6 +289,9 @@ stages:
         board_column: pr_and_merge
         persona: release-operator
         max_retries: 3
+        instructions: >-
+          Verify clean git status, push the Change branch, open or update the Pull Request with a
+          concise summary, emit strictly schema-valid `pr-result.json`, and complete immediately.
         outputs: [pr-result.json]
         transitions:
           pass: pr_review_wait
@@ -332,6 +364,10 @@ stages:
     board_column: done
     persona: docs-curator
     max_retries: 2
+    instructions: >-
+      Synthesize merged Change outcomes into `docs-summary.md` and emit high-signal durable
+      `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls only).
+      Never edit repository files outside an open Change PR.
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -396,8 +432,11 @@ stages:
     label: "Reproduce Bug"
     kind: harness
     board_column: discover
-    persona: staff-explorer
+    persona: test-verifier
     max_retries: 2
+    instructions: >-
+      Reproduce the reported defect with a minimal failing test or deterministic command and capture
+      exact root cause + file/line evidence in `repro.md`.
     outputs: [repro.md]
     transitions:
       pass: implement
@@ -407,6 +446,8 @@ stages:
     board_column: implement
     persona: careful-implementer
     max_retries: 4
+    instructions: >-
+      Implement the minimal root-cause fix plus a regression test verifying the reproduction passes.
     transitions:
       pass: test_review
   - id: test_review
@@ -416,7 +457,14 @@ stages:
     persona: adversarial-reviewer
     max_retries: 3
     checks: [tests, cross-arch]
-    outputs: [test-report.json, review.md]
+    instructions: >-
+      Verify the regression test and full suite pass, audit the fix for edge cases, and emit
+      cumulative `verification-report.md` plus `test-report.json`.
+    memory:
+      read:
+        - { scope: project, max_bytes: 8192 }
+        - { scope: repo, max_bytes: 8192 }
+    outputs: [verification-report.md, test-report.json]
     transitions:
       pass: push_pr
       backtrack_implement: implement
@@ -528,7 +576,15 @@ stages:
         persona: adversarial-reviewer
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
-        outputs: [test-report.json, review.md, arch-check.json]
+        instructions: >-
+          Verify tests, strict cross-architecture boundaries, and refactor safety against project/repo
+          conventions; emit cumulative `verification-report.md` preserving prior-cycle findings.
+        memory:
+          read:
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+            - { scope: persona, max_bytes: 6144 }
+        outputs: [verification-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -538,7 +594,7 @@ stages:
         kind: human
         board_column: pr_and_merge
         max_cycles: 5
-        review_artifacts: [review.md, engine-arch-check.json, merge-verify.md]
+        review_artifacts: [verification-report.md, engine-arch-check.json, merge-verify.md]
         transitions:
           approve: push_pr
           revise: implement
@@ -633,9 +689,12 @@ stages:
     label: "Interactive Briefing & Grill"
     kind: harness
     board_column: discover
-    persona: staff-architect
+    persona: spec-analyst
     max_retries: 3
     interactive_tools: [ask, brief, grill]
+    instructions: >-
+      Synthesize research findings into structured options, trade-offs, and open risks via
+      `factory_brief`/`factory_grill`, then record locked conclusions in `decisions.md`.
     outputs: [decisions.md]
     transitions:
       pass: brief_signoff
@@ -875,6 +934,7 @@ stages:
         prompt: "Verify the implementation goal-backwards against every acceptance criterion and test suite; emit verification.md and test-report.json."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: persona, max_bytes: 4096 }
             - { scope: task, keys: [initiative.phase_plan, change.summary], max_bytes: 6144 }
@@ -1113,6 +1173,7 @@ stages:
         prompt: "Audit strictly for spec compliance: verify every acceptance criterion is satisfied, no test assertions were weakened, and no out-of-scope changes crept in; emit spec-review.md and test-report.json."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: task, keys: [initiative.design, initiative.micro_plan, change.failing_tests, change.impl_notes], max_bytes: 10240 }
           write: [task.change.spec_review]
@@ -1280,7 +1341,7 @@ stages:
     label: "Author Spec Delta & Plan"
     kind: harness
     board_column: plan
-    persona: staff-architect
+    persona: spec-analyst
     max_retries: 4
     interactive_tools: [ask, brief, grill]
     prompt: "Author an explicit ADDED/MODIFIED/REMOVED spec delta (spec-delta.md) against current-specs.md and decompose delivery into plan.md and plan.yaml."
@@ -1344,8 +1405,12 @@ stages:
         persona: adversarial-reviewer
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
-        prompt: "Verify tests, backward compatibility, cross-architecture rules, and living spec updates against spec-delta.md."
-        outputs: [test-report.json, review.md, arch-check.json, docs-diff.md]
+        prompt: "Verify tests, backward compatibility, cross-architecture rules, and living spec updates against spec-delta.md; emit cumulative verification-report.md."
+        memory:
+          read:
+            - { scope: project, max_bytes: 12288 }
+            - { scope: repo, max_bytes: 12288 }
+        outputs: [verification-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -1355,7 +1420,7 @@ stages:
         kind: human
         board_column: pr_and_merge
         max_cycles: 5
-        review_artifacts: [spec-delta.md, review.md, engine-arch-check.json, docs-diff.md]
+        review_artifacts: [spec-delta.md, verification-report.md, engine-arch-check.json, docs-check.json]
         transitions:
           approve: push_pr
           revise: implement
@@ -1552,6 +1617,7 @@ stages:
         prompt: "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json, record actionable failure diagnostics in oracle-notes.md when backtracking, and backtrack on any failure."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: task, keys: [change.oracle_notes], max_bytes: 3072 }
             - { scope: task, keys: [initiative.checklist_plan], max_bytes: 3072 }
@@ -1676,7 +1742,7 @@ stages:
     label: "Analyst: Project Brief"
     kind: harness
     board_column: discover
-    persona: staff-explorer
+    persona: spec-analyst
     max_retries: 2
     prompt: "Act as BMAD Analyst: map target repositories, user context, constraints, and open risks into project-brief.md."
     memory:
@@ -1693,7 +1759,7 @@ stages:
     label: "PM: Product Requirements (PRD)"
     kind: harness
     board_column: discover
-    persona: staff-architect
+    persona: spec-analyst
     max_retries: 3
     interactive_tools: [ask, brief, grill]
     prompt: "Act as BMAD Product Manager: refine goals, user journeys, non-goals, and functional/non-functional acceptance criteria interactively; emit prd.md."
@@ -1814,7 +1880,7 @@ stages:
             - { scope: persona, max_bytes: 6144 }
             - { scope: task, keys: [initiative.prd, initiative.architecture, change.dev_notes], max_bytes: 10240 }
           write: [task.change.qa_report]
-        outputs: [qa-report.md, test-report.json, review.md, arch-check.json, docs-diff.md]
+        outputs: [verification-report.md, qa-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -1824,7 +1890,7 @@ stages:
         kind: human
         board_column: pr_and_merge
         max_cycles: 5
-        review_artifacts: [dev-notes.md, qa-report.md, review.md, engine-arch-check.json, docs-diff.md]
+        review_artifacts: [dev-notes.md, verification-report.md, qa-report.md, engine-arch-check.json, docs-check.json]
         transitions:
           approve: push_pr
           revise: implement
@@ -2131,6 +2197,7 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
             persona: Some(s.persona.clone()),
             harness: None,
             prompt: None,
+            instructions: None,
             max_retries: Some(s.max_retries.max(1)),
             max_cycles: None,
             interactive_tools: vec![],
@@ -2172,6 +2239,7 @@ pub fn adapt_v1_to_v2(v1: &WorkflowSpec) -> WorkflowSpecV2 {
                 persona: None,
                 harness: None,
                 prompt: Some(format!("Approve or revise `{}` outputs.", s.id)),
+                instructions: None,
                 max_retries: None,
                 max_cycles: Some(5),
                 interactive_tools: vec![],

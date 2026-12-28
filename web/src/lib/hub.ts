@@ -52,6 +52,7 @@ export function resolveHubTab(raw: string | null | undefined): HubTab {
  */
 export const BUILTIN_PERSONA_IDS: readonly string[] = [
 	'staff-explorer',
+	'spec-analyst',
 	'staff-architect',
 	'careful-implementer',
 	'adversarial-reviewer',

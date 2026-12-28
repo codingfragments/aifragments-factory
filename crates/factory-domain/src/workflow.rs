@@ -442,6 +442,11 @@ pub struct WorkflowStageSpecV2 {
     pub when: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Declarative stage-specific deliverable, verification, and efficiency instructions (Phase D4 #20).
+    /// Rendered under `## Stage Instructions` so personas remain reusable role specialists free of hardcoded filenames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instructions: Option<String>,
     #[serde(default)]
     pub max_retries: Option<u32>,
     #[serde(default)]
