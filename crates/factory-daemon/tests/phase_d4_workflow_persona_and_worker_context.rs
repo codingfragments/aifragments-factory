@@ -1357,26 +1357,25 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         c1["comment_url"],
         "https://github.com/org/app/pull/42#discussion_r123"
     );
-    assert!(
-        c1["body"]
-            .as_str()
-            .unwrap()
-            .contains("[REDACTED_PEM_BLOCK]")
-            && !c1["body"]
-                .as_str()
-                .unwrap()
-                .contains("SENSITIVE_PEM_BODY_LINE_XYZ"),
-        "inline PEM block must be fully redacted: {c1:?}"
+    assert_eq!(
+        c1["body"], "Fix it\n[REDACTED_PEM_BLOCK]\nAfter PEM",
+        "inline PEM block must be replaced cleanly while preserving benign surrounding text: {c1:?}"
     );
     // Sensitive `#ghp_...` fragment stripped, keeping clean base URL!
     assert_eq!(
         by_body("Check anchor")["comment_url"],
         "https://github.com/org/app/pull/42"
     );
-    // Raw whitespace URL rejected -> null!
-    assert!(by_body("Whitespace URL")["comment_url"].is_null());
-    // Token-shaped URL path rejected -> null!
-    assert!(by_body("Path secret URL")["comment_url"].is_null());
+    // Raw whitespace URL rejected -> explicit JSON null property!
+    assert_eq!(
+        by_body("Whitespace URL").get("comment_url"),
+        Some(&serde_json::Value::Null)
+    );
+    // Token-shaped URL path rejected -> explicit JSON null property!
+    assert_eq!(
+        by_body("Path secret URL").get("comment_url"),
+        Some(&serde_json::Value::Null)
+    );
     // Retained change PR URL has query stripped (non-vacuous check on retained `plan.changes[0].prs[0]`)!
     assert_eq!(
         ctrl_ctx["plan"]["changes"][0]["prs"][0]["pr_url"],
