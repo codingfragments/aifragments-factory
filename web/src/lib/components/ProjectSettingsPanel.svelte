@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import type {
 		Project,
 		RepoApprovalPolicy,
@@ -29,12 +30,25 @@
 	interface Props {
 		initialProjectId?: string | null;
 		onSelectProject?: (projectId: string) => void;
+		/** Optional external trigger counter (incremented by parent Hub header `+ New Project` button). */
+		createTrigger?: number;
 	}
-	let { initialProjectId = null, onSelectProject }: Props = $props();
+	let { initialProjectId = null, onSelectProject, createTrigger = 0 }: Props = $props();
 
 	const projects = $derived(missionStore.snapshot.projects ?? []);
 	const repositories = $derived(missionStore.snapshot.repositories ?? []);
 	let createProjectModalOpen = $state(false);
+	let lastCreateTrigger = untrack(() => createTrigger);
+
+	$effect(() => {
+		const nextTrigger = createTrigger;
+		if (nextTrigger > lastCreateTrigger) {
+			lastCreateTrigger = nextTrigger;
+			if (!missionStore.staticMode && missionStore.connected) {
+				createProjectModalOpen = true;
+			}
+		}
+	});
 	const harnessProfiles = $derived(missionStore.snapshot.harness_profiles ?? []);
 	const globalDefaultHarness = $derived(missionStore.snapshot.default_harness_id || 'pi-plain');
 	const workflows = $derived(missionStore.workflows ?? []);
@@ -394,11 +408,12 @@
 				No projects registered yet. Register a project here (local path or remote Git URL) or via
 				<code class="font-mono">factory project add</code>.
 			</div>
-			{#if missionStore.canMutate && !missionStore.staticMode}
+			{#if !missionStore.staticMode}
 				<button
 					type="button"
+					disabled={!missionStore.connected}
 					onclick={() => (createProjectModalOpen = true)}
-					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
 				>
 					+ New Project
 				</button>
@@ -412,13 +427,14 @@
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
 						Registered Projects ({projects.length})
 					</h2>
-					{#if missionStore.canMutate && !missionStore.staticMode}
+					{#if !missionStore.staticMode}
 						<button
 							type="button"
+							disabled={!missionStore.connected}
 							onclick={() => (createProjectModalOpen = true)}
-							class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] font-semibold text-ctp-lavender cursor-pointer"
+							class="shrink-0 rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-2.5 py-1 text-[11px] font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
 						>
-							+ New
+							+ New Project
 						</button>
 					{/if}
 				</div>
