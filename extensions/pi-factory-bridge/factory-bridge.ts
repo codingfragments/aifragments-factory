@@ -2236,7 +2236,9 @@ interface WorkerContextProvider {
   readArtifact(
     name: string,
     maxBytes?: number
-  ): { ok: true; name: string; content: string; truncated: boolean; size_bytes: number } | { ok: false; error: string };
+  ):
+    | { ok: true; name: string; content: string; truncated: boolean; bytes_read: number; size_bytes: number }
+    | { ok: false; error: string };
   getFeedback(): NonNullable<WorkerContextBundle["feedback"]>;
 }
 
@@ -2245,24 +2247,137 @@ const DEFAULT_READ_ARTIFACT_BYTES = 32 * 1024;
 const MAX_READ_ARTIFACT_BYTES = 128 * 1024;
 
 class BundleContextProvider implements WorkerContextProvider {
+  private readonly stageDir: string;
   private readonly inputsDir: string;
   private readonly priorArtifactsDir: string;
 
   constructor(stageDir: string) {
+    this.stageDir = stageDir;
     this.inputsDir = path.join(stageDir, "inputs");
     this.priorArtifactsDir = path.join(this.inputsDir, "prior-artifacts");
   }
 
-  private loadBundle(): WorkerContextBundle | null {
-    const ctxPath = path.join(this.inputsDir, "stage-context.json");
-    if (!fs.existsSync(ctxPath)) return null;
+  /**
+   * Verify that every directory component beneath `stageDir` is a non-symlink real directory
+   * physically contained inside canonicalized `stageDir` (Phase D4 P0-2).
+   */
+  private resolveContainedSubdir(segments: string[]): string | null {
+    let realStageRoot: string;
     try {
-      const lstat = fs.lstatSync(ctxPath);
-      if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > MAX_STAGE_CONTEXT_BYTES) {
+      realStageRoot = fs.realpathSync(this.stageDir);
+    } catch {
+      return null;
+    }
+    let cur = realStageRoot;
+    for (const seg of segments) {
+      const next = path.join(cur, seg);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(next);
+      } catch {
         return null;
       }
-      const raw = fs.readFileSync(ctxPath, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return null;
+      }
+      let realNext: string;
+      try {
+        realNext = fs.realpathSync(next);
+      } catch {
+        return null;
+      }
+      if (path.dirname(realNext) !== cur || !realNext.startsWith(`${realStageRoot}${path.sep}`)) {
+        return null;
+      }
+      cur = realNext;
+    }
+    return cur;
+  }
+
+  private openBoundedContainedFile(
+    realDir: string,
+    filename: string,
+    maxBytes: number
+  ): { ok: true; content: string; truncated: boolean; bytesRead: number; sizeBytes: number } | { ok: false; error: string } {
+    const candidate = path.resolve(realDir, filename);
+    if (path.dirname(candidate) !== realDir) {
+      return { ok: false, error: `Path '${filename}' escapes trusted stage inputs directory.` };
+    }
+    let fd: number | null = null;
+    try {
+      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      fd = fs.openSync(candidate, flags);
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        return { ok: false, error: `Refusing non-regular file '${filename}'.` };
+      }
+      const limit = Math.max(1, Math.min(MAX_READ_ARTIFACT_BYTES, Math.floor(maxBytes)));
+      const buf = Buffer.alloc(limit + 1);
+      let totalRead = 0;
+      while (totalRead < buf.length) {
+        const n = fs.readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+        if (n <= 0) break;
+        totalRead += n;
+      }
+      const truncated = totalRead > limit;
+      let validLen = Math.min(totalRead, limit);
+      // Trim trailing incomplete multibyte UTF-8 sequence when truncated mid-codepoint!
+      if (truncated && validLen > 0) {
+        let back = 0;
+        while (back < 3 && validLen - back > 0 && (buf[validLen - 1 - back] & 0xc0) === 0x80) {
+          back += 1;
+        }
+        if (validLen - back > 0) {
+          const lead = buf[validLen - 1 - back];
+          const expected =
+            (lead & 0x80) === 0 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+          if (back + 1 < expected) {
+            validLen -= back + 1;
+          }
+        }
+      }
+      const slice = buf.subarray(0, validLen);
+      return {
+        ok: true,
+        content: slice.toString("utf8"),
+        truncated,
+        bytesRead: validLen,
+        sizeBytes: st.size,
+      };
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "ENOENT") {
+        return {
+          ok: false,
+          error: `Prior artifact '${filename}' not found. Call factory_read_artifact without 'name' to list available artifacts.`,
+        };
+      }
+      if (code === "ELOOP") {
+        return { ok: false, error: `Refusing symlinked artifact '${filename}'.` };
+      }
+      return { ok: false, error: `Failed reading '${filename}': ${String(err)}` };
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private loadBundle(): WorkerContextBundle | null {
+    const realInputs = this.resolveContainedSubdir(["inputs"]);
+    if (!realInputs) return null;
+    const read = this.openBoundedContainedFile(
+      realInputs,
+      "stage-context.json",
+      MAX_STAGE_CONTEXT_BYTES
+    );
+    if (!read.ok || read.truncated) return null;
+    try {
+      const parsed = JSON.parse(read.content) as unknown;
       return typeof parsed === "object" && parsed !== null
         ? (parsed as WorkerContextBundle)
         : null;
@@ -2286,7 +2401,9 @@ class BundleContextProvider implements WorkerContextProvider {
   readArtifact(
     rawName: string,
     maxBytes?: number
-  ): { ok: true; name: string; content: string; truncated: boolean; size_bytes: number } | { ok: false; error: string } {
+  ):
+    | { ok: true; name: string; content: string; truncated: boolean; bytes_read: number; size_bytes: number }
+    | { ok: false; error: string } {
     const trimmed = typeof rawName === "string" ? rawName.trim() : "";
     const cleanName = trimmed.startsWith("artifacts/") ? trimmed.slice("artifacts/".length) : trimmed;
     if (
@@ -2301,68 +2418,27 @@ class BundleContextProvider implements WorkerContextProvider {
         error: "Invalid artifact name: must be a plain filename without path separators or '..'",
       };
     }
-    if (!fs.existsSync(this.priorArtifactsDir)) {
-      return { ok: false, error: `No staged prior artifacts directory exists for '${cleanName}'.` };
-    }
-    let realRoot: string;
-    try {
-      realRoot = fs.realpathSync(this.priorArtifactsDir);
-    } catch {
-      return { ok: false, error: "Prior artifacts directory is unreadable." };
-    }
-    const candidate = path.resolve(realRoot, cleanName);
-    if (path.dirname(candidate) !== realRoot) {
-      return { ok: false, error: `Artifact path escapes staged prior-artifacts directory.` };
-    }
-    if (!fs.existsSync(candidate)) {
+    const realPrior = this.resolveContainedSubdir(["inputs", "prior-artifacts"]);
+    if (!realPrior) {
       return {
         ok: false,
-        error: `Prior artifact '${cleanName}' not found. Call factory_read_artifact without 'name' to list available artifacts.`,
+        error: `Prior artifacts directory is missing or failed stage containment check for '${cleanName}'.`,
       };
     }
-    let fd: number | null = null;
-    try {
-      const lstat = fs.lstatSync(candidate);
-      if (lstat.isSymbolicLink() || !lstat.isFile()) {
-        return { ok: false, error: `Refusing non-regular or symlinked artifact '${cleanName}'.` };
-      }
-      const realTarget = fs.realpathSync(candidate);
-      if (path.dirname(realTarget) !== realRoot) {
-        return { ok: false, error: `Artifact '${cleanName}' escapes staged prior-artifacts directory.` };
-      }
-      const limit = Math.max(
-        256,
-        Math.min(
-          MAX_READ_ARTIFACT_BYTES,
-          typeof maxBytes === "number" && Number.isFinite(maxBytes)
-            ? Math.floor(maxBytes)
-            : DEFAULT_READ_ARTIFACT_BYTES
-        )
-      );
-      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-      fd = fs.openSync(realTarget, flags);
-      const buf = Buffer.alloc(limit + 1);
-      const bytesRead = fs.readSync(fd, buf, 0, limit + 1, 0);
-      const truncated = bytesRead > limit;
-      const slice = buf.subarray(0, Math.min(bytesRead, limit));
-      return {
-        ok: true,
-        name: cleanName,
-        content: slice.toString("utf8"),
-        truncated,
-        size_bytes: lstat.size,
-      };
-    } catch (err) {
-      return { ok: false, error: `Failed reading prior artifact '${cleanName}': ${String(err)}` };
-    } finally {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // ignore
-        }
-      }
-    }
+    const limit =
+      typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes >= 1
+        ? Math.min(MAX_READ_ARTIFACT_BYTES, Math.floor(maxBytes))
+        : DEFAULT_READ_ARTIFACT_BYTES;
+    const read = this.openBoundedContainedFile(realPrior, cleanName, limit);
+    if (!read.ok) return read;
+    return {
+      ok: true,
+      name: cleanName,
+      content: read.content,
+      truncated: read.truncated,
+      bytes_read: read.bytesRead,
+      size_bytes: read.sizeBytes,
+    };
   }
 
   getFeedback(): NonNullable<WorkerContextBundle["feedback"]> {
@@ -2461,13 +2537,14 @@ class BundleContextProvider implements WorkerContextProvider {
         };
       }
       const header = res.truncated
-        ? `[${res.name} — truncated to ${res.content.length} of ${res.size_bytes} bytes]\n\n`
+        ? `[${res.name} — truncated to ${res.bytes_read} of ${res.size_bytes} bytes]\n\n`
         : "";
       return {
         content: [{ type: "text", text: `${header}${res.content}` }],
         details: {
           name: res.name,
           truncated: res.truncated,
+          bytes_read: res.bytes_read,
           size_bytes: res.size_bytes,
         },
       };

@@ -2566,6 +2566,11 @@
             "memory": {
               "read": [
                 {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
+                {
                   "scope": "repository",
                   "keys": [],
                   "max_bytes": 8192
@@ -3307,6 +3312,11 @@
             "require_human_confirm": false,
             "memory": {
               "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
                 {
                   "scope": "repository",
                   "keys": [],
@@ -4674,6 +4684,11 @@
             "require_human_confirm": false,
             "memory": {
               "read": [
+                {
+                  "scope": "project",
+                  "keys": [],
+                  "max_bytes": 8192
+                },
                 {
                   "scope": "repository",
                   "keys": [],

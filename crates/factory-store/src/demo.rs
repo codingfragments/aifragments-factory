@@ -161,12 +161,12 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::High,
+                    thinking: ThinkingLevel::Medium,
                 },
                 ModelSpec {
                     provider: "openai".into(),
                     id: "gpt-6.3-astra".into(),
-                    thinking: ThinkingLevel::High,
+                    thinking: ThinkingLevel::Medium,
                 },
                 ModelSpec {
                     provider: "google".into(),
@@ -232,19 +232,19 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
         ResolvedPersona {
             id: "release-operator".into(),
             name: "Release Operator".into(),
-            role: "Prepare PR descriptions, verify clean branches, and emit pr-result.json".into(),
-            system_instructions: "Open clean PRs in topological merge order after human sign-off."
+            role: "Prepare clean branch pushes, PRs, and merge executions".into(),
+            system_instructions: "Open clean PRs or execute merges in topological order."
                 .into(),
             models: vec![
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
                 ModelSpec {
                     provider: "openai".into(),
                     id: "gpt-6.3-astra".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
             ],
             max_transient_errors_before_failover: 2,

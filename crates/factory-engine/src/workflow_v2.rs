@@ -934,6 +934,7 @@ stages:
         prompt: "Verify the implementation goal-backwards against every acceptance criterion and test suite; emit verification.md and test-report.json."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: persona, max_bytes: 4096 }
             - { scope: task, keys: [initiative.phase_plan, change.summary], max_bytes: 6144 }
@@ -1172,6 +1173,7 @@ stages:
         prompt: "Audit strictly for spec compliance: verify every acceptance criterion is satisfied, no test assertions were weakened, and no out-of-scope changes crept in; emit spec-review.md and test-report.json."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: task, keys: [initiative.design, initiative.micro_plan, change.failing_tests, change.impl_notes], max_bytes: 10240 }
           write: [task.change.spec_review]
@@ -1615,6 +1617,7 @@ stages:
         prompt: "Run the exact deterministic build/typecheck/test oracle for this Change; emit test-report.json, record actionable failure diagnostics in oracle-notes.md when backtracking, and backtrack on any failure."
         memory:
           read:
+            - { scope: project, max_bytes: 8192 }
             - { scope: repo, max_bytes: 8192 }
             - { scope: task, keys: [change.oracle_notes], max_bytes: 3072 }
             - { scope: task, keys: [initiative.checklist_plan], max_bytes: 3072 }

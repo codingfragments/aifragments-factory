@@ -1307,12 +1307,13 @@ describe("factory-bridge runtime invariants", () => {
 
     const truncRes = (await h.tools
       .get("factory_read_artifact")!
-      .execute("c5", { name: "big.txt", max_bytes: 300 }, undefined, undefined, h.ctx)) as {
+      .execute("c5", { name: "big.txt", max_bytes: 16 }, undefined, undefined, h.ctx)) as {
       content: Array<{ text: string }>;
-      details: { truncated: boolean };
+      details: { truncated: boolean; bytes_read: number };
     };
     expect(truncRes.details.truncated).toBe(true);
-    expect(truncRes.content[0].text).toContain("truncated to 300 of 1024 bytes");
+    expect(truncRes.details.bytes_read).toBe(16);
+    expect(truncRes.content[0].text).toContain("truncated to 16 of 1024 bytes");
 
     const travRes = (await h.tools
       .get("factory_read_artifact")!
@@ -1335,5 +1336,28 @@ describe("factory-bridge runtime invariants", () => {
     expect(fbJson.pr_comments[0].comment_url).toBe(
       "https://github.com/org/repo/pull/12#discussion_r1"
     );
+
+    // 5. P0-2: Symlinked `inputs/` directory escape MUST fail closed for BOTH context & artifacts!
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-outside-inputs-"));
+    fs.mkdirSync(path.join(outsideDir, "prior-artifacts"), { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "stage-context.json"), JSON.stringify({ run: { run_id: "escaped" } }));
+    fs.writeFileSync(path.join(outsideDir, "prior-artifacts", "leak.md"), "LEAKED");
+    const symStage = createStageDir({
+      stage_run_id: "st-d4-symdir",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "medium" }],
+      max_transient_errors_before_failover: 1,
+    });
+    fs.symlinkSync(outsideDir, path.join(symStage, "inputs"));
+    process.env.FACTORY_STAGE_DIR = symStage;
+    const hSym = new MockPiHarness();
+    factoryBridgeExtension(hSym.api() as never);
+    const symCtx = (await hSym.tools
+      .get("factory_get_run_context")!
+      .execute("s1", {}, undefined, undefined, hSym.ctx)) as { details: { present: boolean } };
+    expect(symCtx.details.present).toBe(false);
+    const symArt = (await hSym.tools
+      .get("factory_read_artifact")!
+      .execute("s2", { name: "leak.md" }, undefined, undefined, hSym.ctx)) as { isError?: boolean };
+    expect(symArt.isError).toBe(true);
   });
 });

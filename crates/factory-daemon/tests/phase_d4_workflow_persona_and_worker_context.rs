@@ -267,6 +267,35 @@ fn phase_d4_builtin_persona_roster_thinking_defaults_and_workflow_bindings() {
             .as_deref(),
         Some("spec-analyst")
     );
+
+    // P1-4: Verify EVERY built-in workflow's `test_review` stage reads BOTH `project` & `repo` memory!
+    for wf in factory_engine::builtin_workflow_catalog() {
+        for st in wf
+            .stages
+            .iter()
+            .flat_map(|s| std::iter::once(s).chain(s.stages.iter()))
+        {
+            if st.id == "test_review" {
+                let mem = st.memory.as_ref().unwrap_or_else(|| {
+                    panic!("workflow `{}` test_review missing memory.read", wf.id)
+                });
+                assert!(
+                    mem.read.iter().any(|r| r.scope == MemoryLayer::Project)
+                        && mem.read.iter().any(|r| r.scope == MemoryLayer::Repository),
+                    "workflow `{}` test_review must read both project and repo memory",
+                    wf.id
+                );
+            }
+        }
+    }
+
+    // P1-6: `release-operator` stays decoupled from `pr-result.json` so it works on `merge` too!
+    assert!(
+        !by_id["release-operator"]
+            .system_instructions
+            .contains("pr-result.json")
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -496,15 +525,6 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
         .expect("test_review advance to pr_signoff should succeed");
     let open_gate = outcome.opened_gate.expect("pr_signoff gate should open");
 
-    let finalized_report =
-        std::fs::read_to_string(tr_art_dir.join("verification-report.md")).unwrap();
-    assert!(
-        finalized_report.contains("## Engine Verification Summary (Coordinator-Verified)")
-            && finalized_report.contains("### Cross-Architecture Check")
-            && finalized_report.contains("### Living Documentation Check"),
-        "verification-report.md missing deterministic engine checks footer:\n{finalized_report}"
-    );
-    let expected_sha = factory_memory::sha256_hex(finalized_report.as_bytes());
     let stored_vrep = {
         let store = state.store.lock().unwrap();
         store
@@ -514,6 +534,37 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
             .find(|a| a.attempt_id == tr_att_id && a.name == "verification-report.md")
             .expect("verification-report.md artifact record must exist")
     };
+    // P0-1: Finalized report lives at an immutable content-addressed path; original agent file untouched!
+    assert!(
+        stored_vrep
+            .rel_path
+            .starts_with("artifacts/verification-report-")
+            && stored_vrep.rel_path.ends_with(".md"),
+        "expected content-addressed rel_path, got {}",
+        stored_vrep.rel_path
+    );
+    let original_agent_file =
+        std::fs::read_to_string(tr_art_dir.join("verification-report.md")).unwrap();
+    assert_eq!(
+        original_agent_file, agent_report,
+        "original agent verification-report.md must never be overwritten pre-commit"
+    );
+    let finalized_report = std::fs::read_to_string(
+        work_root
+            .join("stages")
+            .join(&tr_att_id)
+            .join(&stored_vrep.rel_path),
+    )
+    .unwrap();
+    assert!(
+        finalized_report.contains("<!-- factory:engine-checks-start -->")
+            && finalized_report.contains("## Engine Verification Summary (Coordinator-Verified)")
+            && finalized_report.contains("### Cross-Architecture Check")
+            && finalized_report.contains("### Living Documentation Check")
+            && finalized_report.contains("<!-- factory:engine-checks-end -->"),
+        "verification-report.md missing bounded engine checks footer:\n{finalized_report}"
+    );
+    let expected_sha = factory_memory::sha256_hex(finalized_report.as_bytes());
     assert_eq!(
         stored_vrep.sha256, expected_sha,
         "artifact SHA-256 must match finalized report with engine footer"
@@ -527,9 +578,9 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
         panic!("expected HumanStageDecision gate");
     }
 
-    // 2. Resolve `pr_signoff` with `revise` -> launches `implement` #2!
-    // Verify `<stage_dir>/inputs/stage-context.json` AND `<stage_dir>/inputs/prior-artifacts/verification-report.md`
-    // are staged cleanly, AND `stage-prompt.md` contains Workflow v2 `instructions` + Context Tools hint!
+    // 2. Resolve `pr_signoff` with `revise` + sentinel secret in unallowlisted key & note -> launches `implement` #2!
+    // Verify `<stage_dir>/inputs/stage-context.json` scrubs secrets, drops unallowlisted keys,
+    // stages `<stage_dir>/inputs/prior-artifacts/verification-report.md`, and includes `stage.instructions`!
     {
         let store = state.store.lock().unwrap();
         store
@@ -537,7 +588,8 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
                 &open_gate.id,
                 &serde_json::json!({
                     "transition": "revise",
-                    "note": "Add doc comment on answer()"
+                    "note": "Add doc comment on answer()\nghp_SENTINEL_SECRET_TOKEN_99999",
+                    "unallowlisted_secret_blob": "SHOULD_NEVER_APPEAR_IN_CONTEXT"
                 }),
                 now + 200,
             )
@@ -556,6 +608,11 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
     let ctx_raw = std::fs::read_to_string(impl_dir.join("inputs/stage-context.json"))
         .expect("stage-context.json must be staged under inputs/");
     assert!(ctx_raw.len() <= 128 * 1024);
+    assert!(
+        !ctx_raw.contains("ghp_SENTINEL_SECRET_TOKEN_99999")
+            && !ctx_raw.contains("SHOULD_NEVER_APPEAR_IN_CONTEXT"),
+        "P0-3: sensitive tokens and unallowlisted gate keys MUST NOT reach stage-context.json:\n{ctx_raw}"
+    );
     let ctx_json: serde_json::Value = serde_json::from_str(&ctx_raw).unwrap();
     assert_eq!(ctx_json["schema_version"], 1);
     assert_eq!(ctx_json["run"]["run_id"], run_id);
@@ -582,6 +639,58 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
             && stage_prompt.contains("factory_get_run_context"),
         "stage-prompt.md must include Workflow v2 stage.instructions & context tools hint:\n{stage_prompt}"
     );
+
+    // P1-7: Verify upgrading an existing pre-D4 `pi-plain` profile adds `spec-analyst` and
+    // updates unchanged legacy chains while preserving custom overrides!
+    {
+        let store = state.store.lock().unwrap();
+        let mut legacy_plain = store
+            .get_harness_profile(DEFAULT_HARNESS_ID)
+            .unwrap()
+            .unwrap();
+        legacy_plain.persona_models.remove("spec-analyst");
+        legacy_plain.persona_models.insert(
+            "careful-implementer".into(),
+            vec![
+                ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: ThinkingLevel::High,
+                },
+                ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: ThinkingLevel::Medium,
+                },
+            ],
+        );
+        legacy_plain.persona_models.insert(
+            "release-operator".into(),
+            vec![ModelSpec {
+                provider: "openai".into(),
+                id: "gpt-6.3-astra".into(),
+                thinking: ThinkingLevel::High,
+            }],
+        );
+        store.upsert_harness_profile(&legacy_plain).unwrap();
+    }
+    state.ensure_live_defaults().unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let upgraded = store
+            .get_harness_profile(DEFAULT_HARNESS_ID)
+            .unwrap()
+            .unwrap();
+        assert!(upgraded.persona_models.contains_key("spec-analyst"));
+        assert_eq!(
+            upgraded.persona_models["careful-implementer"][0].thinking,
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            upgraded.persona_models["release-operator"][0].id, "gpt-6.3-astra",
+            "user-customized chain must be preserved on upgrade"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -671,6 +671,7 @@ impl FactoryEngine {
             return Err(err);
         }
 
+        let v1_prompt = build_v1_stage_prompt(&first_stage, 1, None, &requirement);
         let launch_res = self
             .launch_stage_attempt(
                 store,
@@ -679,10 +680,7 @@ impl FactoryEngine {
                 &run,
                 &attempt,
                 &first_persona,
-                &format!(
-                    "# Stage: {}\n\n## Requirement: {}\n\n{}\n",
-                    first_stage.id, requirement.title, requirement.description
-                ),
+                &v1_prompt,
             )
             .await;
 
@@ -988,13 +986,11 @@ impl FactoryEngine {
                 reason,
             } => {
                 let target_stage = find_stage(&workflow, target_stage_id)?;
-                let mut prompt = format!(
-                    "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
-                    target_stage_id,
-                    next_attempt_no,
-                    reason,
-                    requirement.title,
-                    requirement.description
+                let mut prompt = build_v1_stage_prompt(
+                    target_stage,
+                    *next_attempt_no,
+                    Some(reason),
+                    &requirement,
                 );
                 let recovery_prompt = operator_note.as_deref().map(|note_text| {
                     let decision_lbl = if approved {
@@ -1220,13 +1216,11 @@ impl FactoryEngine {
                     Ok((persona, next_attempt))
                 })?;
 
-                let prompt = format!(
-                    "# Stage: {} (Attempt #{})\nTransition: {}\n\n## Requirement: {}\n\n{}\n",
-                    target_stage_id,
-                    next_attempt_no,
-                    reason,
-                    requirement.title,
-                    requirement.description
+                let prompt = build_v1_stage_prompt(
+                    target_stage,
+                    *next_attempt_no,
+                    Some(reason),
+                    requirement,
                 );
                 let launched = match self
                     .launch_stage_attempt(
@@ -2977,9 +2971,11 @@ impl FactoryEngine {
                     evaluated_v2_docs = Some(summary);
                 }
 
-                // Phase D4 #19: Append a deterministic Coordinator-verified Engine Checks Summary
-                // footer (Cross-Arch + Living-Docs) onto `verification-report.md` when declared on
-                // this stage, re-hashing atomically so `pr_signoff` surfaces one complete report!
+                // Phase D4 #19 & P0-1: Propagate any verification error on `verification-report.md`
+                // (never silently replacing a corrupt/mismatched registered report!), append the
+                // deterministic Engine Checks Summary footer inside bounded markers, and write to
+                // an immutable content-addressed filename so the original file is NEVER mutated
+                // before the consuming SQLite transition commits!
                 let declares_verify_report = st_spec
                     .outputs
                     .iter()
@@ -2994,9 +2990,7 @@ impl FactoryEngine {
                             "verification-report.md",
                             None,
                         )
-                        .await
-                        .ok()
-                        .flatten()
+                        .await?
                         .unwrap_or_else(|| {
                             format!(
                                 "# Verification Report — `{}` (Attempt #{})\n\n_(Stage passed; no narrative report was emitted by the agent.)_\n",
@@ -3010,15 +3004,15 @@ impl FactoryEngine {
                     );
                     let merged_bytes = merged_md.as_bytes();
                     let sha = sha256_hex(merged_bytes);
-                    let rel_path = "artifacts/verification-report.md".to_string();
+                    let file_name = format!("verification-report-{}.md", &sha[..16]);
+                    let rel_path = format!("artifacts/{file_name}");
                     let existing_art_id: Option<String> = with_store(store, |s| {
                         Ok(s.list_artifacts()?
                             .into_iter()
                             .rev()
                             .find(|a| {
                                 a.attempt_id == completed_attempt.id
-                                    && (a.rel_path == rel_path
-                                        || a.name == "verification-report.md")
+                                    && a.name == "verification-report.md"
                             })
                             .map(|a| a.id))
                     })?;
@@ -3032,10 +3026,7 @@ impl FactoryEngine {
                         )
                     });
                     self.transport
-                        .write_file_atomic(
-                            &stage_artifacts_dir.join("verification-report.md"),
-                            merged_bytes,
-                        )
+                        .write_file_atomic(&stage_artifacts_dir.join(&file_name), merged_bytes)
                         .await?;
                     evaluated_artifacts.push(ArtifactRecord {
                         id: art_id,
@@ -13982,11 +13973,23 @@ impl FactoryEngine {
             run_comments,
             ext_events,
         ) = with_store(store, |s| {
-            let allowed_transitions: Vec<String> = if !is_legacy_v1_yaml(&run.workflow_yaml)
+            let allowed_transitions: Vec<String> = if attempt.stage_id
+                == CONTROLLER_RECOVER_STAGE_ID
+            {
+                vec![
+                    "reingest".into(),
+                    "retry_stage".into(),
+                    "needs_human".into(),
+                ]
+            } else if !is_legacy_v1_yaml(&run.workflow_yaml)
                 && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
                 && let Ok(st) = find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
             {
-                st.transitions.keys().cloned().collect()
+                let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
+                if !keys.iter().any(|k| k == "$needs_intervention") {
+                    keys.push("$needs_intervention".into());
+                }
+                keys
             } else {
                 Vec::new()
             };
@@ -14013,7 +14016,7 @@ impl FactoryEngine {
                 .filter(|g| g.run_id == run.id && g.status == GateStatus::Resolved)
                 .collect();
             let run_comments = s.list_run_comments(Some(&run.id))?;
-            let ext_events = s.list_external_event_ledger(200)?;
+            let ext_events = s.list_external_event_ledger_for_run(&run.id, 200)?;
             Ok((
                 allowed_transitions,
                 active_plan,
@@ -14043,7 +14046,16 @@ impl FactoryEngine {
             let Some(prod_att) = attempt_by_id.get(art.attempt_id.as_str()).copied() else {
                 continue;
             };
-            if prod_att.status != StageAttemptStatus::Succeeded {
+            // Phase D4 P1-1: Accept BOTH `Succeeded` attempts AND explicitly backtracked review
+            // attempts (`BacktrackImplement` / `BacktrackPlan`) so remediation cycles receive the
+            // failing review's `verification-report.md`! Aborted/unrelated crashes stay excluded.
+            let eligible_producer = prod_att.status == StageAttemptStatus::Succeeded
+                || (prod_att.status == StageAttemptStatus::Failed
+                    && matches!(
+                        prod_att.verdict,
+                        Some(StageVerdict::BacktrackImplement | StageVerdict::BacktrackPlan)
+                    ));
+            if !eligible_producer {
                 continue;
             }
             let in_scope = match (&attempt.change_id, &prod_att.change_id) {
@@ -14082,12 +14094,37 @@ impl FactoryEngine {
             }
         }
 
+        // Phase D4 P2: Prioritize high-signal review & planning artifacts first so the 1 MiB
+        // staging cap never drops `verification-report.md` or `plan.yaml`, and list any omitted names!
+        let artifact_priority = |name: &str| -> u8 {
+            match name {
+                "verification-report.md" => 0,
+                "plan.yaml" => 1,
+                "plan.md" => 2,
+                "discovery.md" => 3,
+                "decisions.md" => 4,
+                "engine-arch-check.json" => 5,
+                "docs-check.json" => 6,
+                "test-report.json" => 7,
+                _ => 20,
+            }
+        };
+        let mut ordered_candidates: Vec<(String, (&ArtifactRecord, &StageAttempt))> =
+            latest_by_name.into_iter().collect();
+        ordered_candidates.sort_by(|a, b| {
+            artifact_priority(&a.0)
+                .cmp(&artifact_priority(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
         let mut staged_artifacts_meta: Vec<serde_json::Value> = Vec::new();
+        let mut omitted_artifacts: Vec<String> = Vec::new();
         let mut total_staged_bytes = 0usize;
         let pinned_stages_root = self.run_work_root(run).join("stages");
-        for (name, (art, prod_att)) in latest_by_name {
+        for (name, (art, prod_att)) in ordered_candidates {
             if total_staged_bytes >= MAX_PRIOR_ARTIFACTS_TOTAL_BYTES {
-                break;
+                omitted_artifacts.push(name);
+                continue;
             }
             let src_stage_dir = pinned_stages_root.join(&art.attempt_id);
             let rel_within_artifacts = art
@@ -14104,7 +14141,8 @@ impl FactoryEngine {
             let remaining = MAX_PRIOR_ARTIFACTS_TOTAL_BYTES.saturating_sub(total_staged_bytes);
             let cap = remaining.min(MAX_PRIOR_ARTIFACT_BYTES);
             if cap == 0 {
-                break;
+                omitted_artifacts.push(name);
+                continue;
             }
             let src_arts_dir = src_stage_dir.join("artifacts");
             let Ok(Some((bytes, truncated))) = self
@@ -14115,6 +14153,7 @@ impl FactoryEngine {
                 continue;
             };
             if truncated {
+                omitted_artifacts.push(name);
                 continue;
             }
             if sha256_hex(&bytes) != art.sha256 {
@@ -14170,16 +14209,21 @@ impl FactoryEngine {
                     "pr_number": ev.pr_number,
                     "event_type": ev.event_type,
                     "author": parsed.get("author").and_then(|v| v.as_str()).unwrap_or("reviewer"),
-                    "body": parsed.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+                    "body": sanitize_worker_context_text(parsed.get("body").and_then(|v| v.as_str()).unwrap_or("")),
                     "path": parsed.get("path").and_then(|v| v.as_str()),
                     "line": parsed.get("line").and_then(|v| v.as_u64()),
-                    "comment_url": parsed.get("comment_url").and_then(|v| v.as_str()),
+                    "comment_url": parsed
+                        .get("comment_url")
+                        .and_then(|v| v.as_str())
+                        .and_then(sanitize_worker_https_url),
                     "ts_ms": ev.observed_at_ms,
                 }))
             })
             .take(50)
             .collect();
 
+        // Phase D4 P0-3: Project gate responses strictly to allowlisted worker-safe fields and
+        // scrub any secret-looking patterns before writing worker-visible `stage-context.json`!
         let gate_decisions_json: Vec<serde_json::Value> = all_gates
             .into_iter()
             .map(|g| {
@@ -14191,7 +14235,7 @@ impl FactoryEngine {
                     "gate_id": g.id,
                     "stage_id": stage_id,
                     "gate_type": g.gate_type,
-                    "response": g.response,
+                    "response": g.response.as_ref().map(project_worker_safe_gate_response),
                     "resolved_at_ms": g.resolved_at_ms,
                 })
             })
@@ -14203,9 +14247,24 @@ impl FactoryEngine {
                 serde_json::json!({
                     "stage_id": c.stage_id,
                     "attempt_id": c.attempt_id,
-                    "body": c.body,
+                    "body": sanitize_worker_context_text(&c.body),
                     "created_at_ms": c.created_at_ms,
                 })
+            })
+            .collect();
+
+        let safe_workflow_params: std::collections::BTreeMap<String, serde_json::Value> = run
+            .workflow_params
+            .iter()
+            .map(|(k, v)| {
+                let safe_v = match v {
+                    WorkflowParamValue::String(s) => {
+                        serde_json::Value::String(sanitize_worker_context_text(s))
+                    }
+                    WorkflowParamValue::Bool(b) => serde_json::Value::Bool(*b),
+                    WorkflowParamValue::Int(i) => serde_json::json!(i),
+                };
+                (k.clone(), safe_v)
             })
             .collect();
 
@@ -14220,7 +14279,7 @@ impl FactoryEngine {
                             "repo_slug": p.repo_slug,
                             "pr_number": p.pr_number,
                             "state": p.state,
-                            "pr_url": p.pr_url,
+                            "pr_url": p.pr_url.as_deref().and_then(sanitize_worker_https_url),
                             "branch": p.branch,
                             "base_branch": p.base_branch,
                         })
@@ -14229,7 +14288,7 @@ impl FactoryEngine {
                 serde_json::json!({
                     "id": c.id,
                     "slug": c.slug,
-                    "title": c.title,
+                    "title": sanitize_worker_context_text(&c.title),
                     "status": c.status,
                     "current_stage": c.current_stage,
                     "depends_on": c.depends_on,
@@ -14244,8 +14303,8 @@ impl FactoryEngine {
                 "plan_id": p.id,
                 "version": p.version,
                 "status": p.status,
-                "summary": p.summary,
-                "plan_yaml": p.plan_yaml,
+                "summary": sanitize_worker_context_text(&p.summary),
+                "plan_yaml": sanitize_worker_context_text(&p.plan_yaml),
                 "changes": changes_json,
             })
         });
@@ -14256,12 +14315,12 @@ impl FactoryEngine {
                 "run_id": run.id,
                 "requirement_id": requirement.id,
                 "requirement_slug": requirement.slug,
-                "requirement_title": requirement.title,
+                "requirement_title": sanitize_worker_context_text(&requirement.title),
                 "project_id": project.id,
                 "project_slug": project.slug,
                 "project_name": project.name,
                 "workflow_id": run.workflow_id,
-                "workflow_params": run.workflow_params,
+                "workflow_params": safe_workflow_params,
                 "pinned_delivery_modes": run.pinned_delivery_modes,
                 "stage_id": attempt.stage_id,
                 "stage_label": attempt.stage_label,
@@ -14275,6 +14334,7 @@ impl FactoryEngine {
             },
             "plan": plan_json,
             "artifacts": staged_artifacts_meta,
+            "omitted_artifacts": omitted_artifacts,
             "feedback": {
                 "gate_decisions": gate_decisions_json,
                 "operator_comments": operator_comments_json,
@@ -14282,14 +14342,14 @@ impl FactoryEngine {
             },
         });
 
-        // Strictly enforce <= 128 KiB cap on `stage-context.json` while keeping valid JSON!
+        // Phase D4 P1-2: Hard guaranteed <= 128 KiB valid JSON cap on `stage-context.json`!
         let mut bytes = serde_json::to_vec_pretty(&ctx_val)?;
         if bytes.len() > MAX_CONTEXT_JSON_BYTES {
             if let Some(p_obj) = ctx_val.get_mut("plan").and_then(|v| v.as_object_mut()) {
                 p_obj.insert(
                     "plan_yaml".into(),
                     serde_json::Value::String(
-                        "(omitted from stage-context.json due to 128 KiB cap — call factory_read_artifact(name='plan.yaml'))".into(),
+                        "(omitted due to 128 KiB cap — call factory_read_artifact(name='plan.yaml'))".into(),
                     ),
                 );
             }
@@ -14306,7 +14366,31 @@ impl FactoryEngine {
             if let Some(fb) = ctx_val.get_mut("feedback").and_then(|v| v.as_object_mut()) {
                 fb.insert("pr_comments".into(), serde_json::json!([]));
             }
+            if let Some(p_obj) = ctx_val.get_mut("plan").and_then(|v| v.as_object_mut()) {
+                if let Some(sum) = p_obj.get("summary").and_then(|v| v.as_str()) {
+                    let short: String = sum.chars().take(512).collect();
+                    p_obj.insert("summary".into(), serde_json::Value::String(short));
+                }
+                p_obj.insert("changes".into(), serde_json::json!([]));
+            }
             bytes = serde_json::to_vec(&ctx_val)?;
+        }
+        if bytes.len() > MAX_CONTEXT_JSON_BYTES {
+            let minimal = serde_json::json!({
+                "schema_version": 1,
+                "truncated": true,
+                "run": {
+                    "run_id": run.id,
+                    "stage_id": attempt.stage_id,
+                    "attempt_id": attempt.id,
+                    "attempt_no": attempt.attempt_no,
+                    "change_id": attempt.change_id,
+                },
+                "plan": null,
+                "artifacts": [],
+                "feedback": { "gate_decisions": [], "operator_comments": [], "pr_comments": [] }
+            });
+            bytes = serde_json::to_vec(&minimal)?;
         }
 
         self.transport
@@ -15781,35 +15865,162 @@ fn build_v2_stage_prompt(
     out
 }
 
+fn build_v1_stage_prompt(
+    stage: &WorkflowStageSpec,
+    attempt_no: u32,
+    reason: Option<&str>,
+    req: &Requirement,
+) -> String {
+    let mut out = match reason {
+        Some(r) => format!(
+            "# Stage: {} (Attempt #{attempt_no})\nTransition: {r}\n\n## Requirement: {}\n\n{}\n",
+            stage.id, req.title, req.description
+        ),
+        None => format!(
+            "# Stage: {}\n\n## Requirement: {}\n\n{}\n",
+            stage.id, req.title, req.description
+        ),
+    };
+    if !stage.outputs.is_empty() {
+        out.push_str(
+            "\n## Expected Artifacts\nEmit via `factory_emit_artifact(name=..., content=...)`: ",
+        );
+        out.push_str(
+            &stage
+                .outputs
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+fn sanitize_worker_context_text(raw: &str) -> String {
+    // Scrub common credential/secret token shapes before writing worker-visible `stage-context.json`.
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        let has_pem = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY");
+        let has_kv_secret = [
+            "api_key=",
+            "apikey=",
+            "secret=",
+            "password=",
+            "passwd=",
+            "access_token=",
+            "auth_token=",
+            "bearer ",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat));
+        let has_token_prefix = [
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "github_pat_",
+            "sk-ant-",
+            "sk-proj-",
+            "sk-",
+            "akia",
+            "xoxb-",
+            "xoxp-",
+        ]
+        .iter()
+        .any(|pref| lower.contains(pref));
+        if has_pem || has_kv_secret || has_token_prefix {
+            out.push_str("[REDACTED_SENSITIVE_LINE]");
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn sanitize_worker_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") || trimmed.len() > 600 {
+        return None;
+    }
+    let rest = &trimmed["https://".len()..];
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_worker_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(sanitize_worker_context_text(s)),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_worker_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, val) in map {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("secret")
+                    || kl.contains("token")
+                    || kl.contains("password")
+                    || kl.contains("api_key")
+                    || kl.contains("credential")
+                {
+                    continue;
+                }
+                clean.insert(k.clone(), sanitize_worker_json_value(val));
+            }
+            serde_json::Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+fn project_worker_safe_gate_response(resp: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = resp.as_object() else {
+        return serde_json::Value::Null;
+    };
+    // Strictly allowlist worker-relevant human gate fields (dropping arbitrary unallowlisted keys!).
+    let mut projected = serde_json::Map::new();
+    for key in ["transition", "approved", "note", "feedback", "answers"] {
+        if let Some(val) = obj.get(key) {
+            projected.insert(key.to_string(), sanitize_worker_json_value(val));
+        }
+    }
+    serde_json::Value::Object(projected)
+}
+
 fn append_engine_checks_footer(
     existing_markdown: &str,
     arch: Option<&ArchCheckReport>,
     docs: Option<&DocsCheckSummary>,
 ) -> String {
-    const FOOTER_MARKER: &str = "\n\n---\n## Engine Verification Summary (Coordinator-Verified)\n";
-    let base = match existing_markdown.find("## Engine Verification Summary (Coordinator-Verified)")
-    {
-        Some(idx) => existing_markdown[..idx]
-            .trim_end_matches(|c: char| c.is_whitespace() || c == '-')
-            .to_string(),
-        None => existing_markdown.trim_end().to_string(),
-    };
-    let mut out = format!("{base}{FOOTER_MARKER}");
+    const START_MARK: &str = "<!-- factory:engine-checks-start -->";
+    const END_MARK: &str = "<!-- factory:engine-checks-end -->";
+
+    // Build the bounded coordinator-owned footer block.
+    let mut block = String::from(START_MARK);
+    block.push_str("\n---\n## Engine Verification Summary (Coordinator-Verified)\n");
     if let Some(rep) = arch {
-        out.push_str(&format!(
+        block.push_str(&format!(
             "\n### Cross-Architecture Check\n- **Verdict:** `{:?}` ({} violation(s))\n",
             rep.verdict,
             rep.violations.len()
         ));
         for v in &rep.violations {
-            out.push_str(&format!(
+            block.push_str(&format!(
                 "  - `[{:?} / {:?}]` **{}** (`{}:{}`): {}\n",
                 v.severity, v.origin, v.rule_ref, v.repo, v.file, v.summary
             ));
         }
     }
     if let Some(doc) = docs {
-        out.push_str(&format!(
+        block.push_str(&format!(
             "\n### Living Documentation Check\n- **Status:** `{:?}` ({} code file(s) changed, {} doc file(s) updated)\n- **Summary:** {}\n",
             doc.status,
             doc.code_files_changed,
@@ -15817,7 +16028,24 @@ fn append_engine_checks_footer(
             doc.summary
         ));
     }
-    out
+    block.push_str(END_MARK);
+
+    // Replace ONLY the bounded marker region when present (preserving any narrative written after
+    // a prior cycle's footer — Phase D4 P1-3!).
+    if let Some(start_idx) = existing_markdown.find(START_MARK)
+        && let Some(end_rel) = existing_markdown[start_idx..].find(END_MARK)
+    {
+        let end_idx = start_idx + end_rel + END_MARK.len();
+        let before = existing_markdown[..start_idx].trim_end();
+        let after = existing_markdown[end_idx..].trim();
+        return if after.is_empty() {
+            format!("{before}\n\n{block}\n")
+        } else {
+            format!("{before}\n\n{after}\n\n{block}\n")
+        };
+    }
+
+    format!("{}\n\n{block}\n", existing_markdown.trim_end())
 }
 
 fn load_run_context(

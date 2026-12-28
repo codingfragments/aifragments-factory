@@ -1695,8 +1695,71 @@ impl AppState {
         // built-in defaults (so `--empty` stays genuinely empty!). Legacy uninitialized dirs retain
         // the backwards-compatible built-in seeding behavior.
         // Sync built-in & disk harness profiles FIRST so persona harness-reference checks succeed.
-        if store.get_harness_profile(DEFAULT_HARNESS_ID)?.is_none() {
-            store.upsert_harness_profile(&builtin_pi_plain_profile())?;
+        // Upgrade unmodified legacy pre-D4 `pi-plain` persona_models entries (adding `spec-analyst`
+        // and tuning unchanged defaults for `careful-implementer`, `release-operator`, `docs-curator`)
+        // while preserving any user-customized model chains!
+        let fresh_plain = builtin_pi_plain_profile();
+        match store.get_harness_profile(DEFAULT_HARNESS_ID)? {
+            None => {
+                store.upsert_harness_profile(&fresh_plain)?;
+            }
+            Some(mut existing_plain) => {
+                let mut changed = false;
+                if !existing_plain.persona_models.contains_key("spec-analyst")
+                    && let Some(sa_chain) = fresh_plain.persona_models.get("spec-analyst")
+                {
+                    existing_plain
+                        .persona_models
+                        .insert("spec-analyst".into(), sa_chain.clone());
+                    changed = true;
+                }
+                let legacy_sonnet = |t: ThinkingLevel| ModelSpec {
+                    provider: "anthropic".into(),
+                    id: "claude-sonnet-4-6".into(),
+                    thinking: t,
+                };
+                let legacy_astra = |t: ThinkingLevel| ModelSpec {
+                    provider: "openai".into(),
+                    id: "gpt-6.3-astra".into(),
+                    thinking: t,
+                };
+                let legacy_chains: [(&str, Vec<ModelSpec>); 3] = [
+                    (
+                        "careful-implementer",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::High),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                    (
+                        "release-operator",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::Medium),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                    (
+                        "docs-curator",
+                        vec![
+                            legacy_sonnet(ThinkingLevel::Medium),
+                            legacy_astra(ThinkingLevel::Medium),
+                        ],
+                    ),
+                ];
+                for (pid, old_chain) in legacy_chains {
+                    if existing_plain.persona_models.get(pid) == Some(&old_chain)
+                        && let Some(new_chain) = fresh_plain.persona_models.get(pid)
+                    {
+                        existing_plain
+                            .persona_models
+                            .insert(pid.into(), new_chain.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    store.upsert_harness_profile(&existing_plain)?;
+                }
+            }
         }
         if let Some(cfg_dir) = self.live_data_root() {
             let type_cfgs = crate::config_dir::load_config_harness_types(&cfg_dir)
@@ -2109,8 +2172,8 @@ pub(crate) fn default_live_personas() -> Vec<ResolvedPersona> {
         make(
             "release-operator",
             "Release Operator",
-            "Fast, clean branch publication, PR creation/update, and pr-result.json emission",
-            "You are a Release Operator. Execute mechanical git and PR publication steps cleanly and quickly: verify git status/commits, push the Change branch safely, create or update the pull request with a crisp summary, emit valid pr-result.json via factory_emit_artifact, and call factory_complete_stage immediately. Avoid unnecessary exploration.",
+            "Fast, clean branch publication, PR operations, and merge execution",
+            "You are a Release Operator. Execute mechanical git, branch publication, PR, and merge operations cleanly and quickly following Stage Instructions / Expected Artifacts. Verify git status and head commits before mutating remotes, emit ONLY the exact schema-valid artifact declared by the stage via factory_emit_artifact, and call factory_complete_stage immediately. Avoid unnecessary exploration.",
             ("anthropic", "claude-sonnet-4-6", ThinkingLevel::Low),
         ),
         make(
