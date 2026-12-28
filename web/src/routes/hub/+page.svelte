@@ -6,6 +6,7 @@
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
+	import PluginProfileModal from '$lib/components/PluginProfileModal.svelte';
 	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
 	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
@@ -20,6 +21,7 @@
 		Node,
 		NodeGroup,
 		PluginHealthTestResponse,
+		PluginProfileSummary,
 		ResolvedPersona,
 		WorkflowStageSpecV2
 	} from '$lib/generated';
@@ -606,6 +608,35 @@
 
 	let testingPluginIds = $state<Set<string>>(new Set());
 	let pluginTestResults = $state<Record<string, PluginHealthTestResponse>>({});
+	let pluginModalOpen = $state(false);
+	let editingPluginProfile = $state<PluginProfileSummary | null>(null);
+	let confirmingDeletePluginId = $state<string | null>(null);
+	let deletingPluginId = $state<string | null>(null);
+
+	function openCreatePluginProfile() {
+		editingPluginProfile = null;
+		pluginModalOpen = true;
+	}
+
+	function openEditPluginProfile(prof: PluginProfileSummary) {
+		editingPluginProfile = prof;
+		pluginModalOpen = true;
+	}
+
+	async function handleDeletePluginProfile(pluginId: string) {
+		if (deletingPluginId) return;
+		deletingPluginId = pluginId;
+		try {
+			const res = await missionStore.deletePluginProfile(pluginId);
+			if (res.ok) {
+				confirmingDeletePluginId = null;
+				const { [pluginId]: _, ...rest } = pluginTestResults;
+				pluginTestResults = rest;
+			}
+		} finally {
+			deletingPluginId = null;
+		}
+	}
 
 	async function handleTestPlugin(pluginId: string) {
 		if (testingPluginIds.has(pluginId)) return;
@@ -1949,18 +1980,29 @@
 
 			<div class="space-y-2.5">
 				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
-						Declarative External Plugin Profiles ({(missionStore.snapshot.plugin_profiles ?? []).length})
-					</h2>
-					<span class="font-mono text-[10px] text-ctp-overlay1">
-						Auto-loaded from ~/.aifragments-factory/plugins/*.yaml (!command secrets redacted)
-					</span>
+					<div class="space-y-0.5">
+						<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
+							Declarative External Plugin Profiles ({(missionStore.snapshot.plugin_profiles ?? []).length})
+						</h2>
+						<span class="font-mono text-[10px] text-ctp-overlay1">
+							Auto-loaded from ~/.aifragments-factory/plugins/*.yaml (GitHub PR sensors, Linear/Jira trackers — !command secrets redacted)
+						</span>
+					</div>
+					{#if missionStore.canFocusRex}
+						<button
+							type="button"
+							onclick={openCreatePluginProfile}
+							class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
+						>
+							+ New Plugin Profile
+						</button>
+					{/if}
 				</div>
 				{#if (missionStore.snapshot.plugin_profiles ?? []).length === 0}
 					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 text-xs text-ctp-subtext0 space-y-1">
 						<p>No declarative plugin profiles configured yet.</p>
 						<p class="font-mono text-[10.5px] text-ctp-overlay1">
-							Drop YAML files under ~/.aifragments-factory/plugins/*.yaml with match_repos and !command env resolvers (e.g. GH_TOKEN: "!gh auth token --user leika") to bind multiple accounts simultaneously.
+							Click "+ New Plugin Profile" (or drop YAML files under ~/.aifragments-factory/plugins/*.yaml) to configure multi-account GitHub PR sensors, Linear trackers, or custom JSON-RPC plugins.
 						</p>
 					</div>
 				{:else}
@@ -1975,6 +2017,13 @@
 											<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-[10px] text-ctp-lavender">
 												{prof.id}
 											</span>
+											<span
+												class="rounded border px-1.5 py-0.2 font-mono text-[10px] {prof.kind === 'tracker'
+													? 'border-ctp-blue/45 bg-ctp-blue/12 text-ctp-blue'
+													: 'border-ctp-mauve/45 bg-ctp-mauve/12 text-ctp-mauve'}"
+											>
+												{prof.kind}
+											</span>
 											{#if prof.is_default}
 												<span class="rounded border border-ctp-teal/50 bg-ctp-teal/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-ctp-teal">
 													default
@@ -1988,7 +2037,7 @@
 											<p class="text-[11px] font-mono text-ctp-subtext0">{prof.message}</p>
 										{/if}
 									</div>
-									<div class="flex items-center gap-2">
+									<div class="flex flex-wrap items-center gap-1.5">
 										<span
 											class="rounded px-1.5 py-0.5 font-mono text-[10px] uppercase {prof.enabled
 												? 'bg-ctp-green/18 text-ctp-status-green'
@@ -2001,10 +2050,44 @@
 												type="button"
 												disabled={testingPluginIds.has(prof.id)}
 												onclick={() => void handleTestPlugin(prof.id)}
-												class="rounded-md border border-ctp-lavender/55 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-ctp-lavender cursor-pointer disabled:opacity-45"
+												class="rounded-md border border-ctp-lavender/55 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ctp-lavender cursor-pointer disabled:opacity-45"
 											>
-												{testingPluginIds.has(prof.id) ? 'Testing…' : 'Test Plugin'}
+												{testingPluginIds.has(prof.id) ? 'Testing…' : 'Test'}
 											</button>
+											{#if prof.source === 'config_dir'}
+												<button
+													type="button"
+													onclick={() => openEditPluginProfile(prof)}
+													class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10.5px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+												>
+													Edit
+												</button>
+												{#if confirmingDeletePluginId === prof.id}
+													<button
+														type="button"
+														disabled={deletingPluginId === prof.id}
+														onclick={() => void handleDeletePluginProfile(prof.id)}
+														class="rounded-md border border-ctp-red/60 bg-ctp-red/20 hover:bg-ctp-red/30 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ctp-status-red cursor-pointer disabled:opacity-45"
+													>
+														{deletingPluginId === prof.id ? 'Deleting…' : 'Confirm'}
+													</button>
+													<button
+														type="button"
+														onclick={() => (confirmingDeletePluginId = null)}
+														class="rounded-md border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext0 cursor-pointer"
+													>
+														Cancel
+													</button>
+												{:else}
+													<button
+														type="button"
+														onclick={() => (confirmingDeletePluginId = prof.id)}
+														class="rounded-md border border-ctp-red/40 bg-ctp-red/10 hover:bg-ctp-red/20 px-2 py-0.5 font-mono text-[10.5px] text-ctp-status-red cursor-pointer"
+													>
+														Delete
+													</button>
+												{/if}
+											{/if}
 										{/if}
 									</div>
 								</div>
@@ -2042,7 +2125,7 @@
 									>
 										<div class="font-semibold">
 											{testResult.ok ? '✓ Healthy' : '✗ Failed'} · {testResult.latency_ms}ms{testResult.identity
-												? ` · @${testResult.identity}`
+												? ` · ${testResult.identity}`
 												: ''}
 										</div>
 										<div class="text-ctp-text mt-0.5 whitespace-pre-wrap">{testResult.message}</div>
@@ -2053,6 +2136,12 @@
 					</div>
 				{/if}
 			</div>
+
+			<PluginProfileModal
+				open={pluginModalOpen}
+				editing={editingPluginProfile}
+				onClose={() => (pluginModalOpen = false)}
+			/>
 
 			<div class="space-y-2.5">
 				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">

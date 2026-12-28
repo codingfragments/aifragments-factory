@@ -1038,6 +1038,9 @@ enabled: true
         RegisteredPrPlugin {
             id: "personal".into(),
             name: "YAML Personal (shadowed)".into(),
+            program: "echo".into(),
+            args: vec![],
+            timeout_ms: None,
             enabled: true,
             is_default: true,
             source: PluginProfileSource::ConfigDir,
@@ -1048,6 +1051,9 @@ enabled: true
         RegisteredPrPlugin {
             id: "work".into(),
             name: "YAML Work".into(),
+            program: "echo".into(),
+            args: vec![],
+            timeout_ms: None,
             enabled: true,
             is_default: false,
             source: PluginProfileSource::ConfigDir,
@@ -1476,6 +1482,248 @@ env:
         } => assert_eq!(transition_key, "review_comment"),
         other => panic!("expected review_comment replay transition, got {other:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_delete_guard() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-phase-d6-crud-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("config");
+    let work_root = cfg_dir.join("work");
+    std::fs::create_dir_all(&work_root).unwrap();
+
+    let script = tmp.join("mock-crud-plugin.py");
+    write_mock_pr_plugin_script(&script, "crud-acct", "normal");
+
+    let store = FactoryStore::open_in_memory().unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::local()),
+        Arc::new(RexAdapter::local()),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.set_live_data_root(cfg_dir.clone());
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    // 1. POST /api/plugins creates a `pr_sensor` profile AND a `tracker` profile cleanly on disk!
+    let create_pr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "gh-ui-1",
+                        "name": "GitHub UI Profile",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": true,
+                        "match_repos": ["github.com/org-one/*"],
+                        "env": [
+                            { "key": "GH_TOKEN", "value": "!printf 'SECRET_UI_CREATED_777'", "keep_existing": false }
+                        ],
+                        "timeout_ms": 15000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_pr.status(), StatusCode::OK);
+    let create_pr_raw = String::from_utf8(
+        axum::body::to_bytes(create_pr.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !create_pr_raw.contains("SECRET_UI_CREATED_777")
+            && create_pr_raw.contains("!command (redacted)"),
+        "create response must redact secret env: {create_pr_raw}"
+    );
+
+    let create_tracker = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "linear-ui-1",
+                        "name": "Linear UI Tracker",
+                        "kind": "tracker",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": [
+                            { "key": "GH_TOKEN", "value": "!printf 'SECRET_LINEAR_TRACKER_555'", "keep_existing": false }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_tracker.status(), StatusCode::OK);
+
+    // 2. PUT /api/plugins/gh-ui-1 with `keep_existing: true` updates `match_repos` WITHOUT needing
+    //    to re-submit or expose the on-disk `!command` secret!
+    let update_pr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/plugins/gh-ui-1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "gh-ui-1",
+                        "name": "GitHub UI Profile v2",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": true,
+                        "match_repos": ["github.com/org-one/*", "github.com/org-two/*"],
+                        "env": [
+                            { "key": "GH_TOKEN", "value": null, "keep_existing": true }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_pr.status(), StatusCode::OK);
+
+    // Verify kept secret still authenticates cleanly on `POST /api/plugins/gh-ui-1/test`!
+    let test_pr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/gh-ui-1/test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_pr.status(), StatusCode::OK);
+    let h_pr: PluginHealthTestResponse = serde_json::from_slice(
+        &axum::body::to_bytes(test_pr.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let fp_pr = &factory_memory::sha256_hex(b"SECRET_UI_CREATED_777")[..12];
+    assert!(h_pr.ok);
+    assert_eq!(
+        h_pr.identity.as_deref(),
+        Some(format!("crud-acct:sha256={fp_pr}").as_str())
+    );
+
+    // 3. Tracker profile also appears in `/api/state` AND passes `POST /api/plugins/linear-ui-1/test`!
+    let test_tracker = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/linear-ui-1/test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_tracker.status(), StatusCode::OK);
+    let h_tr: PluginHealthTestResponse = serde_json::from_slice(
+        &axum::body::to_bytes(test_tracker.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(h_tr.ok);
+
+    // 4. DELETE /api/plugins/gh-ui-1 MUST return 409 Conflict while bound by a Project, then 200 once cleared!
+    let now = chrono::Utc::now().timestamp_millis();
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .upsert_project(&Project {
+                id: "proj-bound".into(),
+                slug: "bound".into(),
+                name: "Bound".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                memory_root: tmp.join("mem").to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                pr_auto_reply: true,
+                default_harness_id: None,
+                pr_plugin_id: Some("gh-ui-1".into()),
+                workflow_param_defaults: BTreeMap::new(),
+                created_at_ms: now,
+            })
+            .unwrap();
+    }
+    let del_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/plugins/gh-ui-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_blocked.status(), StatusCode::CONFLICT);
+
+    {
+        let store = state.store.lock().unwrap();
+        let mut p = store.list_projects().unwrap().pop().unwrap();
+        p.pr_plugin_id = None;
+        store.upsert_project(&p).unwrap();
+    }
+    let del_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/plugins/gh-ui-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::OK);
+    assert!(
+        !state
+            .all_plugin_profile_summaries()
+            .iter()
+            .any(|p| p.id == "gh-ui-1")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

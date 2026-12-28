@@ -700,6 +700,19 @@ pub trait TrackerPlugin: Send + Sync {
         &self,
         req: &TrackerCommentPrLinkRequest,
     ) -> PluginResult<TrackerCommentPrLinkResponse>;
+
+    /// Optional read-only `plugin.health` check verifying tracker credentials & reachability (Phase D6).
+    async fn health_check(&self, _force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        Ok(PluginHealthCheck {
+            ok: true,
+            capabilities: vec![
+                "tracker.poll_issues".into(),
+                "tracker.comment_pr_link".into(),
+            ],
+            identity: None,
+            message: format!("Tracker plugin `{}` is registered.", self.plugin_id()),
+        })
+    }
 }
 
 /// Out-of-process JSON-RPC 2.0 stdio tracker plugin client reusing the bounded stdio transport.
@@ -756,6 +769,10 @@ impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
         req: &TrackerCommentPrLinkRequest,
     ) -> PluginResult<TrackerCommentPrLinkResponse> {
         self.inner.call("tracker.comment_pr_link", req).await
+    }
+
+    async fn health_check(&self, force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        self.inner.health_check(force_refresh_env).await
     }
 }
 

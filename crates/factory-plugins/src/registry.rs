@@ -15,6 +15,9 @@ use crate::{PluginError, PluginResult, PrSensorPlugin};
 pub struct RegisteredPrPlugin {
     pub id: String,
     pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub timeout_ms: Option<u64>,
     pub enabled: bool,
     pub is_default: bool,
     pub source: PluginProfileSource,
@@ -136,6 +139,9 @@ impl PrPluginRegistry {
             .any(|p| p.enabled && p.is_default && p.id != id);
         let entry = RegisteredPrPlugin {
             name: format!("External PR Sensor ({id})"),
+            program: plugin.program_display().unwrap_or_default(),
+            args: Vec::new(),
+            timeout_ms: None,
             id,
             enabled: true,
             is_default: !has_existing_default,
@@ -309,6 +315,9 @@ impl PrPluginRegistry {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     kind: PluginKind::PrSensor,
+                    program: entry.program.clone(),
+                    args: entry.args.clone(),
+                    timeout_ms: entry.timeout_ms,
                     enabled: entry.enabled,
                     is_default,
                     source: entry.source,

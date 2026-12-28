@@ -110,6 +110,8 @@ struct GateReconcileBackoff {
     next_retry_at: Instant,
 }
 
+type YamlTrackerClientMap = BTreeMap<String, (bool, Arc<dyn TrackerPlugin>)>;
+
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
     pub transport: Arc<dyn NodeTransport>,
@@ -136,6 +138,8 @@ pub struct AppState {
     pub persona_crud_lock: Mutex<()>,
     /// Serializes Harness Profile CRUD mutations across SQLite and `<config_dir>/harnesses/*.yaml`.
     pub harness_crud_lock: Mutex<()>,
+    /// Serializes declarative Plugin Profile CRUD mutations in `<config_dir>/plugins/*.yaml` (Phase D6).
+    pub plugin_crud_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -144,6 +148,10 @@ pub struct AppState {
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Shared lazy TTL-cached `!command` / `env:VAR` resolver for local plugin profiles (Phase D6).
     plugin_env_resolver: Arc<PluginEnvResolver>,
+    /// Redacted summaries of declarative `kind: tracker` profiles loaded from `<config_dir>/plugins/*.yaml`.
+    yaml_tracker_profiles: Mutex<Vec<PluginProfileSummary>>,
+    /// Live `kind: tracker` clients loaded from `<config_dir>/plugins/*.yaml` (keyed by profile ID).
+    yaml_tracker_clients: Mutex<YamlTrackerClientMap>,
     /// Vendor-neutral external issue tracker plugins discovered on the coordinator host
     /// (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/`, or `./plugins/`).
     /// HTTP callers select ONLY pre-registered `plugin_id`s (never arbitrary executable paths!).
@@ -261,6 +269,7 @@ impl AppState {
             require_peer_connect_info: AtomicBool::new(false),
             persona_crud_lock: Mutex::new(()),
             harness_crud_lock: Mutex::new(()),
+            plugin_crud_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
@@ -268,6 +277,8 @@ impl AppState {
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
             plugin_env_resolver: Arc::new(PluginEnvResolver::new()),
+            yaml_tracker_profiles: Mutex::new(Vec::new()),
+            yaml_tracker_clients: Mutex::new(BTreeMap::new()),
             tracker_plugins: Mutex::new(discovered_trackers),
             explicit_tracker_plugins: Mutex::new(BTreeMap::new()),
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
@@ -1890,9 +1901,12 @@ impl AppState {
         };
 
         let mut pr_entries: Vec<RegisteredPrPlugin> = Vec::new();
-        let mut yaml_trackers: BTreeMap<String, Arc<dyn TrackerPlugin>> = BTreeMap::new();
+        let mut yaml_trackers: BTreeMap<String, (bool, Arc<dyn TrackerPlugin>)> = BTreeMap::new();
+        let mut tracker_summaries: Vec<PluginProfileSummary> = Vec::new();
 
         for cfg in profiles {
+            let raw_program = cfg.program.clone();
+            let raw_args = cfg.args.clone();
             let program = PathBuf::from(resolve_path_arg(&cfg.program));
             let args: Vec<String> = cfg.args.iter().map(|a| resolve_path_arg(a)).collect();
             let timeout = cfg.timeout_ms.map(Duration::from_millis);
@@ -1911,6 +1925,9 @@ impl AppState {
                     pr_entries.push(RegisteredPrPlugin {
                         id: cfg.id,
                         name: display_name,
+                        program: raw_program,
+                        args: raw_args,
+                        timeout_ms: cfg.timeout_ms,
                         enabled: cfg.enabled,
                         is_default: cfg.default,
                         source: PluginProfileSource::ConfigDir,
@@ -1920,39 +1937,172 @@ impl AppState {
                     });
                 }
                 PluginKind::Tracker => {
-                    if cfg.enabled {
-                        let mut client =
-                            JsonRpcStdioTrackerPlugin::new(cfg.id.clone(), program, args)
-                                .with_env_specs(
-                                    cfg.env.clone(),
-                                    Arc::clone(&self.plugin_env_resolver),
-                                );
-                        if let Some(t) = timeout {
-                            client = client.with_timeout(t);
-                        }
-                        yaml_trackers.insert(cfg.id, Arc::new(client));
+                    let mut client =
+                        JsonRpcStdioTrackerPlugin::new(cfg.id.clone(), program.clone(), args)
+                            .with_env_specs(cfg.env.clone(), Arc::clone(&self.plugin_env_resolver));
+                    if let Some(t) = timeout {
+                        client = client.with_timeout(t);
                     }
+                    let display_name = cfg
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| format!("Tracker Plugin ({})", cfg.id));
+                    tracker_summaries.push(PluginProfileSummary {
+                        id: cfg.id.clone(),
+                        name: display_name,
+                        kind: PluginKind::Tracker,
+                        program: raw_program,
+                        args: raw_args,
+                        timeout_ms: cfg.timeout_ms,
+                        enabled: cfg.enabled,
+                        is_default: cfg.default,
+                        source: PluginProfileSource::ConfigDir,
+                        match_repos: cfg.match_repos,
+                        capabilities: vec![
+                            "tracker.poll_issues".into(),
+                            "tracker.comment_pr_link".into(),
+                        ],
+                        env_keys: redact_plugin_env_entries(&cfg.env),
+                        status: if cfg.enabled {
+                            PluginStatus::Active
+                        } else {
+                            PluginStatus::Disabled
+                        },
+                        message: Some(format!("JSON-RPC stdio (`{}`)", program.display())),
+                    });
+                    yaml_trackers.insert(cfg.id, (cfg.enabled, Arc::new(client)));
                 }
             }
         }
 
         self.engine.replace_config_dir_pr_plugins(pr_entries);
 
-        if !yaml_trackers.is_empty()
-            && let Ok(mut guard) = self.tracker_plugins.lock()
-        {
+        let prev_yaml_tracker_ids: BTreeSet<String> = self
+            .yaml_tracker_clients
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.yaml_tracker_profiles.lock() {
+            *guard = tracker_summaries;
+        }
+        if let Ok(mut guard) = self.yaml_tracker_clients.lock() {
+            *guard = yaml_trackers.clone();
+        }
+        if let Ok(mut guard) = self.tracker_plugins.lock() {
             let explicit_ids: BTreeSet<String> = self
                 .explicit_tracker_plugins
                 .lock()
                 .map(|g| g.keys().cloned().collect())
                 .unwrap_or_default();
-            for (id, plugin) in yaml_trackers {
-                if !explicit_ids.contains(&id) {
+            for old_id in prev_yaml_tracker_ids {
+                if !explicit_ids.contains(&old_id) {
+                    guard.remove(&old_id);
+                }
+            }
+            for (id, (enabled, plugin)) in yaml_trackers {
+                if enabled && !explicit_ids.contains(&id) {
                     guard.insert(id, plugin);
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn invalidate_plugin_env_cache(&self, plugin_id: &str) {
+        self.plugin_env_resolver.invalidate_plugin(plugin_id);
+    }
+
+    /// Return secret-free summaries of ALL loaded external plugin profiles (`pr_sensor` + `tracker`).
+    pub fn all_plugin_profile_summaries(&self) -> Vec<PluginProfileSummary> {
+        let mut out = self.engine.pr_plugin_profile_summaries();
+        if let Ok(trackers) = self.yaml_tracker_profiles.lock() {
+            out.extend(trackers.iter().cloned());
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Return `PluginRecord` rows for ALL loaded external plugins (`pr_sensor` + `tracker`).
+    pub fn all_external_plugin_records(&self) -> Vec<PluginRecord> {
+        let mut out = self.engine.pr_plugin_records();
+        if let Ok(trackers) = self.yaml_tracker_profiles.lock() {
+            for t in trackers.iter() {
+                out.push(PluginRecord {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    version: "json-rpc-2.0".into(),
+                    builtin: false,
+                    capabilities: t.capabilities.clone(),
+                    status: t.status,
+                    message: t.message.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Run a live read-only health/auth check against either a PR sensor or YAML tracker profile.
+    pub async fn test_any_plugin(&self, plugin_id: &str) -> ApiResult<PluginHealthTestResponse> {
+        if self
+            .engine
+            .pr_plugin_registry_snapshot()
+            .get(plugin_id)
+            .is_some()
+        {
+            return Ok(self.engine.test_pr_plugin(plugin_id).await?);
+        }
+        let tracker_opt = self
+            .yaml_tracker_clients
+            .lock()
+            .ok()
+            .and_then(|g| g.get(plugin_id).cloned());
+        let Some((enabled, tracker)) = tracker_opt else {
+            return Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")));
+        };
+        let started = Instant::now();
+        if !enabled {
+            return Ok(PluginHealthTestResponse {
+                ok: false,
+                plugin_id: plugin_id.to_string(),
+                status: PluginStatus::Disabled,
+                capabilities: vec![],
+                identity: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("Plugin `{plugin_id}` is currently disabled in configuration."),
+            });
+        }
+        match tracker.health_check(true).await {
+            Ok(check) => Ok(PluginHealthTestResponse {
+                ok: check.ok,
+                plugin_id: plugin_id.to_string(),
+                status: if check.ok {
+                    PluginStatus::Active
+                } else {
+                    PluginStatus::Degraded
+                },
+                capabilities: if check.capabilities.is_empty() {
+                    vec![
+                        "tracker.poll_issues".into(),
+                        "tracker.comment_pr_link".into(),
+                    ]
+                } else {
+                    check.capabilities
+                },
+                identity: check.identity,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: check.message,
+            }),
+            Err(err) => Ok(PluginHealthTestResponse {
+                ok: false,
+                plugin_id: plugin_id.to_string(),
+                status: PluginStatus::Degraded,
+                capabilities: vec![],
+                identity: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: err.to_string(),
+            }),
+        }
     }
 
     /// Record the resolved live data root served by this daemon (independent of whether

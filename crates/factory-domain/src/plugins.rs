@@ -95,6 +95,13 @@ pub struct PluginProfileSummary {
     pub id: String,
     pub name: String,
     pub kind: PluginKind,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub timeout_ms: Option<u64>,
     pub enabled: bool,
     pub is_default: bool,
     pub source: PluginProfileSource,
@@ -107,6 +114,59 @@ pub struct PluginProfileSummary {
     pub status: PluginStatus,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+/// Secret-safe env entry update item sent by Hub UI (`POST /api/plugins`, `PUT /api/plugins/{id}`).
+///
+/// Setting `keep_existing: true` preserves the existing on-disk value (e.g. a `!command` secret
+/// resolver) verbatim without ever sending raw secrets to the browser!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PluginEnvEntryPatch {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub keep_existing: bool,
+}
+
+/// Create or update request for a declarative `<config_dir>/plugins/<id>.yaml` profile (Phase D6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpsertPluginProfileRequest {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: PluginKind,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub match_repos: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<PluginEnvEntryPatch>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PluginProfileActionResponse {
+    pub ok: bool,
+    pub profile: PluginProfileSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeletePluginProfileResponse {
+    pub ok: bool,
+    pub deleted_id: String,
 }
 
 /// Response from `POST /api/plugins/{id}/test` (`factory plugin test <id>`).

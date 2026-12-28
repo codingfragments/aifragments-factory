@@ -16,6 +16,7 @@ import type {
 	DeleteHarnessProfileResponse,
 	DeleteNodeGroupResponse,
 	DeletePersonaResponse,
+	DeletePluginProfileResponse,
 	DeleteProjectResponse,
 	FactorySettings,
 	FactorySnapshot,
@@ -59,6 +60,7 @@ import type {
 	PersonaActionResponse,
 	PlanConcurrencyReport,
 	PluginHealthTestResponse,
+	PluginProfileActionResponse,
 	PollPrRequest,
 	PollPrResponse,
 	ProjectReadmeResponse,
@@ -104,6 +106,7 @@ import type {
 	UpdateProjectResponse,
 	UpdateRepositorySettingsRequest,
 	UpdateRepositorySettingsResponse,
+	UpsertPluginProfileRequest,
 	WorkflowCatalogResponse
 } from './generated';
 
@@ -1254,6 +1257,48 @@ export const factoryApi = {
 			{
 				method: 'POST',
 				body: JSON.stringify({}),
+				signal
+			}
+		);
+	},
+
+	async createPluginProfile(
+		payload: UpsertPluginProfileRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PluginProfileActionResponse> {
+		return fetchJson<PluginProfileActionResponse>(`${base}/api/plugins`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async updatePluginProfile(
+		pluginId: string,
+		payload: UpsertPluginProfileRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PluginProfileActionResponse> {
+		return fetchJson<PluginProfileActionResponse>(
+			`${base}/api/plugins/${encodeURIComponent(pluginId)}`,
+			{
+				method: 'PUT',
+				body: JSON.stringify(payload),
+				signal
+			}
+		);
+	},
+
+	async deletePluginProfile(
+		pluginId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeletePluginProfileResponse> {
+		return fetchJson<DeletePluginProfileResponse>(
+			`${base}/api/plugins/${encodeURIComponent(pluginId)}`,
+			{
+				method: 'DELETE',
 				signal
 			}
 		);

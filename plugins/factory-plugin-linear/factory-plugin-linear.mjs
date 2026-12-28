@@ -954,13 +954,35 @@ async function handleTrackerCommentPrLink(params) {
 	};
 }
 
+const VIEWER_HEALTH_QUERY = `query ViewerHealth { viewer { id name displayName email } }`;
+
+async function handlePluginHealth() {
+	const data = await linearGraphql(VIEWER_HEALTH_QUERY, {});
+	const viewer = data.viewer || {};
+	const identity =
+		(typeof viewer.displayName === 'string' && viewer.displayName.trim()) ||
+		(typeof viewer.name === 'string' && viewer.name.trim()) ||
+		(typeof viewer.email === 'string' && viewer.email.trim()) ||
+		null;
+	return {
+		ok: Boolean(viewer.id),
+		capabilities: ['tracker.poll_issues', 'tracker.comment_pr_link'],
+		identity,
+		message: identity
+			? `Authenticated with Linear as ${identity}`
+			: 'Authenticated with Linear API'
+	};
+}
+
 async function main() {
 	const input = readFileSync(0, 'utf8').trim();
 	if (!input) process.exit(1);
 	const req = JSON.parse(input);
 	try {
 		let result;
-		if (req.method === 'tracker.poll_issues') {
+		if (req.method === 'plugin.health') {
+			result = await handlePluginHealth();
+		} else if (req.method === 'tracker.poll_issues') {
 			result = await handleTrackerPollIssues(req.params);
 		} else if (req.method === 'tracker.comment_pr_link') {
 			result = await handleTrackerCommentPrLink(req.params);

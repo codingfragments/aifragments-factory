@@ -709,6 +709,13 @@ mod tests {
         PluginEnvValueKind::export_all_to(&out_dir).expect("export PluginEnvValueKind");
         RedactedPluginEnvEntry::export_all_to(&out_dir).expect("export RedactedPluginEnvEntry");
         PluginProfileSummary::export_all_to(&out_dir).expect("export PluginProfileSummary");
+        PluginEnvEntryPatch::export_all_to(&out_dir).expect("export PluginEnvEntryPatch");
+        UpsertPluginProfileRequest::export_all_to(&out_dir)
+            .expect("export UpsertPluginProfileRequest");
+        PluginProfileActionResponse::export_all_to(&out_dir)
+            .expect("export PluginProfileActionResponse");
+        DeletePluginProfileResponse::export_all_to(&out_dir)
+            .expect("export DeletePluginProfileResponse");
         PluginHealthTestResponse::export_all_to(&out_dir).expect("export PluginHealthTestResponse");
 
         let mut stems = vec![
@@ -733,6 +740,7 @@ mod tests {
             "CreateRunCommentRequest",
             "CreateFeedbackRequest",
             "DeleteHarnessProfileResponse",
+            "DeletePluginProfileResponse",
             "DeleteProjectResponse",
             "CreateProjectRequest",
             "BranchStrategy",
@@ -834,14 +842,17 @@ mod tests {
             "PlanConcurrencyReport",
             "PlanInvalidationPolicy",
             "PlanStatus",
+            "PluginEnvEntryPatch",
             "PluginEnvValueKind",
             "PluginHealthTestResponse",
             "PluginKind",
+            "PluginProfileActionResponse",
             "PluginProfileSource",
             "PluginProfileSummary",
             "PluginRecord",
             "PluginStatus",
             "RedactedPluginEnvEntry",
+            "UpsertPluginProfileRequest",
             "PrSetEntry",
             "PrState",
             "Project",

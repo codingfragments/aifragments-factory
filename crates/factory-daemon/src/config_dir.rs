@@ -521,6 +521,94 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
     Ok(out)
 }
 
+/// Resolve the on-disk YAML path for plugin profile `id` inside `<config_dir>/plugins/`.
+/// Returns `(path, existed)` — finding any existing file declaring that `id` (even with a custom
+/// filename) or returning `<config_dir>/plugins/<id>.yaml` when creating a new profile.
+pub fn resolve_plugin_file_path(config_dir: &Path, id: &str) -> Result<(PathBuf, bool), String> {
+    validate_safe_identifier(id, "plugin.id")?;
+    let dir = plugins_dir(config_dir);
+    if dir.exists() {
+        let dir_meta = fs::symlink_metadata(&dir)
+            .map_err(|e| format!("failed to inspect {}: {e}", dir.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(format!(
+                "refusing to access non-directory or symlinked plugins dir `{}`",
+                dir.display()
+            ));
+        }
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let is_yaml = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+            if !is_yaml {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(parsed) = serde_yaml::from_str::<PluginProfileConfig>(&raw)
+                && parsed.id == id
+            {
+                return Ok((path, true));
+            }
+        }
+    }
+    Ok((dir.join(format!("{id}.yaml")), false))
+}
+
+/// Atomically serialize & write a validated `PluginProfileConfig` to `<config_dir>/plugins/<id>.yaml`
+/// (setting restrictive `0600` file permissions on Unix since profiles may reference local `!command` resolvers).
+pub fn write_plugin_profile_yaml(
+    config_dir: &Path,
+    cfg: &PluginProfileConfig,
+) -> Result<PathBuf, String> {
+    validate_plugin_profile_config(cfg)?;
+    let dir = plugins_dir(config_dir);
+    if dir.exists() {
+        let dir_meta = fs::symlink_metadata(&dir)
+            .map_err(|e| format!("failed to inspect {}: {e}", dir.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(format!(
+                "refusing to write plugin profile into symlinked or non-directory `{}`",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create plugins dir `{}`: {e}", dir.display()))?;
+    }
+    let (path, _) = resolve_plugin_file_path(config_dir, &cfg.id)?;
+    let yaml = serde_yaml::to_string(cfg)
+        .map_err(|e| format!("failed to serialize plugin profile `{}`: {e}", cfg.id))?;
+    write_file_atomic(&path, yaml.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+/// Remove the on-disk YAML file for plugin profile `id` (returning `true` if a file was removed).
+pub fn remove_plugin_profile_yaml(config_dir: &Path, id: &str) -> Result<bool, String> {
+    let (path, existed) = resolve_plugin_file_path(config_dir, id)?;
+    if !existed {
+        return Ok(false);
+    }
+    fs::remove_file(&path)
+        .map_err(|e| format!("failed to remove plugin profile `{}`: {e}", path.display()))?;
+    Ok(true)
+}
+
 /// Load and validate all `*.yaml`/`*.yml` HarnessTypeConfig files inside `<config_dir>/harness-types/`.
 pub fn load_config_harness_types(config_dir: &Path) -> Result<Vec<HarnessTypeConfig>, String> {
     let dir = harness_types_dir(config_dir);

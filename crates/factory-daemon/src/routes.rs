@@ -123,6 +123,11 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             get(get_run_concurrency_report),
         )
         .route("/api/projects", post(post_create_project))
+        .route("/api/plugins", post(post_create_plugin_profile))
+        .route(
+            "/api/plugins/{id}",
+            put(put_update_plugin_profile).delete(delete_plugin_profile),
+        )
         .route("/api/plugins/{id}/test", post(post_test_plugin))
         .route(
             "/api/requirements",
@@ -358,14 +363,14 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
     };
     snapshot.default_work_root = state.work_root.to_string_lossy().into_owned();
     if !state.demo_mode {
-        for pr_plugin in state.engine.pr_plugin_records() {
-            if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == pr_plugin.id) {
-                *existing = pr_plugin;
+        for ext_plugin in state.all_external_plugin_records() {
+            if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == ext_plugin.id) {
+                *existing = ext_plugin;
             } else {
-                snapshot.plugins.push(pr_plugin);
+                snapshot.plugins.push(ext_plugin);
             }
         }
-        snapshot.plugin_profiles = state.engine.pr_plugin_profile_summaries();
+        snapshot.plugin_profiles = state.all_plugin_profile_summaries();
     }
     Ok(Json(snapshot))
 }
@@ -422,28 +427,26 @@ fn is_trusted_loopback_origin(origin: &str) -> bool {
     true
 }
 
-async fn post_test_plugin(
-    State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
-    Path(plugin_id): Path<String>,
-) -> ApiResult<Json<PluginHealthTestResponse>> {
-    // Phase D6 P1 CSRF guard: because testing a plugin triggers fresh `!command` resolver
-    // execution, enforce EXACT `application/json` media type (allowing parameters like `; charset=utf-8`)
-    // AND reject any present `Origin` header that is undecodable or not a valid loopback origin!
-    let content_type_hdr = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .ok_or_else(|| {
-            ApiError::BadRequest(
-                "POST /api/plugins/{id}/test requires `Content-Type: application/json`".into(),
-            )
-        })?;
-    let content_type = content_type_hdr
-        .to_str()
-        .map_err(|_| ApiError::BadRequest("invalid non-ASCII Content-Type header".into()))?;
-    if !is_exact_application_json_content_type(content_type) {
-        return Err(ApiError::BadRequest(
-            "POST /api/plugins/{id}/test requires exact `Content-Type: application/json`".into(),
-        ));
+fn verify_plugin_csrf_headers(
+    headers: &axum::http::HeaderMap,
+    require_json_content_type: bool,
+) -> ApiResult<()> {
+    if require_json_content_type {
+        let content_type_hdr = headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "plugin management endpoint requires `Content-Type: application/json`".into(),
+                )
+            })?;
+        let content_type = content_type_hdr
+            .to_str()
+            .map_err(|_| ApiError::BadRequest("invalid non-ASCII Content-Type header".into()))?;
+        if !is_exact_application_json_content_type(content_type) {
+            return Err(ApiError::BadRequest(
+                "plugin management endpoint requires exact `Content-Type: application/json`".into(),
+            ));
+        }
     }
     if let Some(origin_hdr) = headers.get(axum::http::header::ORIGIN) {
         let origin = origin_hdr.to_str().map_err(|_| {
@@ -451,22 +454,314 @@ async fn post_test_plugin(
         })?;
         if !is_trusted_loopback_origin(origin) {
             return Err(ApiError::Forbidden(format!(
-                "untrusted Origin `{origin}` rejected for plugin health check"
+                "untrusted Origin `{origin}` rejected for plugin operation"
             )));
         }
     }
+    Ok(())
+}
+
+async fn post_test_plugin(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(plugin_id): Path<String>,
+) -> ApiResult<Json<PluginHealthTestResponse>> {
+    verify_plugin_csrf_headers(&headers, true)?;
     validate_safe_id(&plugin_id, "plugin_id")?;
     if state.demo_mode {
         return Err(ApiError::Conflict(
             "live plugin health checks are disabled in daemon demo mode".into(),
         ));
     }
-    let reg = state.engine.pr_plugin_registry_snapshot();
-    if reg.get(&plugin_id).is_none() {
-        return Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")));
-    }
-    let resp = state.engine.test_pr_plugin(&plugin_id).await?;
+    let resp = state.test_any_plugin(&plugin_id).await?;
     Ok(Json(resp))
+}
+
+fn build_plugin_config_from_upsert_req(
+    req: UpsertPluginProfileRequest,
+    existing_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> ApiResult<PluginProfileConfig> {
+    let mut env_map = std::collections::BTreeMap::new();
+    for entry in req.env {
+        let key = entry.key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if entry.keep_existing {
+            let prev = existing_env.and_then(|m| m.get(&key)).ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "env `{key}` requested `keep_existing`, but no prior value exists on disk"
+                ))
+            })?;
+            env_map.insert(key, prev.clone());
+        } else if let Some(val) = entry.value {
+            env_map.insert(key, val);
+        } else {
+            return Err(ApiError::BadRequest(format!(
+                "env `{key}` must provide either `value` or `keep_existing: true`"
+            )));
+        }
+    }
+
+    let cfg = PluginProfileConfig {
+        id: req.id,
+        name: req
+            .name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        kind: req.kind,
+        program: req.program.trim().to_string(),
+        args: req.args,
+        enabled: req.enabled,
+        match_repos: req
+            .match_repos
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        env: env_map,
+        timeout_ms: req.timeout_ms,
+        default: req.default,
+    };
+    validate_plugin_profile_config(&cfg).map_err(ApiError::BadRequest)?;
+    Ok(cfg)
+}
+
+async fn post_create_plugin_profile(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<UpsertPluginProfileRequest>, JsonRejection>,
+) -> ApiResult<Json<PluginProfileActionResponse>> {
+    verify_plugin_csrf_headers(&headers, true)?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "creating declarative plugin profiles is disabled in daemon demo mode".into(),
+        ));
+    }
+    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let cfg = build_plugin_config_from_upsert_req(req, None)?;
+    let cfg_dir = state.live_data_root().ok_or_else(|| {
+        ApiError::Conflict(
+            "daemon has no live config directory configured to store plugins/*.yaml".into(),
+        )
+    })?;
+
+    let _crud_guard = state
+        .plugin_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?;
+    if state
+        .all_plugin_profile_summaries()
+        .iter()
+        .any(|p| p.id == cfg.id)
+    {
+        return Err(ApiError::Conflict(format!(
+            "plugin profile `{}` already exists",
+            cfg.id
+        )));
+    }
+    let existing_disk =
+        crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
+    if existing_disk.iter().any(|p| p.id == cfg.id) {
+        return Err(ApiError::Conflict(format!(
+            "plugin profile `{}` already exists on disk",
+            cfg.id
+        )));
+    }
+
+    if cfg.enabled && cfg.default {
+        for mut other in existing_disk {
+            if other.kind == cfg.kind && other.default {
+                other.default = false;
+                crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &other)
+                    .map_err(ApiError::Internal)?;
+            }
+        }
+    }
+
+    crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cfg).map_err(ApiError::Internal)?;
+    state.invalidate_plugin_env_cache(&cfg.id);
+    state.load_declarative_plugins_from_config_dir()?;
+
+    let summary = state
+        .all_plugin_profile_summaries()
+        .into_iter()
+        .find(|p| p.id == cfg.id)
+        .ok_or_else(|| {
+            ApiError::Internal("newly saved plugin profile missing after reload".into())
+        })?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "plugin_profile_created".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(PluginProfileActionResponse {
+        ok: true,
+        profile: summary,
+    }))
+}
+
+async fn put_update_plugin_profile(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(plugin_id): Path<String>,
+    payload: Result<Json<UpsertPluginProfileRequest>, JsonRejection>,
+) -> ApiResult<Json<PluginProfileActionResponse>> {
+    verify_plugin_csrf_headers(&headers, true)?;
+    validate_safe_id(&plugin_id, "plugin_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "updating declarative plugin profiles is disabled in daemon demo mode".into(),
+        ));
+    }
+    let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if !req.id.is_empty() && req.id != plugin_id {
+        return Err(ApiError::BadRequest(format!(
+            "body id `{}` must match path id `{plugin_id}`",
+            req.id
+        )));
+    }
+    req.id = plugin_id.clone();
+
+    let cfg_dir = state.live_data_root().ok_or_else(|| {
+        ApiError::Conflict(
+            "daemon has no live config directory configured to store plugins/*.yaml".into(),
+        )
+    })?;
+
+    let _crud_guard = state
+        .plugin_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?;
+
+    if let Some(loaded) = state
+        .all_plugin_profile_summaries()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        && loaded.source != PluginProfileSource::ConfigDir
+    {
+        return Err(ApiError::Conflict(format!(
+            "plugin profile `{plugin_id}` comes from {:?} and cannot be edited via YAML CRUD",
+            loaded.source
+        )));
+    }
+
+    let existing_disk =
+        crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
+    let existing = existing_disk
+        .iter()
+        .find(|p| p.id == plugin_id)
+        .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
+
+    let cfg = build_plugin_config_from_upsert_req(req, Some(&existing.env))?;
+
+    if cfg.enabled && cfg.default {
+        for other in &existing_disk {
+            if other.id != cfg.id && other.kind == cfg.kind && other.default {
+                let mut cleared = other.clone();
+                cleared.default = false;
+                crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cleared)
+                    .map_err(ApiError::Internal)?;
+            }
+        }
+    }
+
+    crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cfg).map_err(ApiError::Internal)?;
+    state.invalidate_plugin_env_cache(&cfg.id);
+    state.load_declarative_plugins_from_config_dir()?;
+
+    let summary = state
+        .all_plugin_profile_summaries()
+        .into_iter()
+        .find(|p| p.id == cfg.id)
+        .ok_or_else(|| ApiError::Internal("updated plugin profile missing after reload".into()))?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "plugin_profile_updated".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(PluginProfileActionResponse {
+        ok: true,
+        profile: summary,
+    }))
+}
+
+async fn delete_plugin_profile(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(plugin_id): Path<String>,
+) -> ApiResult<Json<DeletePluginProfileResponse>> {
+    verify_plugin_csrf_headers(&headers, false)?;
+    validate_safe_id(&plugin_id, "plugin_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "deleting declarative plugin profiles is disabled in daemon demo mode".into(),
+        ));
+    }
+    let cfg_dir = state.live_data_root().ok_or_else(|| {
+        ApiError::Conflict(
+            "daemon has no live config directory configured to manage plugins/*.yaml".into(),
+        )
+    })?;
+
+    let _crud_guard = state
+        .plugin_crud_lock
+        .lock()
+        .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?;
+
+    if let Some(loaded) = state
+        .all_plugin_profile_summaries()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        && loaded.source != PluginProfileSource::ConfigDir
+    {
+        return Err(ApiError::Conflict(format!(
+            "plugin profile `{plugin_id}` comes from {:?} and cannot be deleted via UI",
+            loaded.source
+        )));
+    }
+
+    let bound_refs: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let mut refs = Vec::new();
+        for p in store.list_projects()? {
+            if p.pr_plugin_id.as_deref() == Some(plugin_id.as_str()) {
+                refs.push(format!("project `{}`", p.slug));
+            }
+        }
+        for r in store.list_repositories()? {
+            if r.pr_plugin_id.as_deref() == Some(plugin_id.as_str()) {
+                refs.push(format!("repository `{}`", r.slug));
+            }
+        }
+        refs
+    };
+    if !bound_refs.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "cannot delete plugin profile `{plugin_id}` while bound by {} — clear those bindings in Project Settings first",
+            bound_refs.join(", ")
+        )));
+    }
+
+    let removed = crate::config_dir::remove_plugin_profile_yaml(&cfg_dir, &plugin_id)
+        .map_err(ApiError::Internal)?;
+    if !removed {
+        return Err(ApiError::NotFound(format!(
+            "declarative plugin profile `{plugin_id}`"
+        )));
+    }
+    state.invalidate_plugin_env_cache(&plugin_id);
+    state.load_declarative_plugins_from_config_dir()?;
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "plugin_profile_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeletePluginProfileResponse {
+        ok: true,
+        deleted_id: plugin_id,
+    }))
 }
 
 async fn get_events_sse(

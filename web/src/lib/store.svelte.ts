@@ -2873,6 +2873,73 @@ export class FactoryMissionStore {
 		}
 	}
 
+	async savePluginProfile(
+		isEdit: boolean,
+		payload: import('./generated').UpsertPluginProfileRequest
+	): Promise<{
+		ok: boolean;
+		profile?: import('./generated').PluginProfileSummary;
+		error?: string;
+	}> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Managing declarative plugin profiles is disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = isEdit
+				? await factoryApi.updatePluginProfile(payload.id, payload, DEFAULT_API_BASE, signal)
+				: await factoryApi.createPluginProfile(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'success',
+				isEdit ? `Updated plugin ${payload.id}` : `Created plugin ${payload.id}`,
+				'Saved to ~/.aifragments-factory/plugins/ and reloaded live.'
+			);
+			return { ok: true, profile: res.profile };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', `Failed to save plugin ${payload.id}`, error);
+			return { ok: false, error };
+		}
+	}
+
+	async deletePluginProfile(pluginId: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Deleting declarative plugin profiles is disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			await factoryApi.deletePluginProfile(pluginId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', `Deleted plugin profile ${pluginId}`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', `Failed to delete plugin ${pluginId}`, error);
+			return { ok: false, error };
+		}
+	}
+
 	async interveneRun(
 		runId: string,
 		action: InterveneAction,

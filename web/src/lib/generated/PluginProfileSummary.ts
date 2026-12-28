@@ -7,4 +7,4 @@ import type { RedactedPluginEnvEntry } from "./RedactedPluginEnvEntry";
 /**
  * Secret-free summary of a configured plugin profile exposed in `FactorySnapshot` & `factory plugin list`.
  */
-export type PluginProfileSummary = { id: string, name: string, kind: PluginKind, enabled: boolean, is_default: boolean, source: PluginProfileSource, match_repos: Array<string>, capabilities: Array<string>, env_keys: Array<RedactedPluginEnvEntry>, status: PluginStatus, message: string | null, };
+export type PluginProfileSummary = { id: string, name: string, kind: PluginKind, program: string, args: Array<string>, timeout_ms: number | null, enabled: boolean, is_default: boolean, source: PluginProfileSource, match_repos: Array<string>, capabilities: Array<string>, env_keys: Array<RedactedPluginEnvEntry>, status: PluginStatus, message: string | null, };
