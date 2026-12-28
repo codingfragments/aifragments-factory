@@ -158,6 +158,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "app".into(),
                                 local_path: repo_a.to_string_lossy().into_owned(),
@@ -166,6 +168,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -189,6 +193,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "svc".into(),
                                 local_path: repo_b.to_string_lossy().into_owned(),
@@ -197,6 +203,8 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                                 default_branch: "main".into(),
                                 arch_role: "api".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),

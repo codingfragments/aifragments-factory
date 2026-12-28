@@ -129,6 +129,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             put(put_update_plugin_profile).delete(delete_plugin_profile),
         )
         .route("/api/plugins/{id}/test", post(post_test_plugin))
+        .route("/api/plugins/{id}/repos", get(get_plugin_repos))
         .route(
             "/api/requirements",
             get(get_requirements).post(post_create_requirement),
@@ -460,6 +461,70 @@ fn verify_plugin_csrf_headers(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginReposQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn get_plugin_repos(
+    State(state): State<Arc<AppState>>,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<PluginReposQuery>,
+) -> ApiResult<Json<PluginReposListResponse>> {
+    validate_safe_id(&plugin_id, "plugin_id")?;
+    let limit = query.limit.unwrap_or(25).clamp(1, 50);
+    if state.demo_mode {
+        let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let demo_repos = vec![
+            RemoteRepoCandidate {
+                full_name: "codingfragments/aifragments-factory".into(),
+                slug: "aifragments-factory".into(),
+                default_branch: "main".into(),
+                clone_url: Some(
+                    "https://github.com/codingfragments/aifragments-factory.git".into(),
+                ),
+                ssh_url: Some("git@github.com:codingfragments/aifragments-factory.git".into()),
+                private: false,
+                description: Some("Multi-repo autonomous AI coding factory".into()),
+            },
+            RemoteRepoCandidate {
+                full_name: "atlas-commerce/api".into(),
+                slug: "api".into(),
+                default_branch: "main".into(),
+                clone_url: Some("https://github.com/atlas-commerce/api.git".into()),
+                ssh_url: Some("git@github.com:atlas-commerce/api.git".into()),
+                private: true,
+                description: Some("Checkout & payments backend service".into()),
+            },
+        ]
+        .into_iter()
+        .filter(|r| {
+            needle.is_empty()
+                || r.full_name.to_ascii_lowercase().contains(&needle)
+                || r.description
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        })
+        .take(limit as usize)
+        .collect();
+        return Ok(Json(PluginReposListResponse {
+            plugin_id,
+            supported: true,
+            repos: demo_repos,
+            message: Some("Demo fixture repositories".into()),
+        }));
+    }
+    let resp = state
+        .list_repos_for_plugin(&plugin_id, query.q.as_deref(), limit)
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn post_test_plugin(
@@ -2571,11 +2636,50 @@ async fn post_create_project(
     // sharing the same memory root can never be overwritten by a stale scan!
     let _sync_write = state.memory_sync_lock.write().await;
 
+    let workflow_id = match req
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(wf_id) => {
+            validate_safe_id(wf_id, "project.workflow_id")?;
+            let known = wf_id == "default-sdlc-v1"
+                || state.workflow_catalog().iter().any(|wf| wf.id == wf_id);
+            if !known {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown project.workflow_id `{wf_id}`"
+                )));
+            }
+            wf_id.to_string()
+        }
+        None => "default-sdlc-v1".into(),
+    };
+
+    let pr_plugin_id = match req
+        .pr_plugin_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pid) => {
+            validate_safe_id(pid, "project.pr_plugin_id")?;
+            let pr_reg = state.engine.pr_plugin_registry_snapshot();
+            if pr_reg.get(pid).is_none() {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown project.pr_plugin_id `{pid}` (not a loaded PR plugin profile)"
+                )));
+            }
+            Some(pid.to_string())
+        }
+        None => None,
+    };
+
     let project = Project {
         id: project_id.clone(),
         slug: req.slug.clone(),
         name: req.name.trim().to_string(),
-        workflow_id: "default-sdlc-v1".into(),
+        workflow_id,
         memory_root: memory_root.clone(),
         trust_project_pi: req.trust_project_pi,
         trust_project_workflows: false,
@@ -2587,7 +2691,7 @@ async fn post_create_project(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
-        pr_plugin_id: None,
+        pr_plugin_id,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
     };
@@ -2605,8 +2709,26 @@ async fn post_create_project(
     }
 
     let mut repositories = Vec::with_capacity(req.repositories.len());
+    let pr_reg_for_repos = state.engine.pr_plugin_registry_snapshot();
     for repo in req.repositories {
         let default_branch = normalize_git_branch_name(&repo.slug, &repo.default_branch)?;
+        let repo_pr_plugin_id = match repo
+            .pr_plugin_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => {
+                validate_safe_id(pid, "repository.pr_plugin_id")?;
+                if pr_reg_for_repos.get(pid).is_none() {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown repository.pr_plugin_id `{pid}` (not a loaded PR plugin profile)"
+                    )));
+                }
+                Some(pid.to_string())
+            }
+            None => None,
+        };
         repositories.push(Repository {
             id: format!("repo-{}", Uuid::new_v4().simple()),
             project_id: project_id.clone(),
@@ -2632,8 +2754,8 @@ async fn post_create_project(
             },
             in_repo_memory_paths: repo.in_repo_memory_paths,
             approval_policy: Default::default(),
-            delivery_mode: Default::default(),
-            pr_plugin_id: None,
+            delivery_mode: repo.delivery_mode.unwrap_or_default(),
+            pr_plugin_id: repo_pr_plugin_id,
         });
     }
 

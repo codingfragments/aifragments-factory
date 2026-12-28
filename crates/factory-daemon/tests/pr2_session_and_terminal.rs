@@ -178,6 +178,8 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "app".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -186,6 +188,8 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -546,6 +550,8 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "app".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -554,6 +560,8 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),

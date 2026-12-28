@@ -195,6 +195,8 @@ async fn pr1_completed_stage_archives_ansi_scrollback_kills_rex_block_and_respec
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "app".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -203,6 +205,8 @@ async fn pr1_completed_stage_archives_ansi_scrollback_kills_rex_block_and_respec
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -498,6 +502,8 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "app".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -506,6 +512,8 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),

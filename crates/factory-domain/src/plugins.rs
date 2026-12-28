@@ -189,6 +189,41 @@ pub struct PluginHealthTestResponse {
     pub message: String,
 }
 
+/// A single vendor-neutral remote repository candidate returned by a PR plugin's
+/// optional `pr.list_repos` RPC for project creation autocomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemoteRepoCandidate {
+    /// Canonical repository identifier (e.g. `codingfragments/aifragments-factory`).
+    pub full_name: String,
+    /// Short repository slug (e.g. `aifragments-factory`).
+    pub slug: String,
+    /// Default integration branch (e.g. `main`).
+    pub default_branch: String,
+    /// Credential-free HTTPS clone URL (if available).
+    #[serde(default)]
+    pub clone_url: Option<String>,
+    /// Credential-free SSH clone URL (if available).
+    #[serde(default)]
+    pub ssh_url: Option<String>,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Response from `GET /api/plugins/{id}/repos` (vendor-neutral remote repo autocomplete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PluginReposListResponse {
+    pub plugin_id: String,
+    pub supported: bool,
+    #[serde(default)]
+    pub repos: Vec<RemoteRepoCandidate>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 /// Forbidden dynamic-linker / shell-injection env var names and prefixes that a plugin YAML may never set.
 pub const FORBIDDEN_PLUGIN_ENV_KEYS: &[&str] = &[
     "IFS",

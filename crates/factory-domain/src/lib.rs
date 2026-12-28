@@ -717,6 +717,8 @@ mod tests {
         DeletePluginProfileResponse::export_all_to(&out_dir)
             .expect("export DeletePluginProfileResponse");
         PluginHealthTestResponse::export_all_to(&out_dir).expect("export PluginHealthTestResponse");
+        RemoteRepoCandidate::export_all_to(&out_dir).expect("export RemoteRepoCandidate");
+        PluginReposListResponse::export_all_to(&out_dir).expect("export PluginReposListResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -850,8 +852,10 @@ mod tests {
             "PluginProfileSource",
             "PluginProfileSummary",
             "PluginRecord",
+            "PluginReposListResponse",
             "PluginStatus",
             "RedactedPluginEnvEntry",
+            "RemoteRepoCandidate",
             "UpsertPluginProfileRequest",
             "PrSetEntry",
             "PrState",

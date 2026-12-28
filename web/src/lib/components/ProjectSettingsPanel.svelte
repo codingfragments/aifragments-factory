@@ -7,6 +7,7 @@
 		WorkflowParamValue
 	} from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
+	import CreateProjectModal from './CreateProjectModal.svelte';
 	import ProjectConfigExplorer from './ProjectConfigExplorer.svelte';
 	import ProjectReadmeModal from './ProjectReadmeModal.svelte';
 	import TestThisModal from './TestThisModal.svelte';
@@ -33,6 +34,7 @@
 
 	const projects = $derived(missionStore.snapshot.projects ?? []);
 	const repositories = $derived(missionStore.snapshot.repositories ?? []);
+	let createProjectModalOpen = $state(false);
 	const harnessProfiles = $derived(missionStore.snapshot.harness_profiles ?? []);
 	const globalDefaultHarness = $derived(missionStore.snapshot.default_harness_id || 'pi-plain');
 	const workflows = $derived(missionStore.workflows ?? []);
@@ -387,16 +389,39 @@
 
 <div class="space-y-4">
 	{#if projects.length === 0}
-		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext0">
-			No projects registered yet. Register a project via <code class="font-mono">factory project add</code> or from the Board to manage its settings here.
+		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 flex flex-wrap items-center justify-between gap-3 text-xs text-ctp-subtext0">
+			<div>
+				No projects registered yet. Register a project here (local path or remote Git URL) or via
+				<code class="font-mono">factory project add</code>.
+			</div>
+			{#if missionStore.canMutate}
+				<button
+					type="button"
+					onclick={() => (createProjectModalOpen = true)}
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-1.5 text-xs font-semibold text-ctp-action-primary-text cursor-pointer"
+				>
+					+ New Project
+				</button>
+			{/if}
 		</div>
 	{:else}
 		<div class="grid gap-4 lg:grid-cols-[280px_1fr] items-start">
 			<!-- Left: Registered Projects List -->
 			<aside class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-3 space-y-2.5">
-				<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
-					Registered Projects ({projects.length})
-				</h2>
+				<div class="flex items-center justify-between gap-2">
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
+						Registered Projects ({projects.length})
+					</h2>
+					{#if missionStore.canMutate}
+						<button
+							type="button"
+							onclick={() => (createProjectModalOpen = true)}
+							class="rounded-md border border-ctp-lavender/50 bg-ctp-lavender/12 hover:bg-ctp-lavender/20 px-2 py-0.5 text-[11px] font-semibold text-ctp-lavender cursor-pointer"
+						>
+							+ New
+						</button>
+					{/if}
+				</div>
 				<div class="space-y-1.5">
 					{#each projects as p (p.id)}
 						{@const active = selectedProject?.id === p.id}
@@ -756,7 +781,13 @@
 											</span>
 										</div>
 										<div class="font-mono text-[10px] text-ctp-overlay1 truncate">
-											{repo.local_path}
+											{#if repo.local_path}
+												{repo.local_path}
+											{:else if repo.git_url}
+												{repo.git_url} <span class="text-ctp-sky">(managed mirror)</span>
+											{:else}
+												(no path configured)
+											{/if}
 										</div>
 										{#if (repo.in_repo_memory_paths ?? []).length > 0}
 											<div class="font-mono text-[10px] text-ctp-subtext1">
@@ -823,6 +854,12 @@
 		</div>
 	{/if}
 </div>
+
+<CreateProjectModal
+	open={createProjectModalOpen}
+	onClose={() => (createProjectModalOpen = false)}
+	onCreated={(proj) => selectProject(proj.id)}
+/>
 
 <dialog
 	bind:this={repoDialogEl}

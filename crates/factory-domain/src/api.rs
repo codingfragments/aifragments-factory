@@ -195,6 +195,12 @@ pub struct CreateRepositoryInput {
     pub arch_role: String,
     #[serde(default)]
     pub in_repo_memory_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delivery_mode: Option<RepositoryDeliveryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_plugin_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -202,6 +208,9 @@ pub struct CreateRepositoryInput {
 pub struct CreateProjectRequest {
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_id: Option<String>,
     #[serde(default)]
     pub memory_root: Option<String>,
     #[serde(default)]
@@ -210,6 +219,9 @@ pub struct CreateProjectRequest {
     pub strict_arch_blocking: bool,
     #[serde(default)]
     pub default_harness_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_plugin_id: Option<String>,
     pub repositories: Vec<CreateRepositoryInput>,
 }
 

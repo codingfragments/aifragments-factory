@@ -2836,6 +2836,77 @@ export class FactoryMissionStore {
 		}
 	}
 
+	async createProject(payload: import('./generated').CreateProjectRequest): Promise<{
+		ok: boolean;
+		project?: import('./generated').Project;
+		error?: string;
+	}> {
+		if (this.staticMode || !this.canMutate) {
+			return { ok: false, error: 'Creating projects is disabled in Demo Mode or offline.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.createProject(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'success',
+				`Created project ${res.project.name}`,
+				`${res.repositories.length} repo(s) registered.`
+			);
+			return { ok: true, project: res.project };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', `Failed to create project ${payload.name}`, error);
+			return { ok: false, error };
+		}
+	}
+
+	async listPluginRepos(
+		pluginId: string,
+		query = '',
+		limit = 25,
+		callerSignal?: AbortSignal
+	): Promise<{
+		ok: boolean;
+		result?: import('./generated').PluginReposListResponse;
+		error?: string;
+	}> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Live remote repository lookup is disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const modeSignal = this.modeAbortController?.signal;
+		const combinedSignal =
+			callerSignal && modeSignal && typeof AbortSignal.any === 'function'
+				? AbortSignal.any([callerSignal, modeSignal])
+				: (callerSignal ?? modeSignal);
+		try {
+			const res = await factoryApi.listPluginRepos(
+				pluginId,
+				query,
+				limit,
+				DEFAULT_API_BASE,
+				combinedSignal
+			);
+			if (gen !== this.modeGeneration || callerSignal?.aborted) return { ok: false };
+			return { ok: true, result: res };
+		} catch (err) {
+			if (gen !== this.modeGeneration || callerSignal?.aborted) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			return { ok: false, error };
+		}
+	}
+
 	async testPlugin(
 		pluginId: string,
 		opts?: { silent?: boolean }

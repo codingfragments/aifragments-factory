@@ -193,6 +193,8 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "todoapp".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -201,6 +203,8 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -607,6 +611,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "todoapp".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -615,6 +621,8 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                             default_branch: "main".into(),
                             arch_role: "web".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -1431,6 +1439,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "todoapp".into(),
                                 local_path: repo_dir.to_string_lossy().into_owned(),
@@ -1439,6 +1449,8 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
