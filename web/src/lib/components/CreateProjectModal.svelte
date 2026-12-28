@@ -45,6 +45,7 @@
 	let autocompleteLoading = $state(false);
 	let autocompleteError = $state<string | null>(null);
 	let autocompleteResults = $state<RemoteRepoCandidate[]>([]);
+	let autocompleteResultsPluginId = $state<string | null>(null);
 	let autocompleteSupported = $state(true);
 	let autocompleteTimer: ReturnType<typeof setTimeout> | null = null;
 	let autocompleteAbort: AbortController | null = null;
@@ -106,6 +107,7 @@
 		activeAutocompleteUid = null;
 		autocompleteQuery = '';
 		autocompleteResults = [];
+		autocompleteResultsPluginId = null;
 		autocompleteError = null;
 		autocompleteLoading = false;
 		autocompleteSupported = true;
@@ -196,6 +198,7 @@
 			if (res.ok && res.result) {
 				autocompleteSupported = res.result.supported;
 				autocompleteResults = res.result.repos;
+				autocompleteResultsPluginId = pluginId;
 				if (!res.result.supported) {
 					autocompleteError =
 						res.result.message ?? `Plugin ${pluginId} does not support repo autocomplete.`;
@@ -203,12 +206,19 @@
 			} else if (res.error) {
 				autocompleteError = res.error;
 				autocompleteResults = [];
+				autocompleteResultsPluginId = null;
 			}
 		} finally {
 			if (seq === autocompleteSeq) {
 				autocompleteLoading = false;
 			}
 		}
+	}
+
+	function clearAutocompleteResults() {
+		autocompleteResults = [];
+		autocompleteResultsPluginId = null;
+		autocompleteError = null;
 	}
 
 	function openAutocompleteForRow(uid: number) {
@@ -222,15 +232,17 @@
 		if (activeAutocompleteUid !== uid) {
 			activeAutocompleteUid = uid;
 			autocompleteQuery = '';
+			clearAutocompleteResults();
 			void fetchRemoteReposNow(pluginId, '');
 		}
 	}
 
 	function handleAutocompleteQueryInput(val: string) {
 		autocompleteQuery = val;
-		// P2: Immediately cancel any in-flight request & timer so an older response arriving within
-		// the 250ms debounce window can NEVER overwrite results for the newly typed query!
+		// P1/P2: Immediately cancel in-flight work AND clear stale candidates so an older profile's
+		// list can NEVER remain selectable during the 250ms debounce window!
 		cancelAutocompleteInFlight();
+		clearAutocompleteResults();
 		if (!selectedAutocompletePluginId) return;
 		autocompleteTimer = setTimeout(() => {
 			void fetchRemoteReposNow(selectedAutocompletePluginId, autocompleteQuery);
@@ -239,17 +251,27 @@
 
 	function handleAutocompletePluginChange(pluginId: string) {
 		selectedAutocompletePluginId = pluginId;
+		cancelAutocompleteInFlight();
+		clearAutocompleteResults();
 		void fetchRemoteReposNow(pluginId, autocompleteQuery);
 	}
 
 	function closeAutocomplete() {
 		activeAutocompleteUid = null;
 		cancelAutocompleteInFlight();
+		clearAutocompleteResults();
 	}
 
 	function pickAutocompleteCandidate(row: CreateRepoRowDraft, cand: RemoteRepoCandidate) {
+		// P1: Refuse selection unless results were explicitly produced by the active plugin profile!
+		if (
+			!autocompleteResultsPluginId ||
+			autocompleteResultsPluginId !== selectedAutocompletePluginId
+		) {
+			return;
+		}
 		const updated = applyAutocompleteSelection(row, cand, {
-			selectedPluginId: selectedAutocompletePluginId,
+			selectedPluginId: autocompleteResultsPluginId,
 			preferredProto: preferredRemoteProto,
 			projectName: nameDraft,
 			projectSlug: slugDraft,

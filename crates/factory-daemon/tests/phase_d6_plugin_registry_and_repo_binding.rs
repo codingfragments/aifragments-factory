@@ -2539,8 +2539,10 @@ sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": re
     assert_eq!(persisted_repo.pr_plugin_id.as_deref(), Some("gh-legacy"));
 
     // 6. P1 Generation-Tagged Cache Invalidation: an in-flight slow `pr.list_repos` RPC that finishes
-    //    AFTER its profile is edited or deleted MUST NOT repopulate the cache with stale data!
-    let slow_flag = tmp.join("slow_done.flag");
+    //    AFTER its profile is edited OR deleted MUST NOT repopulate the cache with stale data!
+    //    Uses explicit file barriers (`started.flag` + `release.flag`) instead of fixed sleeps!
+    let slow_started = tmp.join("slow_started.flag");
+    let slow_release = tmp.join("slow_release.flag");
     let slow_script = tmp.join("mock_slow_list.py");
     std::fs::write(
         &slow_script,
@@ -2549,13 +2551,16 @@ sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": re
 import json, os, sys, time
 req = json.loads(sys.stdin.readline())
 mode = os.environ.get("LIST_MODE", "old")
-if mode == "old":
-    time.sleep(0.35)
+if mode in ("old", "del_inflight"):
+    open("{started}", "w").write(mode)
+    deadline = time.time() + 5.0
+    while not os.path.exists("{release}") and time.time() < deadline:
+        time.sleep(0.01)
 res = {{"repos": [{{"full_name": f"org/repo-{{mode}}", "slug": f"repo-{{mode}}", "default_branch": "main", "clone_url": f"https://git.example.org/org/repo-{{mode}}.git", "ssh_url": None, "private": False, "description": None}}], "message": None}}
 sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": res}}) + "\n")
-open("{flag}", "w").write("done")
 "#,
-            flag = slow_flag.display()
+            started = slow_started.display(),
+            release = slow_release.display(),
         ),
     )
     .unwrap();
@@ -2570,11 +2575,17 @@ open("{flag}", "w").write("done")
     .unwrap();
     state.load_declarative_plugins_from_config_dir().unwrap();
 
-    // Start slow RPC on "old" generation, then while in flight switch profile to "new" and reload!
+    // 6a. Edit while RPC is blocked in flight -> release RPC -> next call MUST observe `repo-new`!
     let state_bg = state.clone();
     let slow_task =
         tokio::spawn(async move { state_bg.list_repos_for_plugin("gh-slow", None, 10).await });
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    for _ in 0..200 {
+        if slow_started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(slow_started.exists(), "slow RPC failed to start");
     std::fs::write(
         &slow_yaml,
         format!(
@@ -2585,10 +2596,10 @@ open("{flag}", "w").write("done")
     .unwrap();
     state.invalidate_plugin_env_cache("gh-slow");
     state.load_declarative_plugins_from_config_dir().unwrap();
+    std::fs::write(&slow_release, "go").unwrap();
     let old_res = slow_task.await.unwrap().unwrap();
     assert_eq!(old_res.repos[0].slug, "repo-old");
 
-    // Subsequent call MUST observe `repo-new`, NEVER the stale `repo-old` from the earlier generation!
     let fresh_res = state
         .list_repos_for_plugin("gh-slow", None, 10)
         .await
@@ -2598,21 +2609,56 @@ open("{flag}", "w").write("done")
         "stale in-flight RPC MUST NOT repopulate cache after profile edit!"
     );
 
-    // Delete `gh-slow` -> subsequent call MUST return 404 NotFound (not cached data)!
-    let _ = std::fs::remove_file(&slow_yaml);
+    // 6b. Delete while a NEW delayed RPC is actively in flight -> release RPC -> same query & limit=10 MUST return 404!
+    let _ = std::fs::remove_file(&slow_started);
+    let _ = std::fs::remove_file(&slow_release);
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: del_inflight\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.invalidate_plugin_env_cache("gh-slow");
     state.load_declarative_plugins_from_config_dir().unwrap();
+
+    let state_del_bg = state.clone();
+    let del_task = tokio::spawn(async move {
+        state_del_bg
+            .list_repos_for_plugin("gh-slow", None, 10)
+            .await
+    });
+    for _ in 0..200 {
+        if slow_started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(slow_started.exists(), "deletion slow RPC failed to start");
+    let _ = std::fs::remove_file(&slow_yaml);
+    state.invalidate_plugin_env_cache("gh-slow");
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    std::fs::write(&slow_release, "go").unwrap();
+    let del_inflight_res = del_task.await.unwrap().unwrap();
+    assert_eq!(del_inflight_res.repos[0].slug, "repo-del_inflight");
+
     let after_del = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/plugins/gh-slow/repos")
+                .uri("/api/plugins/gh-slow/repos?limit=10")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        after_del.status(),
+        StatusCode::NOT_FOUND,
+        "stale in-flight RPC completing after deletion MUST NOT repopulate cache for limit=10!"
+    );
 
     // 7. Invalid workflow_id fails closed with 400 BadRequest
     let bad_wf = app

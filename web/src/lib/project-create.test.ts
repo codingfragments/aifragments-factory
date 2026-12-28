@@ -55,6 +55,26 @@ describe('project-create helpers', () => {
 		expect(
 			validateCredentialFreeGitUrlClient('https://git.example.org/org/repo.git#readme')
 		).toMatch(/fragment/i);
+		expect(
+			validateCredentialFreeGitUrlClient('git@git.example.org:/abs/path/repo.git')
+		).toMatch(/relative/i);
+		expect(
+			validateCredentialFreeGitUrlClient(`https://git.example.org/org/${'a'.repeat(500)}.git`)
+		).toMatch(/512/);
+
+		// Daemon allows leading `_` / `-` in safe IDs (`[A-Za-z0-9_-]{1,128}`)
+		const leadingUnderscore = buildCreateProjectRequest({
+			name: 'Internal',
+			slug: '_internal-proj',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [makeRow({ slug: '-leading-dash-repo' })]
+		});
+		expect(leadingUnderscore.ok).toBe(true);
 
 		const dottedProject = buildCreateProjectRequest({
 			name: 'Dotted',
@@ -205,6 +225,37 @@ describe('project-create helpers', () => {
 		expect(after2.projectPrPluginId).toBe('pr-personal');
 		expect(row2.pr_plugin_id).toBe('pr-work');
 		expect(row2.default_branch).toBe('develop');
+
+		// Manually touched override MUST NEVER be overwritten by autocomplete selection!
+		const row3 = makeRow({
+			uid: 3,
+			mode: 'git_url',
+			slug: '',
+			local_path: '',
+			pr_plugin_id: 'pr-custom-manual',
+			prPluginTouched: true
+		});
+		applyAutocompleteSelection(
+			row3,
+			{
+				full_name: 'work-org/tools',
+				slug: 'tools',
+				default_branch: 'main',
+				clone_url: 'https://git.example.org/work-org/tools.git',
+				ssh_url: 'git@git.example.org:work-org/tools.git',
+				private: true,
+				description: null
+			},
+			{
+				selectedPluginId: 'pr-work',
+				preferredProto: 'ssh',
+				projectName: after2.projectName,
+				projectSlug: after2.projectSlug,
+				projectSlugTouched: false,
+				projectPrPluginId: after2.projectPrPluginId
+			}
+		);
+		expect(row3.pr_plugin_id).toBe('pr-custom-manual');
 	});
 
 	it('rejects duplicate repository slugs and relative local paths', () => {

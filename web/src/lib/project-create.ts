@@ -34,8 +34,8 @@ export interface CreateProjectDraft {
 	repositories: CreateRepoRowDraft[];
 }
 
-// Parity with `crates/factory-daemon/src/state.rs::validate_safe_id` (1..=128 ASCII alnum/`_`/`-`, NO dots).
-const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+// Exact parity with `crates/factory-daemon/src/state.rs::validate_safe_id` (`[A-Za-z0-9_-]{1,128}`).
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function deriveSlug(raw: string): string {
 	return raw
@@ -68,6 +68,9 @@ export function deriveRepoSlugFromLocalPath(rawPath: string): string {
 export function validateCredentialFreeGitUrlClient(rawUrl: string): string | null {
 	const u = rawUrl.trim();
 	if (!u) return 'Git URL is required.';
+	if (new TextEncoder().encode(u).length > 512) {
+		return 'Git URL must be at most 512 bytes.';
+	}
 	if (/[\r\n\0]/.test(u) || /\s/.test(u)) {
 		return 'Git URL must not contain spaces or control characters.';
 	}
@@ -98,11 +101,17 @@ export function validateCredentialFreeGitUrlClient(rawUrl: string): string | nul
 			return 'Invalid SSH Git URL.';
 		}
 	}
-	// SCP-style git@host:org/repo.git
+	// SCP-style git@host:org/repo.git (matches workspace.rs: repo path must NOT start with `/`)
 	if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[^\s]+$/.test(u)) {
-		const userPart = u.slice(0, u.indexOf('@'));
+		const atIdx = u.indexOf('@');
+		const colonIdx = u.indexOf(':', atIdx + 1);
+		const userPart = u.slice(0, atIdx);
+		const repoPath = u.slice(colonIdx + 1);
 		if (userPart.includes(':')) {
 			return 'SSH Git URL must not embed a password.';
+		}
+		if (repoPath.startsWith('/')) {
+			return 'SCP-style SSH Git URL path must be relative (no leading `/` after `:`).';
 		}
 		return null;
 	}
@@ -174,8 +183,7 @@ export function buildCreateProjectRequest(
 	if (!SAFE_ID_RE.test(slug)) {
 		return {
 			ok: false,
-			error:
-				'Project slug must be 1–128 ASCII letters, digits, `-`, or `_` (starting with a letter or digit).'
+			error: 'Project slug must be 1–128 ASCII letters, digits, `-`, or `_`.'
 		};
 	}
 	if (draft.repositories.length === 0) {
@@ -196,7 +204,7 @@ export function buildCreateProjectRequest(
 		if (!SAFE_ID_RE.test(repoSlug)) {
 			return {
 				ok: false,
-				error: `Repository #${idx + 1}: slug must be 1–128 ASCII letters, digits, '-', or '_' (starting with a letter or digit).`
+				error: `Repository #${idx + 1}: slug must be 1–128 ASCII letters, digits, '-', or '_'.`
 			};
 		}
 		if (seenSlugs.has(repoSlug)) {
