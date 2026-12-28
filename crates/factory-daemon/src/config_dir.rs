@@ -329,26 +329,21 @@ pub struct LoadedPluginFile {
 /// Kernel-pinned handle to `<config_dir>/plugins/` retained across the ENTIRE inspection,
 #[cfg(unix)]
 fn clear_posix_errno() -> bool {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     {
         unsafe {
             *libc::__error() = 0;
         }
         true
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     {
         unsafe {
             *libc::__errno_location() = 0;
         }
         true
     }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
     {
         unsafe {
             *libc::__errno() = 0;
@@ -356,11 +351,10 @@ fn clear_posix_errno() -> bool {
         true
     }
     #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
-        target_os = "dragonfly",
         target_os = "linux",
+        target_os = "dragonfly",
         target_os = "android",
         target_os = "netbsd",
         target_os = "openbsd"
