@@ -772,7 +772,26 @@ impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
     }
 
     async fn health_check(&self, force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
-        self.inner.health_check(force_refresh_env).await
+        let empty = serde_json::json!({});
+        match self
+            .inner
+            .call_with_refresh::<_, PluginHealthCheck>("plugin.health", &empty, force_refresh_env)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(PluginHealthCheck {
+                ok: true,
+                capabilities: vec![
+                    "tracker.poll_issues".into(),
+                    "tracker.comment_pr_link".into(),
+                ],
+                identity: None,
+                message:
+                    "Tracker plugin binary reachable and env resolved (legacy protocol without plugin.health)"
+                        .into(),
+            }),
+            Err(err) => Err(err),
+        }
     }
 }
 

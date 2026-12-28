@@ -655,12 +655,22 @@
 		next.add(pluginId);
 		testingPluginIds = next;
 		try {
-			const res = await missionStore.testPlugin(pluginId);
-			// Discard stale in-flight health result if profile was saved/edited/deleted meanwhile (P1 #10)!
+			const res = await missionStore.testPlugin(pluginId, { silent: true });
+			// Discard stale in-flight health result AND suppress obsolete toast if profile was saved/edited/deleted meanwhile (P1 #10 / P2)!
 			if (pluginTestRevisions[pluginId] !== rev) return;
 			if (res.result) {
 				pluginTestResults = { ...pluginTestResults, [pluginId]: res.result };
+				if (res.result.ok) {
+					missionStore.showNotice(
+						'success',
+						`Plugin ${pluginId} healthy`,
+						`${res.result.message} (${res.result.latency_ms}ms)`
+					);
+				} else {
+					missionStore.showNotice('error', `Plugin ${pluginId} check failed`, res.result.message);
+				}
 			} else if (res.error) {
+				missionStore.showNotice('error', `Failed to test plugin ${pluginId}`, res.error);
 				pluginTestResults = {
 					...pluginTestResults,
 					[pluginId]: {

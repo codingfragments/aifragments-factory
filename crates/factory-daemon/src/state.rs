@@ -1939,6 +1939,15 @@ impl AppState {
                     });
                 }
                 PluginKind::Tracker => {
+                    // P1 #6: Enforce the exact same immutable-tracker collision rule during startup
+                    // AND live reload BEFORE mutating any summary/health/tracker map so health checks
+                    // and operational tracker sync can NEVER target different clients!
+                    if self.is_immutable_tracker_id(&cfg.id) {
+                        return Err(ApiError::Conflict(format!(
+                            "declarative tracker profile `{}` conflicts with an existing immutable host-discovered tracker plugin — rename or remove its YAML file",
+                            cfg.id
+                        )));
+                    }
                     let mut client =
                         JsonRpcStdioTrackerPlugin::new(cfg.id.clone(), program.clone(), args)
                             .with_env_specs(cfg.env.clone(), Arc::clone(&self.plugin_env_resolver));

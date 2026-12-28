@@ -555,15 +555,15 @@ fn check_plugin_unbound_in_store(state: &AppState, plugin_id: &str) -> ApiResult
     Ok(())
 }
 
-/// Apply pre-serialized plugin YAML writes atomically with full rollback on any write or reload
-/// failure so default switching or reload errors NEVER leave partial/unusable state (Phase D6 P1 #4)!
+/// Apply pre-serialized plugin YAML writes atomically through ONE pinned `PinnedPluginsDir`
+/// descriptor with verbatim raw-byte rollback and fail-closed rollback error reporting (Phase D6 P1 #3 & #4)!
 #[allow(clippy::too_many_arguments)]
 fn apply_plugin_yaml_writes_with_rollback(
     state: &AppState,
-    cfg_dir: &std::path::Path,
+    pinned_dir: &crate::config_dir::PinnedPluginsDir,
     cleared_defaults: Vec<(String, Vec<u8>, Vec<u8>)>,
     target_filename: &str,
-    target_old_bytes: Option<Vec<u8>>,
+    target_old_raw_bytes: Option<Vec<u8>>,
     target_new_bytes: Vec<u8>,
     create_exclusive: bool,
     target_id: &str,
@@ -572,44 +572,55 @@ fn apply_plugin_yaml_writes_with_rollback(
 
     let rollback = |written_defs: &[(String, Vec<u8>)],
                     wrote_target: bool,
-                    tgt_old: Option<&[u8]>| {
+                    tgt_old: Option<&[u8]>|
+     -> Vec<String> {
+        let mut rb_errors = Vec::new();
         if wrote_target {
-            if let Some(old_b) = tgt_old {
-                let _ = crate::config_dir::write_plugin_profile_yaml_in_dir(
-                    cfg_dir,
-                    target_filename,
-                    old_b,
-                    false,
-                );
+            let res = if let Some(old_b) = tgt_old {
+                pinned_dir.write_file_atomic_0600(target_filename, old_b, false)
             } else {
-                let _ =
-                    crate::config_dir::remove_plugin_profile_file_in_dir(cfg_dir, target_filename);
+                pinned_dir.remove_file(target_filename)
+            };
+            if let Err(e) = res {
+                rb_errors.push(format!("restore `{target_filename}`: {e}"));
             }
         }
         for (fname, old_b) in written_defs.iter().rev() {
-            let _ =
-                crate::config_dir::write_plugin_profile_yaml_in_dir(cfg_dir, fname, old_b, false);
+            if let Err(e) = pinned_dir.write_file_atomic_0600(fname, old_b, false) {
+                rb_errors.push(format!("restore `{fname}`: {e}"));
+            }
         }
-        let _ = state.load_declarative_plugins_from_config_dir();
+        if let Err(e) = state.load_declarative_plugins_from_config_dir() {
+            rb_errors.push(format!("reload registry: {e:?}"));
+        }
+        rb_errors
     };
 
-    for (fname, old_b, new_b) in cleared_defaults {
-        if let Err(err) =
-            crate::config_dir::write_plugin_profile_yaml_in_dir(cfg_dir, &fname, &new_b, false)
-        {
-            rollback(&written_defaults, false, target_old_bytes.as_deref());
-            return Err(ApiError::Internal(err));
+    for (fname, old_raw_b, new_b) in cleared_defaults {
+        if let Err(err) = pinned_dir.write_file_atomic_0600(&fname, &new_b, false) {
+            let rb_errs = rollback(&written_defaults, false, target_old_raw_bytes.as_deref());
+            return Err(if rb_errs.is_empty() {
+                ApiError::Internal(err)
+            } else {
+                ApiError::Internal(format!(
+                    "{err}; rollback also failed: {}",
+                    rb_errs.join("; ")
+                ))
+            });
         }
-        written_defaults.push((fname, old_b));
+        written_defaults.push((fname, old_raw_b));
     }
 
-    if let Err(err) = crate::config_dir::write_plugin_profile_yaml_in_dir(
-        cfg_dir,
-        target_filename,
-        &target_new_bytes,
-        create_exclusive,
-    ) {
-        rollback(&written_defaults, false, target_old_bytes.as_deref());
+    if let Err(err) =
+        pinned_dir.write_file_atomic_0600(target_filename, &target_new_bytes, create_exclusive)
+    {
+        let rb_errs = rollback(&written_defaults, false, target_old_raw_bytes.as_deref());
+        if !rb_errs.is_empty() {
+            return Err(ApiError::Internal(format!(
+                "{err}; rollback also failed: {}",
+                rb_errs.join("; ")
+            )));
+        }
         let is_conflict = err.contains("already exists");
         return Err(if is_conflict {
             ApiError::Conflict(err)
@@ -617,10 +628,18 @@ fn apply_plugin_yaml_writes_with_rollback(
             ApiError::Internal(err)
         });
     }
+
     state.invalidate_plugin_env_cache(target_id);
     if let Err(err) = state.load_declarative_plugins_from_config_dir() {
-        rollback(&written_defaults, true, target_old_bytes.as_deref());
-        return Err(err);
+        let rb_errs = rollback(&written_defaults, true, target_old_raw_bytes.as_deref());
+        return Err(if rb_errs.is_empty() {
+            err
+        } else {
+            ApiError::Internal(format!(
+                "{err:?}; rollback also failed: {}",
+                rb_errs.join("; ")
+            ))
+        });
     }
     Ok(())
 }
@@ -667,44 +686,43 @@ async fn post_create_plugin_profile(
             cfg.id
         )));
     }
-    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
+    // Pin `<config_dir>/plugins/` ONCE and retain it across load -> write -> rollback!
+    let pinned_dir = crate::config_dir::PinnedPluginsDir::open_or_create(&cfg_dir)
         .map_err(ApiError::Internal)?;
-    if existing_disk.iter().any(|(p, _)| p.id == cfg.id) {
+    let existing_disk = pinned_dir.load_profiles().map_err(ApiError::Internal)?;
+    if existing_disk.iter().any(|f| f.config.id == cfg.id) {
         return Err(ApiError::Conflict(format!(
             "plugin profile `{}` already exists on disk",
             cfg.id
         )));
     }
     let target_filename = format!("{}.yaml", cfg.id);
-    // Reject occupied canonical filename belonging to another profile (P0 #1)!
-    if let Some((owner, _)) = existing_disk
+    if let Some(owner) = existing_disk
         .iter()
-        .find(|(_, fname)| fname.eq_ignore_ascii_case(&target_filename))
+        .find(|f| f.filename.eq_ignore_ascii_case(&target_filename))
     {
         return Err(ApiError::Conflict(format!(
             "filename `{target_filename}` is already occupied by plugin profile `{}` — choose a different profile id",
-            owner.id
+            owner.config.id
         )));
     }
 
     let mut cleared_defaults = Vec::new();
     if cfg.enabled && cfg.default {
-        for (other, fname) in &existing_disk {
-            if other.kind == cfg.kind && other.default {
-                let old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(other)
-                    .map_err(ApiError::Internal)?;
-                let mut cleared = other.clone();
+        for other in &existing_disk {
+            if other.config.kind == cfg.kind && other.config.default {
+                let mut cleared = other.config.clone();
                 cleared.default = false;
                 let new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cleared)
                     .map_err(ApiError::Internal)?;
-                cleared_defaults.push((fname.clone(), old_bytes, new_bytes));
+                cleared_defaults.push((other.filename.clone(), other.raw_bytes.clone(), new_bytes));
             }
         }
     }
 
     apply_plugin_yaml_writes_with_rollback(
         &state,
-        &cfg_dir,
+        &pinned_dir,
         cleared_defaults,
         &target_filename,
         None,
@@ -775,16 +793,17 @@ async fn put_update_plugin_profile(
         )));
     }
 
-    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
-        .map_err(ApiError::Internal)?;
-    let (existing, target_filename) = existing_disk
+    let pinned_dir = crate::config_dir::PinnedPluginsDir::open_existing(&cfg_dir)
+        .map_err(ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
+    let existing_disk = pinned_dir.load_profiles().map_err(ApiError::Internal)?;
+    let existing_file = existing_disk
         .iter()
-        .find(|(p, _)| p.id == plugin_id)
+        .find(|f| f.config.id == plugin_id)
         .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
 
-    let cfg = build_plugin_config_from_upsert_req(req, Some(&existing.env))?;
-    // P1 #5: Refuse converting a bound PR sensor into a Tracker while Projects/Repos reference it!
-    if existing.kind == PluginKind::PrSensor && cfg.kind != PluginKind::PrSensor {
+    let cfg = build_plugin_config_from_upsert_req(req, Some(&existing_file.config.env))?;
+    if existing_file.config.kind == PluginKind::PrSensor && cfg.kind != PluginKind::PrSensor {
         check_plugin_unbound_in_store(&state, &plugin_id)?;
     }
     if cfg.kind == PluginKind::Tracker && state.is_immutable_tracker_id(&cfg.id) {
@@ -794,32 +813,28 @@ async fn put_update_plugin_profile(
         )));
     }
 
-    let target_old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(existing)
-        .map_err(ApiError::Internal)?;
     let target_new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cfg)
         .map_err(ApiError::BadRequest)?;
 
     let mut cleared_defaults = Vec::new();
     if cfg.enabled && cfg.default {
-        for (other, fname) in &existing_disk {
-            if other.id != cfg.id && other.kind == cfg.kind && other.default {
-                let old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(other)
-                    .map_err(ApiError::Internal)?;
-                let mut cleared = other.clone();
+        for other in &existing_disk {
+            if other.config.id != cfg.id && other.config.kind == cfg.kind && other.config.default {
+                let mut cleared = other.config.clone();
                 cleared.default = false;
                 let new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cleared)
                     .map_err(ApiError::Internal)?;
-                cleared_defaults.push((fname.clone(), old_bytes, new_bytes));
+                cleared_defaults.push((other.filename.clone(), other.raw_bytes.clone(), new_bytes));
             }
         }
     }
 
     apply_plugin_yaml_writes_with_rollback(
         &state,
-        &cfg_dir,
+        &pinned_dir,
         cleared_defaults,
-        target_filename,
-        Some(target_old_bytes),
+        &existing_file.filename,
+        Some(existing_file.raw_bytes.clone()),
         target_new_bytes,
         false,
         &cfg.id,
@@ -877,17 +892,39 @@ async fn delete_plugin_profile(
 
     check_plugin_unbound_in_store(&state, &plugin_id)?;
 
-    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
-        .map_err(ApiError::Internal)?;
-    let (_, target_filename) = existing_disk
+    let pinned_dir = crate::config_dir::PinnedPluginsDir::open_existing(&cfg_dir)
+        .map_err(ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
+    let existing_disk = pinned_dir.load_profiles().map_err(ApiError::Internal)?;
+    let target_file = existing_disk
         .iter()
-        .find(|(p, _)| p.id == plugin_id)
+        .find(|f| f.config.id == plugin_id)
         .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
 
-    crate::config_dir::remove_plugin_profile_file_in_dir(&cfg_dir, target_filename)
+    pinned_dir
+        .remove_file(&target_file.filename)
         .map_err(ApiError::Internal)?;
     state.invalidate_plugin_env_cache(&plugin_id);
-    state.load_declarative_plugins_from_config_dir()?;
+    if let Err(err) = state.load_declarative_plugins_from_config_dir() {
+        let rb_res =
+            pinned_dir.write_file_atomic_0600(&target_file.filename, &target_file.raw_bytes, false);
+        let reload_res = state.load_declarative_plugins_from_config_dir();
+        let mut rb_errs = Vec::new();
+        if let Err(e) = rb_res {
+            rb_errs.push(format!("restore `{}`: {e}", target_file.filename));
+        }
+        if let Err(e) = reload_res {
+            rb_errs.push(format!("reload registry: {e:?}"));
+        }
+        return Err(if rb_errs.is_empty() {
+            err
+        } else {
+            ApiError::Internal(format!(
+                "{err:?}; delete rollback also failed: {}",
+                rb_errs.join("; ")
+            ))
+        });
+    }
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "plugin_profile_deleted".into(),

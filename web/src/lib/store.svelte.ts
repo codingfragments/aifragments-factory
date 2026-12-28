@@ -2836,7 +2836,10 @@ export class FactoryMissionStore {
 		}
 	}
 
-	async testPlugin(pluginId: string): Promise<{
+	async testPlugin(
+		pluginId: string,
+		opts?: { silent?: boolean }
+	): Promise<{
 		ok: boolean;
 		result?: import('./generated').PluginHealthTestResponse;
 		error?: string;
@@ -2855,20 +2858,20 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.testPlugin(pluginId, DEFAULT_API_BASE, signal);
 			if (gen !== this.modeGeneration) return { ok: false };
-			if (res.ok) {
-				this.showNotice(
-					'success',
-					`Plugin ${pluginId} healthy`,
-					res.identity ? `${res.message} (${res.latency_ms}ms)` : `${res.message} (${res.latency_ms}ms)`
-				);
-			} else {
-				this.showNotice('error', `Plugin ${pluginId} check failed`, res.message);
+			if (!opts?.silent) {
+				if (res.ok) {
+					this.showNotice('success', `Plugin ${pluginId} healthy`, `${res.message} (${res.latency_ms}ms)`);
+				} else {
+					this.showNotice('error', `Plugin ${pluginId} check failed`, res.message);
+				}
 			}
 			return { ok: res.ok, result: res };
 		} catch (err) {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
-			this.showNotice('error', `Failed to test plugin ${pluginId}`, error);
+			if (!opts?.silent) {
+				this.showNotice('error', `Failed to test plugin ${pluginId}`, error);
+			}
 			return { ok: false, error };
 		}
 	}

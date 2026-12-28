@@ -41,7 +41,7 @@ Factory runs two strictly separated planes — the **Coordinator** (`factoryd`) 
 ### Profile Schema
 
 ```yaml
-id: github-personal           # Canonical ASCII slug (1..=64 chars, letters/digits/-/_)
+id: github-personal           # Canonical lowercase ASCII slug (1..=64 chars, a-z/0-9/-/_; must not start with '-')
 name: GitHub Personal (leika) # Human-friendly display name shown in Hub & dropdowns
 kind: pr_sensor               # "pr_sensor" | "tracker"
 program: node                 # Executable name on PATH or absolute/relative path

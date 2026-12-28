@@ -1900,5 +1900,221 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
             .any(|p| p.id == "gh-ui-1")
     );
 
+    // 5. P1 Live Default Restoration: legacy CLI PR plugin + YAML profile -> mark YAML default ->
+    //    uncheck YAML default -> legacy CLI plugin MUST automatically become default again!
+    let cli_fallback = Arc::new(JsonRpcStdioPrPlugin::new(
+        "cli-fallback",
+        "python3",
+        vec![script.display().to_string()],
+    ));
+    let state_def = AppState::new_with_pr_plugin(
+        FactoryStore::open_in_memory().unwrap(),
+        Arc::new(LocalTransport::local()),
+        Arc::new(RexAdapter::local()),
+        Arc::new(PiHarnessAdapter::new()),
+        tmp.join("work-def"),
+        false,
+        Some(cli_fallback),
+    );
+    let cfg_def = tmp.join("cfg-def");
+    std::fs::create_dir_all(tmp.join("work-def")).unwrap();
+    state_def.set_live_data_root(cfg_def.clone());
+    state_def.ensure_live_defaults().unwrap();
+    let app_def = build_app(state_def.clone());
+
+    let create_y = app_def
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "yaml-pr",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": true,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_y.status(), StatusCode::OK);
+    assert_eq!(
+        state_def
+            .engine
+            .pr_plugin_registry_snapshot()
+            .default_enabled_plugin()
+            .unwrap()
+            .plugin_id(),
+        "yaml-pr"
+    );
+
+    // Uncheck `default: false` on `yaml-pr` -> `cli-fallback` MUST automatically return as default!
+    let uncheck_y = app_def
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/plugins/yaml-pr")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "yaml-pr",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uncheck_y.status(), StatusCode::OK);
+    assert_eq!(
+        state_def
+            .engine
+            .pr_plugin_registry_snapshot()
+            .default_enabled_plugin()
+            .expect("legacy CLI default must be restored when YAML default is unchecked")
+            .plugin_id(),
+        "cli-fallback"
+    );
+
+    // 6. P1 #4 Verbatim Rollback: comment-bearing default `orig.yaml` MUST retain its EXACT
+    //    original bytes & comments AND remain the active default if a new `default: true` POST
+    //    fails during publication (e.g. pre-existing non-YAML directory `blocked.yaml` colliding on `linkat`)!
+    let orig_comment_yaml = "# Operator hand-written comment MUST survive rollback!\nid: orig-def\nkind: pr_sensor\nprogram: python3\nargs:\n  - \"/bin/echo\"\nenabled: true\ndefault: true\n";
+    let orig_path = config_dir::plugins_dir(&cfg_def).join("orig.yaml");
+    std::fs::write(&orig_path, orig_comment_yaml).unwrap();
+    // Create a subdirectory named `blocked.yaml` (ignored by `list_yaml_filenames` because non-regular,
+    // so `linkat` fails with `EEXIST` AFTER `orig.yaml` was cleared -> triggers verbatim rollback!).
+    std::fs::create_dir_all(config_dir::plugins_dir(&cfg_def).join("blocked.yaml")).unwrap();
+    state_def
+        .load_declarative_plugins_from_config_dir()
+        .unwrap();
+    assert_eq!(
+        state_def
+            .engine
+            .pr_plugin_registry_snapshot()
+            .default_enabled_plugin()
+            .unwrap()
+            .plugin_id(),
+        "orig-def"
+    );
+    let fail_post = app_def
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "blocked",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [],
+                        "enabled": true,
+                        "default": true,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_post.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(&orig_path).unwrap(),
+        orig_comment_yaml,
+        "P1 #4: failed default switch must restore original YAML bytes & comments verbatim!"
+    );
+    assert_eq!(
+        state_def
+            .engine
+            .pr_plugin_registry_snapshot()
+            .default_enabled_plugin()
+            .unwrap()
+            .plugin_id(),
+        "orig-def"
+    );
+
+    // 7. P1 #6 Startup/Reload Immutable Tracker Collision: YAML tracker colliding with an
+    //    immutable registered tracker ID MUST fail reload before publishing mismatched summaries!
+    let mock_tr = Arc::new(factory_plugins::JsonRpcStdioTrackerPlugin::new(
+        "imm-tracker",
+        "python3",
+        vec![script.display().to_string()],
+    ));
+    state_def.register_tracker_plugin(mock_tr);
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_def).join("imm-tracker.yaml"),
+        "id: imm-tracker\nkind: tracker\nprogram: echo\nenabled: true\n",
+    )
+    .unwrap();
+    assert!(
+        state_def
+            .load_declarative_plugins_from_config_dir()
+            .is_err(),
+        "P1 #6: YAML tracker colliding with immutable tracker ID must fail reload"
+    );
+
+    // 8. P1 #3 Pinned Directory Handle Identity: swapping `<cfg>/plugins` pathname AFTER opening
+    //    `PinnedPluginsDir` still reads & writes strictly against the originally pinned inode!
+    #[cfg(unix)]
+    {
+        let pin_cfg = tmp.join("cfg-pin");
+        let pin_plugins = config_dir::plugins_dir(&pin_cfg);
+        std::fs::create_dir_all(&pin_plugins).unwrap();
+        std::fs::write(
+            pin_plugins.join("alpha.yaml"),
+            "id: alpha\nkind: pr_sensor\nprogram: echo\nenabled: true\n",
+        )
+        .unwrap();
+        let pinned = config_dir::PinnedPluginsDir::open_existing(&pin_cfg)
+            .unwrap()
+            .unwrap();
+        // Swap the directory at `<pin_cfg>/plugins` with a totally different directory!
+        let moved_orig = tmp.join("moved-orig-plugins");
+        std::fs::rename(&pin_plugins, &moved_orig).unwrap();
+        std::fs::create_dir_all(&pin_plugins).unwrap();
+        std::fs::write(
+            pin_plugins.join("attacker.yaml"),
+            "id: attacker\nkind: pr_sensor\nprogram: echo\nenabled: true\n",
+        )
+        .unwrap();
+
+        let loaded = pinned.load_profiles().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].config.id, "alpha",
+            "PinnedPluginsDir must enumerate the original pinned directory inode, not the swapped path!"
+        );
+        pinned
+            .write_file_atomic_0600(
+                "beta.yaml",
+                b"id: beta\nkind: pr_sensor\nprogram: echo\nenabled: true\n",
+                true,
+            )
+            .unwrap();
+        assert!(moved_orig.join("beta.yaml").is_file());
+        assert!(!pin_plugins.join("beta.yaml").exists());
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

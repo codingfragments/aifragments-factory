@@ -19,6 +19,7 @@ pub struct RegisteredPrPlugin {
     pub args: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub enabled: bool,
+    /// Configured default intent (`true` when `default: true` in YAML or registered as legacy CLI/env fallback).
     pub is_default: bool,
     pub source: PluginProfileSource,
     pub match_repos: Vec<String>,
@@ -61,33 +62,21 @@ impl PrPluginRegistry {
     }
 
     /// Replace all profiles originating from `PluginProfileSource::ConfigDir` while keeping
-    /// explicit CLI flag / env var overrides intact and preserving deterministic default selection!
+    /// explicit CLI flag / env var overrides intact. Effective default selection is computed
+    /// purely from the current profile set (`effective_default_profile_id`), so toggling a YAML
+    /// `default: true` on and then off cleanly restores the legacy CLI/env fallback (Phase D6 P1)!
     pub fn replace_config_dir_profiles(&mut self, entries: Vec<RegisteredPrPlugin>) {
         self.profiles
             .retain(|_, v| v.source != PluginProfileSource::ConfigDir);
 
-        // First discard incoming YAML entries shadowed by an explicit CLI flag with the same ID!
-        let effective_entries: Vec<RegisteredPrPlugin> = entries
-            .into_iter()
-            .filter(|entry| {
-                !self
-                    .profiles
-                    .get(&entry.id)
-                    .is_some_and(|existing| existing.source == PluginProfileSource::CliFlag)
-            })
-            .collect();
-
-        // Only clear non-ConfigDir defaults when a NON-SHADOWED enabled YAML profile declares `default: true`!
-        let has_effective_config_default =
-            effective_entries.iter().any(|e| e.enabled && e.is_default);
-        if has_effective_config_default {
-            for existing in self.profiles.values_mut() {
-                if existing.source != PluginProfileSource::ConfigDir {
-                    existing.is_default = false;
-                }
+        for entry in entries {
+            if self
+                .profiles
+                .get(&entry.id)
+                .is_some_and(|existing| existing.source == PluginProfileSource::CliFlag)
+            {
+                continue;
             }
-        }
-        for entry in effective_entries {
             self.profiles.insert(entry.id.clone(), entry);
         }
     }
@@ -165,17 +154,33 @@ impl PrPluginRegistry {
         self.profiles.get(id)
     }
 
-    /// Return the default enabled plugin (explicit `default: true`, else sole enabled profile).
-    pub fn default_enabled_plugin(&self) -> Option<Arc<dyn PrSensorPlugin>> {
+    /// Compute the effective global default profile ID purely from current state (history-free):
+    /// 1. Explicit enabled `ConfigDir` profile with `default: true` (YAML default overrides legacy env/CLI default)
+    /// 2. Explicit enabled non-`ConfigDir` profile with `is_default: true` (restored automatically if YAML default is cleared!)
+    /// 3. Sole enabled profile when only one enabled profile exists.
+    fn effective_default_profile_id(&self) -> Option<&str> {
+        if let Some(p) = self
+            .profiles
+            .values()
+            .find(|p| p.enabled && p.source == PluginProfileSource::ConfigDir && p.is_default)
+        {
+            return Some(p.id.as_str());
+        }
         if let Some(p) = self.profiles.values().find(|p| p.enabled && p.is_default) {
-            return Some(Arc::clone(&p.plugin));
+            return Some(p.id.as_str());
         }
         let enabled: Vec<&RegisteredPrPlugin> =
             self.profiles.values().filter(|p| p.enabled).collect();
         if enabled.len() == 1 {
-            return Some(Arc::clone(&enabled[0].plugin));
+            return Some(enabled[0].id.as_str());
         }
         None
+    }
+
+    /// Return the default enabled plugin (pure function of current profile state).
+    pub fn default_enabled_plugin(&self) -> Option<Arc<dyn PrSensorPlugin>> {
+        let id = self.effective_default_profile_id()?;
+        self.profiles.get(id).map(|p| Arc::clone(&p.plugin))
     }
 
     /// Resolve the PR plugin for `(project, repo)` strictly enforcing 3-layer precedence and
@@ -287,26 +292,12 @@ impl PrPluginRegistry {
 
     /// Secret-free `PluginProfileSummary` entries exposed in `FactorySnapshot.plugin_profiles`.
     pub fn list_profile_summaries(&self) -> Vec<PluginProfileSummary> {
-        let sole_enabled_id = {
-            let enabled: Vec<&str> = self
-                .profiles
-                .values()
-                .filter(|p| p.enabled)
-                .map(|p| p.id.as_str())
-                .collect();
-            let has_explicit = self.profiles.values().any(|p| p.enabled && p.is_default);
-            if !has_explicit && enabled.len() == 1 {
-                Some(enabled[0].to_string())
-            } else {
-                None
-            }
-        };
+        let eff_default_id = self.effective_default_profile_id().map(str::to_string);
 
         self.profiles
             .values()
             .map(|entry| {
-                let is_default =
-                    entry.is_default || sole_enabled_id.as_deref() == Some(entry.id.as_str());
+                let is_default = eff_default_id.as_deref() == Some(entry.id.as_str());
                 let msg = entry
                     .plugin
                     .program_display()
