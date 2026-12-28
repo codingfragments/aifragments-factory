@@ -466,6 +466,17 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - **Test Locally** is enabled on **Done** Stories (in addition to Verify / PR & Merge), and Projects expose **Test This ↗** (`POST /api/projects/{id}/test-this`) to create an isolated detached scratch worktree under `<work_root>/tmp/` (at a Story's merged commit or default branch) and optionally launch an interactive Rex shell pane without touching user checkouts.
   - Click **README** on any Project (Board swimlane or Hub → Projects) to read repository `README.md` files via `GET /api/projects/{id}/readme`.
 
+### 3.17 Workflow & Persona Architecture Overhaul + Worker Context Tools (Phase D4)
+- **Decoupled Role vs. Stage Instructions & 10 Protected Built-In Personas (`#20`, `#18`):**
+  - Workflow v2 stages now accept an optional declarative `instructions` block rendered under `## Stage Instructions`, freeing built-in personas from legacy v1 artifact names.
+  - Added dedicated **`spec-analyst`** (`claude-sonnet-4-6:medium`) for BMAD, OpenSpec, and Research spec stages, kept `feature-sdlc-v2:discuss` on `staff-architect`, wired `test-verifier` onto dedicated test/reproduction stages, and tuned routine thinking defaults (`careful-implementer: medium`, `release-operator: low`, `docs-curator: low`).
+- **Review Memory & Cumulative `verification-report.md` (`#19`, `#25`):**
+  - `test_review` reads `project` + `repo` memory slices and receives prior-cycle `verification-report.md` under `inputs/prior-artifacts/` on remediation cycles.
+  - On pass, the Coordinator deterministically appends an **Engine Verification Summary** footer (`engine-arch-check.json` + `docs-check.json`) onto `verification-report.md`, re-hashes atomically, and attaches it to `pr_signoff`.
+- **Zero-Inbound Bundle-Backed Worker Context Tools (`#14`):**
+  - Every harness launch stages secret-free `inputs/stage-context.json` (`<= 128 KiB`) and latest verified scope artifacts (`inputs/prior-artifacts/`, `<= 256 KiB/file`, `1 MiB` total cap).
+  - `pi-factory-bridge` provides 4 read-only zero-network tools (`factory_get_run_context`, `factory_get_plan`, `factory_read_artifact`, `factory_get_feedback`) behind a transport-agnostic `ContextProvider` ready for optional coordinator-initiated outbound `ssh -R` two-way RPC in Phase D5.
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

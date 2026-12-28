@@ -1211,4 +1211,129 @@ describe("factory-bridge runtime invariants", () => {
     expect(turnEnds[2].cost_usd).toBeCloseTo(0.12, 5);
     await h.fire("session_shutdown", {});
   });
+
+  test("exposes 4 zero-inbound bundle-backed read-only context tools with strict containment & bounds (Phase D4 #14)", async () => {
+    const stageDir = createStageDir({
+      stage_run_id: "st-d4-ctx",
+      models: [{ provider: "anthropic", id: "claude-sonnet-4-6", thinking: "medium" }],
+      max_transient_errors_before_failover: 1,
+      stage_budget_cap_usd: 5.0,
+    });
+    const inputsDir = path.join(stageDir, "inputs");
+    const priorDir = path.join(inputsDir, "prior-artifacts");
+    fs.mkdirSync(priorDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(priorDir, "verification-report.md"),
+      "# Cycle 1 Report\n- Fixed null pointer\n"
+    );
+    fs.writeFileSync(path.join(priorDir, "big.txt"), "A".repeat(1024));
+    // Symlink escape attempt inside prior-artifacts MUST be rejected!
+    const secretFile = path.join(stageDir, "secret.txt");
+    fs.writeFileSync(secretFile, "TOP_SECRET");
+    fs.symlinkSync(secretFile, path.join(priorDir, "escape.txt"));
+
+    fs.writeFileSync(
+      path.join(inputsDir, "stage-context.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run: {
+          run_id: "run-d4",
+          stage_id: "test_review",
+          attempt_no: 2,
+          review_cycle_count: 1,
+          allowed_transitions: ["pass", "backtrack_implement"],
+        },
+        plan: {
+          plan_id: "plan-d4",
+          version: 1,
+          changes: [{ slug: "ch-1", status: "running", review_cycle_count: 1 }],
+        },
+        artifacts: [
+          {
+            name: "verification-report.md",
+            staged_file: "verification-report.md",
+            attempt_id: "att-prev",
+            stage_id: "test_review",
+            attempt_no: 1,
+            size_bytes: 38,
+            sha256: "abc",
+          },
+        ],
+        feedback: {
+          gate_decisions: [{ gate_id: "g-1", stage_id: "plan_signoff" }],
+          operator_comments: [{ body: "Keep API stable" }],
+          pr_comments: [
+            {
+              pr_number: 12,
+              author: "alice",
+              body: "Handle empty list",
+              comment_url: "https://github.com/org/repo/pull/12#discussion_r1",
+            },
+          ],
+        },
+      })
+    );
+
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h = new MockPiHarness();
+    factoryBridgeExtension(h.api() as never);
+
+    // 1. factory_get_run_context
+    const runCtx = (await h.tools
+      .get("factory_get_run_context")!
+      .execute("c1", {}, undefined, undefined, h.ctx)) as { content: Array<{ text: string }> };
+    expect(JSON.parse(runCtx.content[0].text).run_id).toBe("run-d4");
+
+    // 2. factory_get_plan
+    const planRes = (await h.tools
+      .get("factory_get_plan")!
+      .execute("c2", {}, undefined, undefined, h.ctx)) as { content: Array<{ text: string }> };
+    expect(JSON.parse(planRes.content[0].text).plan_id).toBe("plan-d4");
+
+    // 3. factory_read_artifact (list mode + read mode + bounded truncation + traversal/symlink rejection)
+    const listRes = (await h.tools
+      .get("factory_read_artifact")!
+      .execute("c3", {}, undefined, undefined, h.ctx)) as { content: Array<{ text: string }> };
+    expect(JSON.parse(listRes.content[0].text).artifacts).toHaveLength(1);
+
+    const readRes = (await h.tools
+      .get("factory_read_artifact")!
+      .execute("c4", { name: "verification-report.md" }, undefined, undefined, h.ctx)) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+    };
+    expect(readRes.isError).toBeUndefined();
+    expect(readRes.content[0].text).toContain("Fixed null pointer");
+
+    const truncRes = (await h.tools
+      .get("factory_read_artifact")!
+      .execute("c5", { name: "big.txt", max_bytes: 300 }, undefined, undefined, h.ctx)) as {
+      content: Array<{ text: string }>;
+      details: { truncated: boolean };
+    };
+    expect(truncRes.details.truncated).toBe(true);
+    expect(truncRes.content[0].text).toContain("truncated to 300 of 1024 bytes");
+
+    const travRes = (await h.tools
+      .get("factory_read_artifact")!
+      .execute("c6", { name: "../secret.txt" }, undefined, undefined, h.ctx)) as { isError?: boolean };
+    expect(travRes.isError).toBe(true);
+
+    const symRes = (await h.tools
+      .get("factory_read_artifact")!
+      .execute("c7", { name: "escape.txt" }, undefined, undefined, h.ctx)) as { isError?: boolean };
+    expect(symRes.isError).toBe(true);
+
+    // 4. factory_get_feedback
+    const fbRes = (await h.tools
+      .get("factory_get_feedback")!
+      .execute("c8", {}, undefined, undefined, h.ctx)) as { content: Array<{ text: string }> };
+    const fbJson = JSON.parse(fbRes.content[0].text) as {
+      pr_comments: Array<{ author: string; comment_url: string }>;
+    };
+    expect(fbJson.pr_comments[0].author).toBe("alice");
+    expect(fbJson.pr_comments[0].comment_url).toBe(
+      "https://github.com/org/repo/pull/12#discussion_r1"
+    );
+  });
 });

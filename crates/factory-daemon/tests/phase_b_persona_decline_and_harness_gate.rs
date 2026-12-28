@@ -191,7 +191,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
     // - `codex-pty`: non-Pi profile (must never be offered or accepted!)
     {
         let store = state.store.lock().unwrap();
-        let gw = sample_pi_profile("pi-gw", vec!["staff-explorer"], true);
+        let gw = sample_pi_profile("pi-gw", vec!["test-verifier"], true);
         let alt = sample_pi_profile("pi-alt", vec![], true);
         let nomodels = sample_pi_profile("pi-nomodels", vec![], false);
         let mut codex = sample_pi_profile("codex-pty", vec![], true);
@@ -334,7 +334,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             allow_apply_to_run,
             ..
         } => {
-            assert_eq!(persona_id, "staff-explorer");
+            assert_eq!(persona_id, "test-verifier");
             assert_eq!(blocked_harness_id, "pi-gw");
             assert_eq!(*reason, HarnessSelectionReason::DeclinedPersona);
             assert!(*allow_apply_to_run);
