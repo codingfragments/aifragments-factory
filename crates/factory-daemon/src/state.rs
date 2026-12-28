@@ -1697,7 +1697,39 @@ impl AppState {
         // Sync built-in & disk harness profiles FIRST so persona harness-reference checks succeed.
         // Upgrade unmodified legacy pre-D4 `pi-plain` persona_models entries (adding `spec-analyst`
         // and tuning unchanged defaults for `careful-implementer`, `release-operator`, `docs-curator`)
-        // while preserving any user-customized model chains!
+        // Sync disk-backed harness types & profiles into SQLite FIRST, then run the non-destructive
+        // Phase D4 `pi-plain` upgrade so an existing pre-D4 `harnesses/pi-plain.yaml` on disk never
+        // overwrites the upgraded defaults (and is persisted back to disk when upgraded)!
+        if let Some(cfg_dir) = self.live_data_root() {
+            let type_cfgs = crate::config_dir::load_config_harness_types(&cfg_dir)
+                .map_err(ApiError::Internal)?;
+            for tc in type_cfgs {
+                store.upsert_harness_type(&tc)?;
+            }
+            let profiles =
+                crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
+            for profile in profiles {
+                store
+                    .check_harness_kind_change_allowed(&profile)
+                    .map_err(|e| {
+                        ApiError::Internal(format!(
+                            "cannot sync harness `{}` from disk into SQLite: {e}",
+                            profile.id
+                        ))
+                    })?;
+                store.upsert_harness_profile(&profile)?;
+            }
+            if let Ok(manifest) = crate::config_dir::load_manifest(&cfg_dir)
+                && let Some(ref def_hid) = manifest.default_harness_id
+                && !def_hid.trim().is_empty()
+            {
+                store.set_global_default_harness(def_hid).map_err(|err| {
+                    ApiError::Internal(format!(
+                        "invalid `default_harness_id` `{def_hid}` in config.yaml: {err}"
+                    ))
+                })?;
+            }
+        }
         let fresh_plain = builtin_pi_plain_profile();
         match store.get_harness_profile(DEFAULT_HARNESS_ID)? {
             None => {
@@ -1758,37 +1790,18 @@ impl AppState {
                 }
                 if changed {
                     store.upsert_harness_profile(&existing_plain)?;
+                    if let Some(cfg_dir) = self.live_data_root()
+                        && let Ok((_, true)) = crate::config_dir::resolve_harness_file_path(
+                            &cfg_dir,
+                            DEFAULT_HARNESS_ID,
+                        )
+                    {
+                        let _ = crate::config_dir::write_harness_profile_yaml(
+                            &cfg_dir,
+                            &existing_plain,
+                        );
+                    }
                 }
-            }
-        }
-        if let Some(cfg_dir) = self.live_data_root() {
-            let type_cfgs = crate::config_dir::load_config_harness_types(&cfg_dir)
-                .map_err(ApiError::Internal)?;
-            for tc in type_cfgs {
-                store.upsert_harness_type(&tc)?;
-            }
-            let profiles =
-                crate::config_dir::load_config_harnesses(&cfg_dir).map_err(ApiError::Internal)?;
-            for profile in profiles {
-                store
-                    .check_harness_kind_change_allowed(&profile)
-                    .map_err(|e| {
-                        ApiError::Internal(format!(
-                            "cannot sync harness `{}` from disk into SQLite: {e}",
-                            profile.id
-                        ))
-                    })?;
-                store.upsert_harness_profile(&profile)?;
-            }
-            if let Ok(manifest) = crate::config_dir::load_manifest(&cfg_dir)
-                && let Some(ref def_hid) = manifest.default_harness_id
-                && !def_hid.trim().is_empty()
-            {
-                store.set_global_default_harness(def_hid).map_err(|err| {
-                    ApiError::Internal(format!(
-                        "invalid `default_harness_id` `{def_hid}` in config.yaml: {err}"
-                    ))
-                })?;
             }
         }
 

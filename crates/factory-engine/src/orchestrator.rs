@@ -1778,6 +1778,10 @@ impl FactoryEngine {
             )?;
         }
 
+        // Compute allowed transitions ONCE so `stage-context.json` and `StageLaunchConfig`
+        // (validated by `factory_complete_stage`) can never diverge!
+        let allowed_transitions = compute_stage_allowed_transitions(run, attempt);
+
         // Phase D4 #14: Stage bounded, secret-free `inputs/stage-context.json` (<= 128 KiB) and
         // latest verified scope artifacts under `inputs/prior-artifacts/` (<= 256 KiB/file, 1 MiB cap)
         // for zero-inbound read-only worker context tools!
@@ -1789,6 +1793,7 @@ impl FactoryEngine {
             attempt,
             persona,
             &stage_dir,
+            &allowed_transitions,
         )
         .await?;
 
@@ -1888,33 +1893,6 @@ impl FactoryEngine {
         effective_persona.models = resolved_harness_profile
             .effective_models_for_persona(persona)
             .to_vec();
-
-        // Item #8: Resolve declared outgoing transition keys for this stage so `factory-bridge.ts`
-        // can fail-fast inside `factory_complete_stage` if the model echoes an invalid key like `human:approve`!
-        let allowed_transitions: Vec<String> = if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
-            vec![
-                "reingest".into(),
-                "retry_stage".into(),
-                "escalate".into(),
-            ]
-        } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
-            parse_and_validate_workflow_v2(&run.workflow_yaml)
-                .ok()
-                .and_then(|wf| {
-                    find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
-                        .ok()
-                        .map(|st| {
-                            let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
-                            if !keys.iter().any(|k| k == "$needs_intervention") {
-                                keys.push("$needs_intervention".into());
-                            }
-                            keys
-                        })
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
 
         let launch_cfg = StageLaunchConfig {
             stage_run_id: attempt.id.clone(),
@@ -13953,6 +13931,7 @@ impl FactoryEngine {
         attempt: &StageAttempt,
         persona: &ResolvedPersona,
         stage_dir: &Path,
+        allowed_transitions: &[String],
     ) -> EngineResult<()> {
         const MAX_CONTEXT_JSON_BYTES: usize = 128 * 1024;
         const MAX_PRIOR_ARTIFACT_BYTES: usize = 256 * 1024;
@@ -13963,7 +13942,6 @@ impl FactoryEngine {
         self.transport.ensure_dir(&prior_dir).await?;
 
         let (
-            allowed_transitions,
             active_plan,
             changes,
             all_prs,
@@ -13973,26 +13951,6 @@ impl FactoryEngine {
             run_comments,
             ext_events,
         ) = with_store(store, |s| {
-            let allowed_transitions: Vec<String> = if attempt.stage_id
-                == CONTROLLER_RECOVER_STAGE_ID
-            {
-                vec![
-                    "reingest".into(),
-                    "retry_stage".into(),
-                    "needs_human".into(),
-                ]
-            } else if !is_legacy_v1_yaml(&run.workflow_yaml)
-                && let Ok(wf) = parse_and_validate_workflow_v2(&run.workflow_yaml)
-                && let Ok(st) = find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
-            {
-                let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
-                if !keys.iter().any(|k| k == "$needs_intervention") {
-                    keys.push("$needs_intervention".into());
-                }
-                keys
-            } else {
-                Vec::new()
-            };
             let active_plan = s.get_active_plan(&run.id)?.or_else(|| {
                 s.list_plans(Some(&run.id))
                     .ok()?
@@ -14018,7 +13976,6 @@ impl FactoryEngine {
             let run_comments = s.list_run_comments(Some(&run.id))?;
             let ext_events = s.list_external_event_ledger_for_run(&run.id, 200)?;
             Ok((
-                allowed_transitions,
                 active_plan,
                 changes,
                 all_prs,
@@ -14208,9 +14165,9 @@ impl FactoryEngine {
                     "repo_id": ev.repo_id,
                     "pr_number": ev.pr_number,
                     "event_type": ev.event_type,
-                    "author": parsed.get("author").and_then(|v| v.as_str()).unwrap_or("reviewer"),
+                    "author": sanitize_worker_context_text(parsed.get("author").and_then(|v| v.as_str()).unwrap_or("reviewer")),
                     "body": sanitize_worker_context_text(parsed.get("body").and_then(|v| v.as_str()).unwrap_or("")),
-                    "path": parsed.get("path").and_then(|v| v.as_str()),
+                    "path": parsed.get("path").and_then(|v| v.as_str()).map(sanitize_worker_context_text),
                     "line": parsed.get("line").and_then(|v| v.as_u64()),
                     "comment_url": parsed
                         .get("comment_url")
@@ -14256,6 +14213,7 @@ impl FactoryEngine {
         let safe_workflow_params: std::collections::BTreeMap<String, serde_json::Value> = run
             .workflow_params
             .iter()
+            .filter(|(k, _)| !is_sensitive_worker_key(k))
             .map(|(k, v)| {
                 let safe_v = match v {
                     WorkflowParamValue::String(s) => {
@@ -14591,24 +14549,34 @@ impl FactoryEngine {
                     prompt,
                 )
             } else {
-                let legacy_max_retries = parse_and_validate_workflow(&run.workflow_yaml)
-                    .ok()
-                    .and_then(|wf| {
-                        find_stage(&wf, &stuck_attempt.stage_id)
-                            .ok()
-                            .map(|st| st.max_retries.saturating_add(1))
-                    });
-                let pid = stuck_attempt.persona_id.clone().ok_or_else(|| {
-                    EngineError::InvalidState(format!(
-                        "stage `{}` has no persona to retry",
-                        stuck_attempt.stage_id
-                    ))
-                })?;
-                let prompt = build_v2_stage_prompt_fallback(
-                    requirement,
-                    &stuck_attempt.stage_id,
-                    Some(transition_reason),
-                );
+                let legacy_wf = parse_and_validate_workflow(&run.workflow_yaml).ok();
+                let legacy_stage = legacy_wf
+                    .as_ref()
+                    .and_then(|wf| find_stage(wf, &stuck_attempt.stage_id).ok());
+                let legacy_max_retries = legacy_stage.map(|st| st.max_retries.saturating_add(1));
+                let pid = stuck_attempt
+                    .persona_id
+                    .clone()
+                    .or_else(|| legacy_stage.map(|st| st.persona.clone()))
+                    .ok_or_else(|| {
+                        EngineError::InvalidState(format!(
+                            "stage `{}` has no persona to retry",
+                            stuck_attempt.stage_id
+                        ))
+                    })?;
+                let prompt = match legacy_stage {
+                    Some(st) => build_v1_stage_prompt(
+                        st,
+                        next_attempt_no,
+                        Some(transition_reason),
+                        requirement,
+                    ),
+                    None => build_v2_stage_prompt_fallback(
+                        requirement,
+                        &stuck_attempt.stage_id,
+                        Some(transition_reason),
+                    ),
+                };
                 (
                     pid,
                     legacy_max_retries,
@@ -15898,12 +15866,74 @@ fn build_v1_stage_prompt(
     out
 }
 
+fn compute_stage_allowed_transitions(run: &Run, attempt: &StageAttempt) -> Vec<String> {
+    if attempt.stage_id == CONTROLLER_RECOVER_STAGE_ID {
+        vec!["reingest".into(), "retry_stage".into(), "escalate".into()]
+    } else if !is_legacy_v1_yaml(&run.workflow_yaml) {
+        parse_and_validate_workflow_v2(&run.workflow_yaml)
+            .ok()
+            .and_then(|wf| {
+                find_stage_v2(&wf, &attempt.stage_id, attempt.change_id.is_some())
+                    .ok()
+                    .map(|st| {
+                        let mut keys: Vec<String> = st.transitions.keys().cloned().collect();
+                        if !keys.iter().any(|k| k == "$needs_intervention") {
+                            keys.push("$needs_intervention".into());
+                        }
+                        keys
+                    })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_sensitive_worker_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "credential",
+        "private_key",
+        "auth",
+        "cookie",
+        "bearer",
+        "access_key",
+        "signing_key",
+        "session_key",
+    ]
+    .iter()
+    .any(|pat| kl.contains(pat))
+}
+
 fn sanitize_worker_context_text(raw: &str) -> String {
-    // Scrub common credential/secret token shapes before writing worker-visible `stage-context.json`.
+    // Scrub common credential/secret token shapes AND complete multiline PEM blocks before
+    // writing worker-visible `stage-context.json`!
     let mut out = String::with_capacity(raw.len());
+    let mut in_pem_block = false;
     for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+        if in_pem_block {
+            if trimmed.starts_with("-----END ") && trimmed.ends_with("-----") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("-----BEGIN ")
+            && (trimmed.contains("PRIVATE KEY") || trimmed.contains("SECRET"))
+        {
+            in_pem_block = true;
+            out.push_str("[REDACTED_PEM_BLOCK]");
+            out.push_str(newline);
+            continue;
+        }
         let lower = line.to_ascii_lowercase();
-        let has_pem = line.contains("-----BEGIN ") && line.contains("PRIVATE KEY");
         let has_kv_secret = [
             "api_key=",
             "apikey=",
@@ -15912,6 +15942,8 @@ fn sanitize_worker_context_text(raw: &str) -> String {
             "passwd=",
             "access_token=",
             "auth_token=",
+            "private_key=",
+            "authorization:",
             "bearer ",
         ]
         .iter()
@@ -15920,21 +15952,24 @@ fn sanitize_worker_context_text(raw: &str) -> String {
             "ghp_",
             "gho_",
             "ghs_",
+            "ghu_",
+            "ghr_",
             "github_pat_",
+            "glpat-",
             "sk-ant-",
             "sk-proj-",
             "sk-",
             "akia",
             "xoxb-",
             "xoxp-",
+            "npm_",
+            "pypi-",
         ]
         .iter()
         .any(|pref| lower.contains(pref));
-        if has_pem || has_kv_secret || has_token_prefix {
+        if has_kv_secret || has_token_prefix {
             out.push_str("[REDACTED_SENSITIVE_LINE]");
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push_str(newline);
         } else {
             out.push_str(line);
         }
@@ -15944,15 +15979,47 @@ fn sanitize_worker_context_text(raw: &str) -> String {
 
 fn sanitize_worker_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if !trimmed.starts_with("https://") || trimmed.len() > 600 {
+    if !trimmed.starts_with("https://")
+        || trimmed.len() > 600
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
-    let rest = &trimmed["https://".len()..];
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let after_scheme = &trimmed["https://".len()..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
         return None;
     }
-    Some(trimmed.to_string())
+    let rest = &after_scheme[auth_end..];
+    let (path_and_query, frag_opt) = match rest.split_once('#') {
+        Some((pq, f)) => (pq, Some(f)),
+        None => (rest, None),
+    };
+    let path_only = path_and_query
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(path_and_query);
+    if !path_only.is_empty() && !path_only.starts_with('/') {
+        return None;
+    }
+    let safe_frag = frag_opt.filter(|f| {
+        !f.is_empty()
+            && f.len() <= 80
+            && f.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    });
+    match safe_frag {
+        Some(f) => Some(format!("https://{authority}{path_only}#{f}")),
+        None => Some(format!("https://{authority}{path_only}")),
+    }
 }
 
 fn sanitize_worker_json_value(v: &serde_json::Value) -> serde_json::Value {
@@ -15964,13 +16031,7 @@ fn sanitize_worker_json_value(v: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(map) => {
             let mut clean = serde_json::Map::new();
             for (k, val) in map {
-                let kl = k.to_ascii_lowercase();
-                if kl.contains("secret")
-                    || kl.contains("token")
-                    || kl.contains("password")
-                    || kl.contains("api_key")
-                    || kl.contains("credential")
-                {
+                if is_sensitive_worker_key(k) {
                     continue;
                 }
                 clean.insert(k.clone(), sanitize_worker_json_value(val));

@@ -1359,5 +1359,37 @@ describe("factory-bridge runtime invariants", () => {
       .get("factory_read_artifact")!
       .execute("s2", { name: "leak.md" }, undefined, undefined, hSym.ctx)) as { isError?: boolean };
     expect(symArt.isError).toBe(true);
+
+    // 6. Multibyte UTF-8 truncation trims partial codepoint cleanly (no U+FFFD) & accurate bytes_read!
+    fs.writeFileSync(path.join(priorDir, "emoji.txt"), "🚀🎉🔥✅", "utf8");
+    process.env.FACTORY_STAGE_DIR = stageDir;
+    const h2 = new MockPiHarness();
+    factoryBridgeExtension(h2.api() as never);
+    const utf8Res = (await h2.tools
+      .get("factory_read_artifact")!
+      .execute("u1", { name: "emoji.txt", max_bytes: 6 }, undefined, undefined, h2.ctx)) as {
+      content: Array<{ text: string }>;
+      details: { truncated: boolean; bytes_read: number };
+    };
+    expect(utf8Res.details.truncated).toBe(true);
+    expect(utf8Res.details.bytes_read).toBe(4);
+    expect(utf8Res.content[0].text).toContain("🚀");
+    expect(utf8Res.content[0].text).not.toContain("\uFFFD");
+
+    // 7. Non-regular FIFO returns an error immediately (O_NONBLOCK) without hanging the event loop!
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(priorDir, "stall.fifo");
+      const mk = Bun.spawnSync(["mkfifo", fifoPath]);
+      if (mk.exitCode === 0) {
+        const fifoRes = (await h2.tools
+          .get("factory_read_artifact")!
+          .execute("f1", { name: "stall.fifo" }, undefined, undefined, h2.ctx)) as {
+          isError?: boolean;
+          content: Array<{ text: string }>;
+        };
+        expect(fifoRes.isError).toBe(true);
+        expect(fifoRes.content[0].text).toContain("non-regular");
+      }
+    }
   });
 });

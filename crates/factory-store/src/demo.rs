@@ -321,12 +321,12 @@ fn seed_personas(store: &FactoryStore) -> StoreResult<()> {
                 ModelSpec {
                     provider: "anthropic".into(),
                     id: "claude-sonnet-4-6".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
                 ModelSpec {
                     provider: "google".into(),
                     id: "gemini-2.5-pro".into(),
-                    thinking: ThinkingLevel::Medium,
+                    thinking: ThinkingLevel::Low,
                 },
             ],
             max_transient_errors_before_failover: 2,

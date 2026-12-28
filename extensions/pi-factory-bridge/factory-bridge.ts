@@ -2305,7 +2305,10 @@ class BundleContextProvider implements WorkerContextProvider {
     }
     let fd: number | null = null;
     try {
-      const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
       fd = fs.openSync(candidate, flags);
       const st = fs.fstatSync(fd);
       if (!st.isFile()) {
