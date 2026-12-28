@@ -337,7 +337,7 @@ pub struct ProjectAddArgs {
     pub paths: Vec<PathBuf>,
 
     /// One or more credential-free remote Git repository URLs to use via managed bare mirrors
-    /// without a local checkout (e.g. `git@github.com:org/repo.git` or `https://github.com/org/repo.git`).
+    /// without a local checkout (e.g. `git@git.example.org:org/repo.git` or `https://git.example.org/org/repo.git`).
     #[arg(long = "git-url")]
     pub git_urls: Vec<String>,
 
@@ -353,7 +353,7 @@ pub struct ProjectAddArgs {
     #[arg(long)]
     pub workflow: Option<String>,
 
-    /// Default PR plugin profile ID for this project (e.g. `github-personal`, `github-work`).
+    /// Default PR plugin profile ID for this project (e.g. `pr-personal`, `pr-work`).
     #[arg(long = "pr-plugin")]
     pub pr_plugin: Option<String>,
 
@@ -1214,6 +1214,31 @@ pub fn slugify(raw: &str) -> String {
     }
 }
 
+fn normalize_git_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_git.split_once("://") {
+        let (auth_host, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let norm_auth_host = match auth_host.rsplit_once('@') {
+            Some((user, host)) => format!("{user}@{}", host.to_ascii_lowercase()),
+            None => auth_host.to_ascii_lowercase(),
+        };
+        return format!(
+            "{}://{norm_auth_host}{path_part}",
+            scheme.to_ascii_lowercase()
+        );
+    }
+    if let Some((left, path_part)) = without_git.split_once(':')
+        && let Some((user, host)) = left.rsplit_once('@')
+    {
+        return format!("{user}@{}:{path_part}", host.to_ascii_lowercase());
+    }
+    without_git.to_string()
+}
+
 fn derive_repo_name_from_git_url(raw_url: &str, fallback_idx: usize) -> String {
     let trimmed = raw_url.trim().trim_end_matches('/');
     let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
@@ -1364,6 +1389,10 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             .unwrap_or(dir_name);
         let rel_path = validate_portable_rel_path(&raw_rel).ok().map(|()| raw_rel);
 
+        if let Some(ref url) = git_url {
+            seen_urls.insert(normalize_git_url_for_dedup(url));
+        }
+
         repos.push(CreateRepositoryInput {
             slug: repo_slug,
             git_url,
@@ -1382,12 +1411,14 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
         if trimmed.is_empty() {
             return Err(CliError::Message("--git-url must not be empty".into()));
         }
+        // P0: NEVER interpolate the rejected URL into the error message (may contain embedded secrets!).
         validate_credential_free_git_url(trimmed)
-            .map_err(|e| CliError::Message(format!("invalid --git-url `{trimmed}`: {e}")))?;
-        let norm_key = trimmed.trim_end_matches('/').to_ascii_lowercase();
+            .map_err(|e| CliError::Message(format!("invalid --git-url #{}: {e}", idx + 1)))?;
+        let norm_key = normalize_git_url_for_dedup(trimmed);
         if !seen_urls.insert(norm_key) {
             return Err(CliError::Message(format!(
-                "duplicate --git-url `{trimmed}`"
+                "duplicate --git-url #{} (matches an earlier repository URL or local checkout origin)",
+                idx + 1
             )));
         }
         let repo_name = derive_repo_name_from_git_url(trimmed, repos.len() + idx + 1);
@@ -5691,11 +5722,57 @@ mcp_allowlist:
             .is_err()
         );
 
-        // 3. Rejects credential-bearing --git-url
+        // 3. Rejects credential-bearing --git-url AND NEVER leaks the embedded token into the error!
+        let cred_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![],
+            git_urls: vec!["https://ghp_secret@git.example.org/org/repo.git".into()],
+            workflow: None,
+            pr_plugin: None,
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !cred_err.contains("ghp_secret"),
+            "P0: rejected credential MUST NEVER appear in CLI error: {cred_err}"
+        );
+
+        // 4. Case-sensitive remote paths (`team/API.git` vs `team/api.git`) remain distinct on case-sensitive hosts!
+        let case_req = build_project_add_request(&ProjectAddArgs {
+            paths: vec![],
+            git_urls: vec![
+                "https://git.example.org/team/API.git".into(),
+                "https://git.example.org/team/api.git".into(),
+            ],
+            workflow: None,
+            pr_plugin: None,
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap();
+        assert_eq!(case_req.repositories.len(), 2);
+
+        // 5. Duplicate host-case-insensitive URL (`GIT.EXAMPLE.ORG` vs `git.example.org`) IS rejected!
         assert!(
             build_project_add_request(&ProjectAddArgs {
                 paths: vec![],
-                git_urls: vec!["https://ghp_secret@github.com/org/repo.git".into()],
+                git_urls: vec![
+                    "https://GIT.EXAMPLE.ORG/team/api.git".into(),
+                    "https://git.example.org/team/api".into(),
+                ],
                 workflow: None,
                 pr_plugin: None,
                 name: None,

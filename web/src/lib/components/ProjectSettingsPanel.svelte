@@ -394,7 +394,7 @@
 				No projects registered yet. Register a project here (local path or remote Git URL) or via
 				<code class="font-mono">factory project add</code>.
 			</div>
-			{#if missionStore.canMutate}
+			{#if missionStore.canMutate && !missionStore.staticMode}
 				<button
 					type="button"
 					onclick={() => (createProjectModalOpen = true)}
@@ -412,7 +412,7 @@
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-subtext1">
 						Registered Projects ({projects.length})
 					</h2>
-					{#if missionStore.canMutate}
+					{#if missionStore.canMutate && !missionStore.staticMode}
 						<button
 							type="button"
 							onclick={() => (createProjectModalOpen = true)}

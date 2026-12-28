@@ -1,32 +1,86 @@
 import { describe, expect, it } from 'vitest';
 import {
+	applyAutocompleteSelection,
 	buildCreateProjectRequest,
 	deriveRepoSlugFromGitUrl,
 	deriveRepoSlugFromLocalPath,
 	deriveSlug,
 	validateCredentialFreeGitUrlClient,
-	type CreateProjectDraft
+	type CreateProjectDraft,
+	type CreateRepoRowDraft
 } from './project-create';
+
+function makeRow(overrides: Partial<CreateRepoRowDraft> = {}): CreateRepoRowDraft {
+	return {
+		uid: 1,
+		mode: 'local',
+		slug: 'app',
+		slugTouched: true,
+		local_path: '/Users/dev/app',
+		git_url: '',
+		default_branch: 'main',
+		arch_role: 'service',
+		delivery_mode: 'auto',
+		pr_plugin_id: '',
+		prPluginTouched: false,
+		in_repo_memory_text: '',
+		...overrides
+	};
+}
 
 describe('project-create helpers', () => {
 	it('derives clean slugs from names, git URLs, and local paths', () => {
 		expect(deriveSlug('My Cool App!')).toBe('my-cool-app');
-		expect(deriveRepoSlugFromGitUrl('git@github.com:codingfragments/aifragments-factory.git')).toBe(
-			'aifragments-factory'
+		expect(deriveRepoSlugFromGitUrl('git@git.example.org:acme/core-service.git')).toBe(
+			'core-service'
 		);
-		expect(deriveRepoSlugFromGitUrl('https://github.com/DataDog/dd-trace-rs/')).toBe('dd-trace-rs');
-		expect(deriveRepoSlugFromLocalPath('/Users/stefan.marx/vlab/tools/my-app/')).toBe('my-app');
+		expect(deriveRepoSlugFromGitUrl('https://git.example.org/acme/dd-trace-rs/')).toBe(
+			'dd-trace-rs'
+		);
+		expect(deriveRepoSlugFromLocalPath('/Users/dev/workspace/my-app/')).toBe('my-app');
 	});
 
-	it('rejects embedded credentials in Git URLs and accepts clean SSH/HTTPS', () => {
-		expect(validateCredentialFreeGitUrlClient('git@github.com:org/repo.git')).toBeNull();
-		expect(validateCredentialFreeGitUrlClient('https://github.com/org/repo.git')).toBeNull();
+	it('enforces daemon/domain URL and slug parity (no creds, no query/fragment, no dotted slugs)', () => {
+		expect(validateCredentialFreeGitUrlClient('git@git.example.org:org/repo.git')).toBeNull();
+		expect(validateCredentialFreeGitUrlClient('https://git.example.org/org/repo.git')).toBeNull();
 		expect(
-			validateCredentialFreeGitUrlClient('https://ghp_secret@github.com/org/repo.git')
+			validateCredentialFreeGitUrlClient('https://tok_secret@git.example.org/org/repo.git')
 		).toMatch(/credential-free/i);
 		expect(
-			validateCredentialFreeGitUrlClient('ssh://user:pass@github.com/org/repo.git')
+			validateCredentialFreeGitUrlClient('ssh://user:pass@git.example.org/org/repo.git')
 		).toMatch(/password/i);
+		expect(
+			validateCredentialFreeGitUrlClient('https://git.example.org/org/repo.git?ref=main')
+		).toMatch(/query/i);
+		expect(
+			validateCredentialFreeGitUrlClient('https://git.example.org/org/repo.git#readme')
+		).toMatch(/fragment/i);
+
+		const dottedProject = buildCreateProjectRequest({
+			name: 'Dotted',
+			slug: 'my.dotted.proj',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [makeRow()]
+		});
+		expect(dottedProject.ok).toBe(false);
+
+		const dottedRepo = buildCreateProjectRequest({
+			name: 'Ok',
+			slug: 'ok-proj',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [makeRow({ slug: 'api.v2' })]
+		});
+		expect(dottedRepo.ok).toBe(false);
 	});
 
 	it('builds a valid CreateProjectRequest for mixed local + zero-checkout git_url repos', () => {
@@ -35,37 +89,29 @@ describe('project-create helpers', () => {
 			slug: 'demo-platform',
 			workflow_id: 'feature-sdlc-v2',
 			default_harness_id: 'pi-dd',
-			pr_plugin_id: 'github-personal',
+			pr_plugin_id: 'pr-personal',
 			memory_root: '',
 			trust_project_pi: false,
 			strict_arch_blocking: true,
 			repositories: [
-				{
+				makeRow({
 					uid: 1,
 					mode: 'local',
 					slug: 'api',
-					slugTouched: true,
 					local_path: '/Users/dev/api',
-					git_url: '',
-					default_branch: 'main',
 					arch_role: 'backend',
-					delivery_mode: 'auto',
-					pr_plugin_id: '',
 					in_repo_memory_text: 'AGENTS.md\ndocs/arch.md'
-				},
-				{
+				}),
+				makeRow({
 					uid: 2,
 					mode: 'git_url',
 					slug: 'web',
-					slugTouched: false,
 					local_path: '',
-					git_url: 'git@github.com:codingfragments/web.git',
-					default_branch: 'main',
+					git_url: 'git@git.example.org:acme/web.git',
 					arch_role: 'frontend',
 					delivery_mode: 'remote_pr',
-					pr_plugin_id: 'github-work',
-					in_repo_memory_text: ''
-				}
+					pr_plugin_id: 'pr-work'
+				})
 			]
 		};
 
@@ -73,19 +119,20 @@ describe('project-create helpers', () => {
 		expect(built.ok).toBe(true);
 		if (!built.ok) return;
 		expect(built.payload.workflow_id).toBe('feature-sdlc-v2');
-		expect(built.payload.pr_plugin_id).toBe('github-personal');
+		expect(built.payload.pr_plugin_id).toBe('pr-personal');
 		expect(built.payload.repositories).toHaveLength(2);
 		expect(built.payload.repositories[0].local_path).toBe('/Users/dev/api');
+		expect(built.payload.repositories[0].git_url).toBeNull();
 		expect(built.payload.repositories[0].in_repo_memory_paths).toEqual(['AGENTS.md', 'docs/arch.md']);
 		expect(built.payload.repositories[1].local_path).toBe('');
-		expect(built.payload.repositories[1].git_url).toBe('git@github.com:codingfragments/web.git');
-		expect(built.payload.repositories[1].pr_plugin_id).toBe('github-work');
+		expect(built.payload.repositories[1].git_url).toBe('git@git.example.org:acme/web.git');
+		expect(built.payload.repositories[1].pr_plugin_id).toBe('pr-work');
 	});
 
-	it('rejects duplicate repository slugs and relative local paths', () => {
-		const dupDraft: CreateProjectDraft = {
-			name: 'Dup',
-			slug: 'dup',
+	it('ignores hidden leftover git_url when switching a row from git_url back to local mode (P1)', () => {
+		const built = buildCreateProjectRequest({
+			name: 'Switched',
+			slug: 'switched',
 			workflow_id: '',
 			default_harness_id: '',
 			pr_plugin_id: '',
@@ -93,23 +140,103 @@ describe('project-create helpers', () => {
 			trust_project_pi: false,
 			strict_arch_blocking: false,
 			repositories: [
-				{
-					uid: 1,
+				makeRow({
 					mode: 'local',
-					slug: 'app',
-					slugTouched: true,
-					local_path: 'relative/path',
-					git_url: '',
-					default_branch: 'main',
-					arch_role: 'service',
-					delivery_mode: 'auto',
-					pr_plugin_id: '',
-					in_repo_memory_text: ''
-				}
+					slug: 'repo-b',
+					local_path: '/Users/dev/repo-b',
+					// Leftover remote from earlier remote mode (even an invalid one) MUST NOT leak or block!
+					git_url: 'https://bad:secret@git.example.org/org/repo-a.git'
+				})
 			]
-		};
-		const res = buildCreateProjectRequest(dupDraft);
-		expect(res.ok).toBe(false);
-		if (!res.ok) expect(res.error).toMatch(/absolute path/i);
+		});
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		expect(built.payload.repositories[0].local_path).toBe('/Users/dev/repo-b');
+		expect(built.payload.repositories[0].git_url).toBeNull();
+	});
+
+	it('preserves distinct per-repo pr_plugin_id overrides across multi-profile autocomplete (P1)', () => {
+		const row1 = makeRow({ uid: 1, mode: 'git_url', slug: '', local_path: '' });
+		const row2 = makeRow({ uid: 2, mode: 'git_url', slug: '', local_path: '' });
+
+		const after1 = applyAutocompleteSelection(
+			row1,
+			{
+				full_name: 'personal-org/api',
+				slug: 'api',
+				default_branch: 'main',
+				clone_url: 'https://git.example.org/personal-org/api.git',
+				ssh_url: 'git@git.example.org:personal-org/api.git',
+				private: false,
+				description: null
+			},
+			{
+				selectedPluginId: 'pr-personal',
+				preferredProto: 'ssh',
+				projectName: '',
+				projectSlug: '',
+				projectSlugTouched: false,
+				projectPrPluginId: ''
+			}
+		);
+		expect(after1.projectPrPluginId).toBe('pr-personal');
+		expect(row1.pr_plugin_id).toBe(''); // inherits project default
+
+		const after2 = applyAutocompleteSelection(
+			row2,
+			{
+				full_name: 'work-org/sdk',
+				slug: 'sdk',
+				default_branch: 'develop',
+				clone_url: 'https://git.example.org/work-org/sdk.git',
+				ssh_url: 'git@git.example.org:work-org/sdk.git',
+				private: true,
+				description: null
+			},
+			{
+				selectedPluginId: 'pr-work',
+				preferredProto: 'ssh',
+				projectName: after1.projectName,
+				projectSlug: after1.projectSlug,
+				projectSlugTouched: false,
+				projectPrPluginId: after1.projectPrPluginId
+			}
+		);
+		expect(after2.projectPrPluginId).toBe('pr-personal');
+		expect(row2.pr_plugin_id).toBe('pr-work');
+		expect(row2.default_branch).toBe('develop');
+	});
+
+	it('rejects duplicate repository slugs and relative local paths', () => {
+		const relRes = buildCreateProjectRequest({
+			name: 'Rel',
+			slug: 'rel-proj',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [makeRow({ local_path: 'relative/path' })]
+		});
+		expect(relRes.ok).toBe(false);
+		if (!relRes.ok) expect(relRes.error).toMatch(/absolute path/i);
+
+		const dupRes = buildCreateProjectRequest({
+			name: 'Dup',
+			slug: 'dup-proj',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [
+				makeRow({ uid: 1, slug: 'shared', local_path: '/Users/dev/a' }),
+				makeRow({ uid: 2, slug: 'shared', local_path: '/Users/dev/b' })
+			]
+		});
+		expect(dupRes.ok).toBe(false);
+		if (!dupRes.ok) expect(dupRes.error).toMatch(/duplicate repository slug/i);
 	});
 });

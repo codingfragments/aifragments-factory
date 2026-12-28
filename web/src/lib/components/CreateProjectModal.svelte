@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import type { Project, RemoteRepoCandidate } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
 	import {
+		applyAutocompleteSelection,
 		buildCreateProjectRequest,
 		deriveRepoSlugFromGitUrl,
 		deriveRepoSlugFromLocalPath,
@@ -68,11 +70,13 @@
 			arch_role: 'service',
 			delivery_mode: 'auto',
 			pr_plugin_id: '',
+			prPluginTouched: false,
 			in_repo_memory_text: ''
 		};
 	}
 
 	function cancelAutocompleteInFlight() {
+		autocompleteSeq += 1;
 		if (autocompleteTimer) {
 			clearTimeout(autocompleteTimer);
 			autocompleteTimer = null;
@@ -81,6 +85,7 @@
 			autocompleteAbort.abort();
 			autocompleteAbort = null;
 		}
+		autocompleteLoading = false;
 	}
 
 	function resetForm() {
@@ -109,18 +114,33 @@
 		selectedAutocompletePluginId = defaultPlugin?.id ?? '';
 	}
 
+	// P1: Only initialize/reset the form on a real closed -> open edge using `untrack` so live SSE
+	// snapshot updates NEVER wipe an in-progress draft while the dialog is open!
+	let wasOpen = false;
 	$effect(() => {
-		if (open) {
-			resetForm();
+		const isOpen = open;
+		if (isOpen && !wasOpen) {
+			wasOpen = true;
+			untrack(() => resetForm());
 			if (dialogEl && !dialogEl.open) {
 				dialogEl.showModal();
 			}
-		} else {
-			cancelAutocompleteInFlight();
+		} else if (!isOpen && wasOpen) {
+			wasOpen = false;
+			untrack(() => cancelAutocompleteInFlight());
 			if (dialogEl?.open) {
 				dialogEl.close();
 			}
 		}
+		return () => {
+			if (!open) {
+				cancelAutocompleteInFlight();
+			}
+		};
+	});
+
+	$effect(() => {
+		return () => cancelAutocompleteInFlight();
 	});
 
 	function handleNameInput() {
@@ -208,8 +228,10 @@
 
 	function handleAutocompleteQueryInput(val: string) {
 		autocompleteQuery = val;
+		// P2: Immediately cancel any in-flight request & timer so an older response arriving within
+		// the 250ms debounce window can NEVER overwrite results for the newly typed query!
+		cancelAutocompleteInFlight();
 		if (!selectedAutocompletePluginId) return;
-		if (autocompleteTimer) clearTimeout(autocompleteTimer);
 		autocompleteTimer = setTimeout(() => {
 			void fetchRemoteReposNow(selectedAutocompletePluginId, autocompleteQuery);
 		}, 250);
@@ -220,26 +242,24 @@
 		void fetchRemoteReposNow(pluginId, autocompleteQuery);
 	}
 
-	function pickAutocompleteCandidate(row: CreateRepoRowDraft, cand: RemoteRepoCandidate) {
-		const chosenUrl =
-			preferredRemoteProto === 'ssh'
-				? (cand.ssh_url ?? cand.clone_url ?? '')
-				: (cand.clone_url ?? cand.ssh_url ?? '');
-		row.git_url = chosenUrl;
-		row.default_branch = cand.default_branch || 'main';
-		row.slug = deriveSlug(cand.slug) || deriveRepoSlugFromGitUrl(chosenUrl);
-		row.slugTouched = false;
-
-		if (!nameDraft.trim()) {
-			nameDraft = cand.slug;
-			if (!slugTouched) {
-				slugDraft = deriveSlug(cand.slug);
-			}
-		}
-		if (!prPluginIdDraft && selectedAutocompletePluginId) {
-			prPluginIdDraft = selectedAutocompletePluginId;
-		}
+	function closeAutocomplete() {
 		activeAutocompleteUid = null;
+		cancelAutocompleteInFlight();
+	}
+
+	function pickAutocompleteCandidate(row: CreateRepoRowDraft, cand: RemoteRepoCandidate) {
+		const updated = applyAutocompleteSelection(row, cand, {
+			selectedPluginId: selectedAutocompletePluginId,
+			preferredProto: preferredRemoteProto,
+			projectName: nameDraft,
+			projectSlug: slugDraft,
+			projectSlugTouched: slugTouched,
+			projectPrPluginId: prPluginIdDraft
+		});
+		nameDraft = updated.projectName;
+		slugDraft = updated.projectSlug;
+		prPluginIdDraft = updated.projectPrPluginId;
+		closeAutocomplete();
 	}
 
 	async function handleSubmit(ev: SubmitEvent) {
@@ -430,7 +450,7 @@
 												type="button"
 												onclick={() => {
 													row.mode = 'local';
-													if (activeAutocompleteUid === row.uid) activeAutocompleteUid = null;
+													if (activeAutocompleteUid === row.uid) closeAutocomplete();
 												}}
 												class="rounded px-2.5 py-1 font-medium cursor-pointer transition {row.mode === 'local'
 													? 'bg-ctp-lavender/20 text-ctp-lavender'
@@ -525,7 +545,7 @@
 																type="button"
 																onclick={() =>
 																	activeAutocompleteUid === row.uid
-																		? (activeAutocompleteUid = null)
+																		? closeAutocomplete()
 																		: openAutocompleteForRow(row.uid)}
 																class="rounded border border-ctp-lavender/50 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 text-[10.5px] font-medium text-ctp-lavender cursor-pointer"
 															>
@@ -662,6 +682,7 @@
 												<span class="text-ctp-subtext1">Repo PR Plugin Override</span>
 												<select
 													bind:value={row.pr_plugin_id}
+													onchange={() => (row.prPluginTouched = true)}
 													class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2 py-1 font-mono text-xs text-ctp-text"
 												>
 													<option value="">Inherit Project / Auto-match</option>

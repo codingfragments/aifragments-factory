@@ -2501,7 +2501,120 @@ sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": re
         Some("gh-legacy")
     );
 
-    // 6. Invalid workflow_id fails closed with 400 BadRequest
+    // 5b. Re-read persisted records via GET /api/state to verify SQLite durability (not just in-memory response!)
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let snap: FactorySnapshot = serde_json::from_slice(
+        &axum::body::to_bytes(state_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let persisted_proj = snap
+        .projects
+        .iter()
+        .find(|p| p.id == created.project.id)
+        .expect("persisted project");
+    assert_eq!(persisted_proj.workflow_id, "feature-sdlc-v2");
+    assert_eq!(persisted_proj.pr_plugin_id.as_deref(), Some("gh-auto"));
+    let persisted_repo = snap
+        .repositories
+        .iter()
+        .find(|r| r.id == created.repositories[0].id)
+        .expect("persisted repo");
+    assert_eq!(
+        persisted_repo.delivery_mode,
+        RepositoryDeliveryMode::RemotePr
+    );
+    assert_eq!(persisted_repo.pr_plugin_id.as_deref(), Some("gh-legacy"));
+
+    // 6. P1 Generation-Tagged Cache Invalidation: an in-flight slow `pr.list_repos` RPC that finishes
+    //    AFTER its profile is edited or deleted MUST NOT repopulate the cache with stale data!
+    let slow_flag = tmp.join("slow_done.flag");
+    let slow_script = tmp.join("mock_slow_list.py");
+    std::fs::write(
+        &slow_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+req = json.loads(sys.stdin.readline())
+mode = os.environ.get("LIST_MODE", "old")
+if mode == "old":
+    time.sleep(0.35)
+res = {{"repos": [{{"full_name": f"org/repo-{{mode}}", "slug": f"repo-{{mode}}", "default_branch": "main", "clone_url": f"https://git.example.org/org/repo-{{mode}}.git", "ssh_url": None, "private": False, "description": None}}], "message": None}}
+sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": res}}) + "\n")
+open("{flag}", "w").write("done")
+"#,
+            flag = slow_flag.display()
+        ),
+    )
+    .unwrap();
+    let slow_yaml = config_dir::plugins_dir(&cfg_dir).join("gh-slow.yaml");
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: old\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.load_declarative_plugins_from_config_dir().unwrap();
+
+    // Start slow RPC on "old" generation, then while in flight switch profile to "new" and reload!
+    let state_bg = state.clone();
+    let slow_task =
+        tokio::spawn(async move { state_bg.list_repos_for_plugin("gh-slow", None, 10).await });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: new\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.invalidate_plugin_env_cache("gh-slow");
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    let old_res = slow_task.await.unwrap().unwrap();
+    assert_eq!(old_res.repos[0].slug, "repo-old");
+
+    // Subsequent call MUST observe `repo-new`, NEVER the stale `repo-old` from the earlier generation!
+    let fresh_res = state
+        .list_repos_for_plugin("gh-slow", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh_res.repos[0].slug, "repo-new",
+        "stale in-flight RPC MUST NOT repopulate cache after profile edit!"
+    );
+
+    // Delete `gh-slow` -> subsequent call MUST return 404 NotFound (not cached data)!
+    let _ = std::fs::remove_file(&slow_yaml);
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    let after_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/gh-slow/repos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+
+    // 7. Invalid workflow_id fails closed with 400 BadRequest
     let bad_wf = app
         .clone()
         .oneshot(

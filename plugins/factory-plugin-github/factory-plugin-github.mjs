@@ -989,14 +989,8 @@ function handleListRepos(params) {
 			? params.query.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 128)
 			: '';
 
-	const recentRaw = runGh([
-		'api',
-		'user/repos?sort=pushed&direction=desc&per_page=50&affiliation=owner,collaborator,organization_member'
-	]);
-	const recentList = JSON.parse(recentRaw || '[]');
 	const seen = new Set();
 	const results = [];
-
 	const pushUnique = (rawRepo) => {
 		const mapped = mapGithubRepoCandidate(rawRepo);
 		if (!mapped) return;
@@ -1007,23 +1001,37 @@ function handleListRepos(params) {
 	};
 
 	const lowerQ = query.toLowerCase();
-	if (Array.isArray(recentList)) {
-		for (const r of recentList) {
-			if (!lowerQ) {
-				pushUnique(r);
-			} else {
-				const haystack = `${r?.full_name || ''} ${r?.name || ''} ${r?.description || ''}`.toLowerCase();
-				if (haystack.includes(lowerQ)) {
+	let recentErr = null;
+	// First page (up to 100 most recently pushed accessible repos); non-empty queries also
+	// fall through to GitHub Search API independently if needed or if recent-list fails.
+	try {
+		const recentRaw = runGh([
+			'api',
+			'user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member'
+		]);
+		const recentList = JSON.parse(recentRaw || '[]');
+		if (Array.isArray(recentList)) {
+			for (const r of recentList) {
+				if (!lowerQ) {
 					pushUnique(r);
+				} else {
+					const haystack = `${r?.full_name || ''} ${r?.name || ''} ${r?.description || ''}`.toLowerCase();
+					if (haystack.includes(lowerQ)) {
+						pushUnique(r);
+					}
 				}
+				if (results.length >= limit) break;
 			}
-			if (results.length >= limit) break;
 		}
+	} catch (err) {
+		recentErr = err;
 	}
 
+	let searchErr = null;
 	if (query && results.length < limit) {
 		try {
-			const searchPath = `search/repositories?q=${encodeURIComponent(`${query} in:name`)}&per_page=${Math.min(
+			// Search across both repository name and description to stay consistent with recent filtering.
+			const searchPath = `search/repositories?q=${encodeURIComponent(`${query} in:name,description`)}&per_page=${Math.min(
 				25,
 				limit
 			)}`;
@@ -1035,9 +1043,13 @@ function handleListRepos(params) {
 					if (results.length >= limit) break;
 				}
 			}
-		} catch {
-			// Best-effort search fallback: never break autocomplete if GitHub Search API rate-limits.
+		} catch (err) {
+			searchErr = err;
 		}
+	}
+
+	if (results.length === 0 && recentErr && (!query || searchErr)) {
+		throw recentErr;
 	}
 
 	return {

@@ -482,24 +482,22 @@ async fn get_plugin_repos(
         let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
         let demo_repos = vec![
             RemoteRepoCandidate {
-                full_name: "codingfragments/aifragments-factory".into(),
-                slug: "aifragments-factory".into(),
+                full_name: "acme-org/core-service".into(),
+                slug: "core-service".into(),
                 default_branch: "main".into(),
-                clone_url: Some(
-                    "https://github.com/codingfragments/aifragments-factory.git".into(),
-                ),
-                ssh_url: Some("git@github.com:codingfragments/aifragments-factory.git".into()),
+                clone_url: Some("https://git.example.org/acme-org/core-service.git".into()),
+                ssh_url: Some("git@git.example.org:acme-org/core-service.git".into()),
                 private: false,
-                description: Some("Multi-repo autonomous AI coding factory".into()),
+                description: Some("Core backend service repository".into()),
             },
             RemoteRepoCandidate {
-                full_name: "atlas-commerce/api".into(),
-                slug: "api".into(),
+                full_name: "acme-org/web-client".into(),
+                slug: "web-client".into(),
                 default_branch: "main".into(),
-                clone_url: Some("https://github.com/atlas-commerce/api.git".into()),
-                ssh_url: Some("git@github.com:atlas-commerce/api.git".into()),
+                clone_url: Some("https://git.example.org/acme-org/web-client.git".into()),
+                ssh_url: Some("git@git.example.org:acme-org/web-client.git".into()),
                 private: true,
-                description: Some("Checkout & payments backend service".into()),
+                description: Some("Frontend application repository".into()),
             },
         ]
         .into_iter()
@@ -2656,6 +2654,8 @@ async fn post_create_project(
         None => "default-sdlc-v1".into(),
     };
 
+    // Validate syntax up-front (early 400 before touching memory_root); live registry existence
+    // is revalidated atomically under `plugin_crud_lock -> store` immediately before SQLite insert!
     let pr_plugin_id = match req
         .pr_plugin_id
         .as_deref()
@@ -2664,12 +2664,6 @@ async fn post_create_project(
     {
         Some(pid) => {
             validate_safe_id(pid, "project.pr_plugin_id")?;
-            let pr_reg = state.engine.pr_plugin_registry_snapshot();
-            if pr_reg.get(pid).is_none() {
-                return Err(ApiError::BadRequest(format!(
-                    "unknown project.pr_plugin_id `{pid}` (not a loaded PR plugin profile)"
-                )));
-            }
             Some(pid.to_string())
         }
         None => None,
@@ -2709,7 +2703,6 @@ async fn post_create_project(
     }
 
     let mut repositories = Vec::with_capacity(req.repositories.len());
-    let pr_reg_for_repos = state.engine.pr_plugin_registry_snapshot();
     for repo in req.repositories {
         let default_branch = normalize_git_branch_name(&repo.slug, &repo.default_branch)?;
         let repo_pr_plugin_id = match repo
@@ -2720,11 +2713,6 @@ async fn post_create_project(
         {
             Some(pid) => {
                 validate_safe_id(pid, "repository.pr_plugin_id")?;
-                if pr_reg_for_repos.get(pid).is_none() {
-                    return Err(ApiError::BadRequest(format!(
-                        "unknown repository.pr_plugin_id `{pid}` (not a loaded PR plugin profile)"
-                    )));
-                }
                 Some(pid.to_string())
             }
             None => None,
@@ -2807,6 +2795,31 @@ async fn post_create_project(
     }
 
     {
+        // P1: Acquire `plugin_crud_lock -> store` in the canonical order and revalidate project +
+        // repo `pr_plugin_id` bindings against ONE registry snapshot immediately before commit so
+        // concurrent plugin deletion/kind-change can NEVER leave a dangling plugin reference!
+        let _plugin_guard = state
+            .plugin_crud_lock
+            .lock()
+            .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?;
+        let pr_reg = state.engine.pr_plugin_registry_snapshot();
+        if let Some(ref pid) = project.pr_plugin_id
+            && pr_reg.get(pid).is_none()
+        {
+            return Err(ApiError::BadRequest(format!(
+                "unknown project.pr_plugin_id `{pid}` (not a loaded PR plugin profile)"
+            )));
+        }
+        for repo in &repositories {
+            if let Some(ref pid) = repo.pr_plugin_id
+                && pr_reg.get(pid).is_none()
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown repository.pr_plugin_id `{pid}` on `{}` (not a loaded PR plugin profile)",
+                    repo.slug
+                )));
+            }
+        }
         let store = state
             .store
             .lock()

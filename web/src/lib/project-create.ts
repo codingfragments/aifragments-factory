@@ -1,6 +1,7 @@
 import type {
 	CreateProjectRequest,
 	CreateRepositoryInput,
+	RemoteRepoCandidate,
 	RepositoryDeliveryMode
 } from './generated';
 
@@ -17,6 +18,7 @@ export interface CreateRepoRowDraft {
 	arch_role: string;
 	delivery_mode: RepositoryDeliveryMode;
 	pr_plugin_id: string;
+	prPluginTouched: boolean;
 	in_repo_memory_text: string;
 }
 
@@ -32,14 +34,16 @@ export interface CreateProjectDraft {
 	repositories: CreateRepoRowDraft[];
 }
 
+// Parity with `crates/factory-daemon/src/state.rs::validate_safe_id` (1..=128 ASCII alnum/`_`/`-`, NO dots).
+const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
 export function deriveSlug(raw: string): string {
-	const cleaned = raw
+	return raw
 		.trim()
 		.toLowerCase()
 		.replace(/[^a-z0-9_-]+/g, '-')
-		.replace(/^-+|-+$/g, '')
-		.slice(0, 64);
-	return cleaned;
+		.replace(/^[-_]+|[-_]+$/g, '')
+		.slice(0, 128);
 }
 
 export function deriveRepoSlugFromGitUrl(rawUrl: string): string {
@@ -57,11 +61,18 @@ export function deriveRepoSlugFromLocalPath(rawPath: string): string {
 	return deriveSlug(parts[parts.length - 1] ?? '');
 }
 
+/**
+ * Mirrors `crates/factory-domain/src/workspace.rs::validate_credential_free_git_url`:
+ * rejects embedded credentials, whitespace/control chars, query strings (`?`), and fragments (`#`).
+ */
 export function validateCredentialFreeGitUrlClient(rawUrl: string): string | null {
 	const u = rawUrl.trim();
 	if (!u) return 'Git URL is required.';
 	if (/[\r\n\0]/.test(u) || /\s/.test(u)) {
 		return 'Git URL must not contain spaces or control characters.';
+	}
+	if (u.includes('?') || u.includes('#')) {
+		return 'Git URL must not contain query parameters (`?`) or fragments (`#`).';
 	}
 	if (/^https?:\/\//i.test(u)) {
 		try {
@@ -87,7 +98,7 @@ export function validateCredentialFreeGitUrlClient(rawUrl: string): string | nul
 			return 'Invalid SSH Git URL.';
 		}
 	}
-	// SCP-style git@github.com:org/repo.git
+	// SCP-style git@host:org/repo.git
 	if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[^\s]+$/.test(u)) {
 		const userPart = u.slice(0, u.indexOf('@'));
 		if (userPart.includes(':')) {
@@ -98,16 +109,73 @@ export function validateCredentialFreeGitUrlClient(rawUrl: string): string | nul
 	return 'Use a credential-free SSH (`git@host:org/repo.git`) or HTTPS (`https://host/org/repo.git`) Git URL.';
 }
 
+/**
+ * Pure helper for applying an autocomplete selection to a repo row & project draft.
+ * Preserves multi-profile routing cleanly: if the first repo pins project `pr_plugin_id` to A
+ * and a second repo is picked from profile B, repo 2 automatically gets `row.pr_plugin_id = B`
+ * (without overwriting any manually chosen override).
+ */
+export function applyAutocompleteSelection(
+	row: CreateRepoRowDraft,
+	cand: RemoteRepoCandidate,
+	opts: {
+		selectedPluginId: string;
+		preferredProto: 'ssh' | 'https';
+		projectName: string;
+		projectSlug: string;
+		projectSlugTouched: boolean;
+		projectPrPluginId: string;
+	}
+): {
+	projectName: string;
+	projectSlug: string;
+	projectPrPluginId: string;
+} {
+	const chosenUrl =
+		opts.preferredProto === 'ssh'
+			? (cand.ssh_url ?? cand.clone_url ?? '')
+			: (cand.clone_url ?? cand.ssh_url ?? '');
+	row.git_url = chosenUrl;
+	row.default_branch = cand.default_branch || 'main';
+	row.slug = deriveSlug(cand.slug) || deriveRepoSlugFromGitUrl(chosenUrl);
+	row.slugTouched = false;
+
+	let projectName = opts.projectName;
+	let projectSlug = opts.projectSlug;
+	if (!projectName.trim()) {
+		projectName = cand.slug;
+		if (!opts.projectSlugTouched) {
+			projectSlug = deriveSlug(cand.slug);
+		}
+	}
+
+	let projectPrPluginId = opts.projectPrPluginId;
+	if (opts.selectedPluginId) {
+		if (!projectPrPluginId) {
+			projectPrPluginId = opts.selectedPluginId;
+			if (!row.prPluginTouched) {
+				row.pr_plugin_id = '';
+			}
+		} else if (!row.prPluginTouched) {
+			row.pr_plugin_id =
+				opts.selectedPluginId !== projectPrPluginId ? opts.selectedPluginId : '';
+		}
+	}
+
+	return { projectName, projectSlug, projectPrPluginId };
+}
+
 export function buildCreateProjectRequest(
 	draft: CreateProjectDraft
 ): { ok: true; payload: CreateProjectRequest } | { ok: false; error: string } {
 	const name = draft.name.trim();
 	const slug = draft.slug.trim();
 	if (!name) return { ok: false, error: 'Project display name is required.' };
-	if (!slug || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(slug)) {
+	if (!SAFE_ID_RE.test(slug)) {
 		return {
 			ok: false,
-			error: 'Project slug must be 1–64 safe characters (letters, digits, `-`, `_`, `.`).'
+			error:
+				'Project slug must be 1–128 ASCII letters, digits, `-`, or `_` (starting with a letter or digit).'
 		};
 	}
 	if (draft.repositories.length === 0) {
@@ -125,10 +193,10 @@ export function buildCreateProjectRequest(
 	for (let idx = 0; idx < draft.repositories.length; idx++) {
 		const row = draft.repositories[idx];
 		const repoSlug = row.slug.trim();
-		if (!repoSlug || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(repoSlug)) {
+		if (!SAFE_ID_RE.test(repoSlug)) {
 			return {
 				ok: false,
-				error: `Repository #${idx + 1}: slug must be 1–64 safe characters (letters, digits, '-', '_', '.').`
+				error: `Repository #${idx + 1}: slug must be 1–128 ASCII letters, digits, '-', or '_' (starting with a letter or digit).`
 			};
 		}
 		if (seenSlugs.has(repoSlug)) {
@@ -144,6 +212,7 @@ export function buildCreateProjectRequest(
 		let localPath = '';
 		let gitUrl: string | null = null;
 		if (row.mode === 'local') {
+			// P1: Strictly ignore any hidden leftover `row.git_url` when row is in `local` mode!
 			localPath = row.local_path.trim();
 			if (!localPath || !localPath.startsWith('/')) {
 				return {
@@ -151,12 +220,7 @@ export function buildCreateProjectRequest(
 					error: `Repository "${repoSlug}": local checkout path must be an absolute path (e.g. /Users/.../repo).`
 				};
 			}
-			const optionalRemote = row.git_url.trim();
-			if (optionalRemote) {
-				const urlErr = validateCredentialFreeGitUrlClient(optionalRemote);
-				if (urlErr) return { ok: false, error: `Repository "${repoSlug}": ${urlErr}` };
-				gitUrl = optionalRemote;
-			}
+			gitUrl = null;
 		} else {
 			const remote = row.git_url.trim();
 			const urlErr = validateCredentialFreeGitUrlClient(remote);
