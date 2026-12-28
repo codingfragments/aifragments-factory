@@ -48,6 +48,13 @@ impl std::fmt::Debug for RegisteredPrPlugin {
 /// 4. Explicit global default (`default: true`), OR the single enabled profile when only one exists.
 #[derive(Debug, Default, Clone)]
 pub struct PrPluginRegistry {
+    /// Immutable non-`ConfigDir` registrations (`CliFlag` / `EnvVar`), preserved separately so
+    /// shadowing an `EnvVar` profile with a same-ID YAML profile and later deleting that YAML
+    /// profile cleanly restores the `EnvVar` fallback without restarting (Phase D6 P1)!
+    base_profiles: BTreeMap<String, RegisteredPrPlugin>,
+    /// Current `ConfigDir` YAML registrations.
+    config_profiles: BTreeMap<String, RegisteredPrPlugin>,
+    /// Effective merged lookup table rebuilt deterministically from `base_profiles` + `config_profiles`.
     profiles: BTreeMap<String, RegisteredPrPlugin>,
 }
 
@@ -56,29 +63,44 @@ impl PrPluginRegistry {
         Self::default()
     }
 
-    /// Register or replace a profile by its `id`.
-    pub fn register(&mut self, entry: RegisteredPrPlugin) {
-        self.profiles.insert(entry.id.clone(), entry);
-    }
-
-    /// Replace all profiles originating from `PluginProfileSource::ConfigDir` while keeping
-    /// explicit CLI flag / env var overrides intact. Effective default selection is computed
-    /// purely from the current profile set (`effective_default_profile_id`), so toggling a YAML
-    /// `default: true` on and then off cleanly restores the legacy CLI/env fallback (Phase D6 P1)!
-    pub fn replace_config_dir_profiles(&mut self, entries: Vec<RegisteredPrPlugin>) {
-        self.profiles
-            .retain(|_, v| v.source != PluginProfileSource::ConfigDir);
-
-        for entry in entries {
-            if self
-                .profiles
-                .get(&entry.id)
+    fn rebuild_effective(&mut self) {
+        let mut merged = self.base_profiles.clone();
+        for (id, entry) in &self.config_profiles {
+            if merged
+                .get(id)
                 .is_some_and(|existing| existing.source == PluginProfileSource::CliFlag)
             {
                 continue;
             }
-            self.profiles.insert(entry.id.clone(), entry);
+            merged.insert(id.clone(), entry.clone());
         }
+        self.profiles = merged;
+    }
+
+    /// Register or replace a profile by its `id`.
+    pub fn register(&mut self, entry: RegisteredPrPlugin) {
+        if entry.source == PluginProfileSource::ConfigDir {
+            self.config_profiles.insert(entry.id.clone(), entry);
+        } else {
+            self.base_profiles.insert(entry.id.clone(), entry);
+        }
+        self.rebuild_effective();
+    }
+
+    /// Replace all profiles originating from `PluginProfileSource::ConfigDir` while keeping
+    /// explicit CLI flag / env var overrides intact. Effective default selection and `EnvVar`
+    /// fallback restoration are computed purely from current state (Phase D6 P1)!
+    pub fn replace_config_dir_profiles(&mut self, entries: Vec<RegisteredPrPlugin>) {
+        self.config_profiles.clear();
+        for entry in entries {
+            self.config_profiles.insert(entry.id.clone(), entry);
+        }
+        self.rebuild_effective();
+    }
+
+    /// True if `id` is registered as an immutable non-`ConfigDir` (`CliFlag` / `EnvVar`) PR profile.
+    pub fn has_non_config_dir_id(&self, id: &str) -> bool {
+        self.base_profiles.contains_key(id)
     }
 
     /// True only when resolving `(project, repo)` actually needs an origin remote URL probe:

@@ -636,11 +636,12 @@
 	async function handleDeletePluginProfile(pluginId: string) {
 		if (deletingPluginId) return;
 		deletingPluginId = pluginId;
+		// Invalidate any in-flight health test immediately before awaiting DELETE + refreshState (P2)!
+		invalidatePluginHealthResult(pluginId);
 		try {
 			const res = await missionStore.deletePluginProfile(pluginId);
 			if (res.ok) {
 				confirmingDeletePluginId = null;
-				invalidatePluginHealthResult(pluginId);
 			}
 		} finally {
 			deletingPluginId = null;
@@ -2164,6 +2165,7 @@
 				open={pluginModalOpen}
 				editing={editingPluginProfile}
 				onClose={() => (pluginModalOpen = false)}
+				onSaving={(id) => invalidatePluginHealthResult(id)}
 				onSaved={(prof) => invalidatePluginHealthResult(prof.id)}
 			/>
 

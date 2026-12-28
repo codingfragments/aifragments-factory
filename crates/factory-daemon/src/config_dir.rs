@@ -432,8 +432,25 @@ impl PinnedPluginsDir {
             let mut file_names = Vec::new();
             let mut scan_err: Option<String> = None;
             loop {
+                // POSIX requires resetting errno to 0 before calling `readdir()` to distinguish
+                // clean EOF (`NULL` with errno == 0) from a directory read error (Phase D6 P2)!
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    *libc::__error() = 0;
+                }
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    *libc::__errno_location() = 0;
+                }
                 let ent = unsafe { libc::readdir(dirp) };
                 if ent.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        scan_err = Some(format!(
+                            "readdir() failed on `{}`: {err}",
+                            self.dir_path.display()
+                        ));
+                    }
                     break;
                 }
                 let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };

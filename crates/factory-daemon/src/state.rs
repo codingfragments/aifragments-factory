@@ -1883,9 +1883,34 @@ impl AppState {
         let Some(cfg_dir) = self.live_data_root() else {
             return Ok(());
         };
-        let profiles =
-            crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
+        let Some(pinned_dir) = crate::config_dir::PinnedPluginsDir::open_existing(&cfg_dir)
+            .map_err(ApiError::Internal)?
+        else {
+            return self.apply_loaded_declarative_plugins(&cfg_dir, Vec::new());
+        };
+        self.load_declarative_plugins_from_pinned_dir(&cfg_dir, &pinned_dir)
+    }
 
+    /// Reload declarative plugin profiles strictly through an already-pinned `PinnedPluginsDir`
+    /// descriptor so CRUD mutations and rollbacks never reopen `plugins/` by pathname (Phase D6 P1 #3)!
+    pub fn load_declarative_plugins_from_pinned_dir(
+        &self,
+        cfg_dir: &Path,
+        pinned_dir: &crate::config_dir::PinnedPluginsDir,
+    ) -> ApiResult<()> {
+        if self.demo_mode {
+            return Ok(());
+        }
+        let loaded = pinned_dir.load_profiles().map_err(ApiError::Internal)?;
+        let profiles: Vec<PluginProfileConfig> = loaded.into_iter().map(|f| f.config).collect();
+        self.apply_loaded_declarative_plugins(cfg_dir, profiles)
+    }
+
+    fn apply_loaded_declarative_plugins(
+        &self,
+        cfg_dir: &Path,
+        profiles: Vec<PluginProfileConfig>,
+    ) -> ApiResult<()> {
         let resolve_path_arg = |raw: &str| -> String {
             let trimmed = raw.trim();
             if trimmed.starts_with("./") || trimmed.starts_with("../") {
@@ -1902,6 +1927,7 @@ impl AppState {
             }
         };
 
+        let existing_pr_reg = self.engine.pr_plugin_registry_snapshot();
         let mut pr_entries: Vec<RegisteredPrPlugin> = Vec::new();
         let mut yaml_trackers: BTreeMap<String, (bool, Arc<dyn TrackerPlugin>)> = BTreeMap::new();
         let mut tracker_summaries: Vec<PluginProfileSummary> = Vec::new();
@@ -1939,12 +1965,18 @@ impl AppState {
                     });
                 }
                 PluginKind::Tracker => {
-                    // P1 #6: Enforce the exact same immutable-tracker collision rule during startup
-                    // AND live reload BEFORE mutating any summary/health/tracker map so health checks
-                    // and operational tracker sync can NEVER target different clients!
+                    // P1 #6 & cross-kind collision guard: Reject any YAML tracker colliding with
+                    // EITHER an immutable tracker OR a non-ConfigDir (`CliFlag`/`EnvVar`) PR profile
+                    // BEFORE mutating any registry so Hub summaries, health checks & sync never diverge!
                     if self.is_immutable_tracker_id(&cfg.id) {
                         return Err(ApiError::Conflict(format!(
                             "declarative tracker profile `{}` conflicts with an existing immutable host-discovered tracker plugin — rename or remove its YAML file",
+                            cfg.id
+                        )));
+                    }
+                    if existing_pr_reg.has_non_config_dir_id(&cfg.id) {
+                        return Err(ApiError::Conflict(format!(
+                            "declarative tracker profile `{}` conflicts with an existing CLI/env PR plugin profile of the same id — rename or remove its YAML file",
                             cfg.id
                         )));
                     }

@@ -12,6 +12,7 @@
 		open: boolean;
 		editing: PluginProfileSummary | null;
 		onClose: () => void;
+		onSaving?: (pluginId: string) => void;
 		onSaved?: (profile: PluginProfileSummary) => void;
 	}
 
@@ -23,7 +24,7 @@
 		existingDisplay: string | null;
 	}
 
-	let { open, editing, onClose, onSaved }: Props = $props();
+	let { open, editing, onClose, onSaving, onSaved }: Props = $props();
 
 	let dialogEl: HTMLDialogElement | undefined = $state();
 	let nextRowUid = 1;
@@ -33,6 +34,8 @@
 	let kindDraft = $state<PluginKind>('pr_sensor');
 	let programDraft = $state('node');
 	let argsText = $state('');
+	let originalArgs = $state<string[]>([]);
+	let argsTouched = $state(false);
 	let matchReposText = $state('');
 	let timeoutMsDraft = $state<number | null>(null);
 	let enabledDraft = $state(true);
@@ -59,7 +62,9 @@
 			nameDraft = target.name;
 			kindDraft = target.kind;
 			programDraft = target.program || 'node';
-			argsText = (target.args ?? []).join('\n');
+			originalArgs = [...(target.args ?? [])];
+			argsText = originalArgs.join('\n');
+			argsTouched = false;
 			matchReposText = (target.match_repos ?? []).join('\n');
 			timeoutMsDraft = target.timeout_ms ?? null;
 			enabledDraft = target.enabled;
@@ -75,6 +80,8 @@
 
 	function applyPreset(preset: 'github-pr' | 'github-issues' | 'linear' | 'custom') {
 		formError = null;
+		originalArgs = [];
+		argsTouched = true;
 		if (preset === 'github-pr') {
 			idDraft = 'github-personal';
 			nameDraft = 'GitHub PR Sensor (Personal)';
@@ -221,10 +228,13 @@
 			name: nameDraft.trim() ? nameDraft.trim() : null,
 			kind: kindDraft,
 			program,
-			args: argsText
-				.split('\n')
-				.map((l) => l.trim())
-				.filter(Boolean),
+			args:
+				editing && !argsTouched
+					? [...originalArgs]
+					: argsText
+							.split('\n')
+							.map((l) => l.trim())
+							.filter(Boolean),
 			enabled: enabledDraft,
 			default: defaultDraft,
 			match_repos: matchReposText
@@ -236,6 +246,8 @@
 		};
 
 		saving = true;
+		// Invalidate any in-flight health test BEFORE awaiting save + refreshState (Phase D6 P2)!
+		onSaving?.(id);
 		try {
 			const res = await missionStore.savePluginProfile(Boolean(editing), payload);
 			if (!res.ok) {
@@ -397,6 +409,7 @@
 						<textarea
 							rows="2"
 							bind:value={argsText}
+							oninput={() => (argsTouched = true)}
 							placeholder="/path/to/plugins/factory-plugin-github/factory-plugin-github.mjs"
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] text-ctp-text resize-y"
 						></textarea>

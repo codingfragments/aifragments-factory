@@ -2073,9 +2073,65 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
             .is_err(),
         "P1 #6: YAML tracker colliding with immutable tracker ID must fail reload"
     );
+    let _ = std::fs::remove_file(config_dir::plugins_dir(&cfg_def).join("imm-tracker.yaml"));
 
-    // 8. P1 #3 Pinned Directory Handle Identity: swapping `<cfg>/plugins` pathname AFTER opening
-    //    `PinnedPluginsDir` still reads & writes strictly against the originally pinned inode!
+    // 7b. P1 Cross-Kind Collision: YAML `kind: tracker` colliding with a CLI/EnvVar PR profile ID
+    //     MUST also fail reload BEFORE publishing duplicate summaries or mismatched health checks!
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_def).join("cli-fallback.yaml"),
+        "id: cli-fallback\nkind: tracker\nprogram: echo\nenabled: true\n",
+    )
+    .unwrap();
+    assert!(
+        state_def
+            .load_declarative_plugins_from_config_dir()
+            .is_err(),
+        "YAML tracker colliding with CLI PR profile ID must fail reload"
+    );
+    let _ = std::fs::remove_file(config_dir::plugins_dir(&cfg_def).join("cli-fallback.yaml"));
+
+    // 7c. P1 EnvVar Fallback Restoration: EnvVar default `env-shared` -> shadowed by same-ID YAML ->
+    //     YAML deleted -> original `EnvVar` fallback is cleanly restored without restarting!
+    let mut env_reg = PrPluginRegistry::new();
+    let env_plugin = Arc::new(JsonRpcStdioPrPlugin::new(
+        "env-shared",
+        "python3",
+        vec![script.display().to_string()],
+    ));
+    env_reg.register_single_default(env_plugin, PluginProfileSource::EnvVar);
+    env_reg.replace_config_dir_profiles(vec![RegisteredPrPlugin {
+        id: "env-shared".into(),
+        name: "YAML Shadow".into(),
+        program: "echo".into(),
+        args: vec![],
+        timeout_ms: None,
+        enabled: true,
+        is_default: true,
+        source: PluginProfileSource::ConfigDir,
+        match_repos: vec![],
+        env_specs: BTreeMap::new(),
+        plugin: Arc::new(JsonRpcStdioPrPlugin::new("env-shared", "echo", vec![])),
+    }]);
+    assert_eq!(
+        env_reg.get("env-shared").unwrap().source,
+        PluginProfileSource::ConfigDir
+    );
+    env_reg.replace_config_dir_profiles(vec![]);
+    assert_eq!(
+        env_reg
+            .default_enabled_plugin()
+            .expect("EnvVar fallback must be restored after same-ID YAML deletion")
+            .plugin_id(),
+        "env-shared"
+    );
+    assert_eq!(
+        env_reg.get("env-shared").unwrap().source,
+        PluginProfileSource::EnvVar
+    );
+
+    // 8. P1 #3 Pinned Directory Handle Identity THROUGH Registry Reload: swapping `<cfg>/plugins`
+    //    pathname AFTER opening `PinnedPluginsDir` still reads, writes, AND publishes registry
+    //    strictly from the originally pinned inode (never `attacker` from swapped path)!
     #[cfg(unix)]
     {
         let pin_cfg = tmp.join("cfg-pin");
@@ -2089,7 +2145,6 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
         let pinned = config_dir::PinnedPluginsDir::open_existing(&pin_cfg)
             .unwrap()
             .unwrap();
-        // Swap the directory at `<pin_cfg>/plugins` with a totally different directory!
         let moved_orig = tmp.join("moved-orig-plugins");
         std::fs::rename(&pin_plugins, &moved_orig).unwrap();
         std::fs::create_dir_all(&pin_plugins).unwrap();
@@ -2101,10 +2156,7 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
 
         let loaded = pinned.load_profiles().unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(
-            loaded[0].config.id, "alpha",
-            "PinnedPluginsDir must enumerate the original pinned directory inode, not the swapped path!"
-        );
+        assert_eq!(loaded[0].config.id, "alpha");
         pinned
             .write_file_atomic_0600(
                 "beta.yaml",
@@ -2114,6 +2166,25 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
             .unwrap();
         assert!(moved_orig.join("beta.yaml").is_file());
         assert!(!pin_plugins.join("beta.yaml").exists());
+
+        let pin_state = AppState::new_with_pr_plugin(
+            FactoryStore::open_in_memory().unwrap(),
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            tmp.join("work-pin"),
+            false,
+            None,
+        );
+        pin_state
+            .load_declarative_plugins_from_pinned_dir(&pin_cfg, &pinned)
+            .unwrap();
+        let pub_ids: Vec<String> = pin_state
+            .all_plugin_profile_summaries()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(pub_ids, vec!["alpha", "beta"]);
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

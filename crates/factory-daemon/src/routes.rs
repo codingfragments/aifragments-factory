@@ -560,6 +560,7 @@ fn check_plugin_unbound_in_store(state: &AppState, plugin_id: &str) -> ApiResult
 #[allow(clippy::too_many_arguments)]
 fn apply_plugin_yaml_writes_with_rollback(
     state: &AppState,
+    cfg_dir: &std::path::Path,
     pinned_dir: &crate::config_dir::PinnedPluginsDir,
     cleared_defaults: Vec<(String, Vec<u8>, Vec<u8>)>,
     target_filename: &str,
@@ -590,7 +591,7 @@ fn apply_plugin_yaml_writes_with_rollback(
                 rb_errors.push(format!("restore `{fname}`: {e}"));
             }
         }
-        if let Err(e) = state.load_declarative_plugins_from_config_dir() {
+        if let Err(e) = state.load_declarative_plugins_from_pinned_dir(cfg_dir, pinned_dir) {
             rb_errors.push(format!("reload registry: {e:?}"));
         }
         rb_errors
@@ -630,7 +631,7 @@ fn apply_plugin_yaml_writes_with_rollback(
     }
 
     state.invalidate_plugin_env_cache(target_id);
-    if let Err(err) = state.load_declarative_plugins_from_config_dir() {
+    if let Err(err) = state.load_declarative_plugins_from_pinned_dir(cfg_dir, pinned_dir) {
         let rb_errs = rollback(&written_defaults, true, target_old_raw_bytes.as_deref());
         return Err(if rb_errs.is_empty() {
             err
@@ -722,6 +723,7 @@ async fn post_create_plugin_profile(
 
     apply_plugin_yaml_writes_with_rollback(
         &state,
+        &cfg_dir,
         &pinned_dir,
         cleared_defaults,
         &target_filename,
@@ -831,6 +833,7 @@ async fn put_update_plugin_profile(
 
     apply_plugin_yaml_writes_with_rollback(
         &state,
+        &cfg_dir,
         &pinned_dir,
         cleared_defaults,
         &existing_file.filename,
@@ -905,10 +908,10 @@ async fn delete_plugin_profile(
         .remove_file(&target_file.filename)
         .map_err(ApiError::Internal)?;
     state.invalidate_plugin_env_cache(&plugin_id);
-    if let Err(err) = state.load_declarative_plugins_from_config_dir() {
+    if let Err(err) = state.load_declarative_plugins_from_pinned_dir(&cfg_dir, &pinned_dir) {
         let rb_res =
             pinned_dir.write_file_atomic_0600(&target_file.filename, &target_file.raw_bytes, false);
-        let reload_res = state.load_declarative_plugins_from_config_dir();
+        let reload_res = state.load_declarative_plugins_from_pinned_dir(&cfg_dir, &pinned_dir);
         let mut rb_errs = Vec::new();
         if let Err(e) = rb_res {
             rb_errs.push(format!("restore `{}`: {e}", target_file.filename));
