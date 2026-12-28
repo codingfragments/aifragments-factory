@@ -3,6 +3,7 @@ import {
 	buildRunTaskDag,
 	computeNodeNeighborhood,
 	computeViewportForBounds,
+	CONTROLLER_RECOVER_STAGE_ID,
 	hasActivePrSensorPlugin,
 	isRunWaitingWithoutPrSensor,
 	navigateDagNode,
@@ -345,11 +346,24 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(buildRunTaskDag(snapshot, 'nonexistent-run')).toBeNull();
 	});
 
-	it('marks active harnesses, concurrent Changes, Rex handles, and factory-controller nodes (Phase D5 fb-f955bc6a)', () => {
+	it('marks active harnesses, concurrent Changes, Rex handles, canonical controller IDs & excludes non-harness/superseded agents (Phase D5 fb-f955bc6a)', () => {
 		const snapshot = createStaticDemoSnapshot();
 		const run = snapshot.runs.find((r) => r.id === 'run-atlas-stacked-v2')!;
-		const baseAtt = snapshot.stage_attempts.find((a) => a.run_id === run.id && a.change_id !== null)!;
-		// Add an actively running controller attempt and mark an existing Change attempt running with Rex handle
+		const activePlan = snapshot.plans.find((p) => p.run_id === run.id && p.status === 'active')!;
+		const supersededPlan = snapshot.plans.find(
+			(p) => p.run_id === run.id && p.status === 'superseded'
+		)!;
+		const activeChange = snapshot.changes.find(
+			(c) =>
+				c.plan_id === activePlan.id &&
+				snapshot.stage_attempts.some((a) => a.change_id === c.id && a.stage_kind === 'harness')
+		)!;
+		const supersededChange = snapshot.changes.find((c) => c.plan_id === supersededPlan.id)!;
+		const baseAtt = snapshot.stage_attempts.find(
+			(a) => a.run_id === run.id && a.change_id === activeChange.id && a.stage_kind === 'harness'
+		)!;
+
+		// 1. Live harness Change attempt with Rex handle
 		baseAtt.status = 'running';
 		baseAtt.harness_id = 'pi-plain';
 		baseAtt.mux_handle = {
@@ -360,20 +374,69 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 			window_id: 'win-1',
 			block_id: 'blk-live-1'
 		};
+		// 2. Controller detected strictly by canonical Rust stage ID (with custom/null persona)
 		snapshot.stage_attempts.push({
 			...baseAtt,
-			id: 'att-ctrl-live-1',
+			id: 'att-ctrl-stage-only',
 			change_id: null,
-			stage_id: '__factory_controller_recover__',
+			stage_id: CONTROLLER_RECOVER_STAGE_ID,
 			stage_label: 'Controller Recovery',
-			persona_id: 'factory-controller',
+			persona_id: 'custom-recoverer',
 			status: 'running',
 			started_at_ms: baseAtt.started_at_ms + 50_000,
 			ended_at_ms: null
 		});
+		// 3. Controller detected strictly by persona ID (with custom stage ID)
+		snapshot.stage_attempts.push({
+			...baseAtt,
+			id: 'att-ctrl-persona-only',
+			change_id: null,
+			stage_id: 'custom-recovery-stage',
+			stage_label: 'Custom Recovery',
+			persona_id: 'factory-controller',
+			status: 'succeeded',
+			started_at_ms: baseAtt.started_at_ms + 51_000,
+			ended_at_ms: baseAtt.started_at_ms + 52_000
+		});
+		// 4. Non-harness (`wait` and `human`) stages MUST NOT inherit `run.harness_id`!
+		snapshot.stage_attempts.push({
+			...baseAtt,
+			id: 'att-wait-no-harness',
+			change_id: activeChange.id,
+			stage_id: 'pr_review_wait',
+			stage_kind: 'wait',
+			stage_label: 'PR Review Wait',
+			persona_id: null,
+			harness_id: null,
+			mux_handle: null,
+			status: 'waiting_for_external',
+			started_at_ms: baseAtt.started_at_ms + 53_000,
+			ended_at_ms: null
+		});
+		// 5. Running attempt under a SUPERSEDED plan/change MUST NOT count toward `activeAgentCount`!
+		snapshot.stage_attempts.push({
+			...baseAtt,
+			id: 'att-superseded-running',
+			change_id: supersededChange.id,
+			status: 'running',
+			started_at_ms: baseAtt.started_at_ms + 100,
+			ended_at_ms: null
+		});
 
 		const dag = buildRunTaskDag(snapshot, run.id)!;
-		expect(dag.stats.activeAgentCount).toBeGreaterThanOrEqual(2);
+		const visibleLiveNodes = dag.nodes.filter(
+			(n) => n.kind === 'attempt' && n.isActivelyExecuting
+		);
+		expect(dag.stats.activeAgentCount).toBe(visibleLiveNodes.length);
+		expect(dag.nodes.find((n) => n.id === 'att:att-superseded-running')?.isActivelyExecuting).toBe(
+			false
+		);
+
+		// Even when activeChange's lane is collapsed, its non-superseded running attempt STILL counts!
+		const collapsedDag = buildRunTaskDag(snapshot, run.id, {
+			collapsedChangeIds: new Set([activeChange.id])
+		})!;
+		expect(collapsedDag.stats.activeAgentCount).toBe(dag.stats.activeAgentCount);
 
 		const liveNode = dag.nodes.find((n) => n.id === `att:${baseAtt.id}`)!;
 		expect(liveNode.isLive).toBe(true);
@@ -386,10 +449,9 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(changeNode.isLive).toBe(true);
 		expect(changeNode.isActivelyExecuting).toBe(true);
 
-		const ctrlNode = dag.nodes.find((n) => n.id === 'att:att-ctrl-live-1')!;
-		expect(ctrlNode.isController).toBe(true);
-		expect(ctrlNode.isActivelyExecuting).toBe(true);
-		expect(ctrlNode.activePersonaId).toBe('factory-controller');
+		expect(dag.nodes.find((n) => n.id === 'att:att-ctrl-stage-only')?.isController).toBe(true);
+		expect(dag.nodes.find((n) => n.id === 'att:att-ctrl-persona-only')?.isController).toBe(true);
+		expect(dag.nodes.find((n) => n.id === 'att:att-wait-no-harness')?.activeHarnessId).toBeNull();
 	});
 
 	it('computes 1-step / 2-step / full neighborhoods, centered viewport bounds, and keyboard cursor navigation (Phase D5 fb-e7666c2e)', () => {
@@ -425,19 +487,62 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 		expect(navigateDagNode(dag, downId!, 'up')).not.toBeNull();
 	});
 
-	it('detects waiting_for_external runs missing an active PR sensor plugin (Phase D5)', () => {
+	it('detects waiting_for_external runs, waiting Changes, and pending ExternalWaits missing an active PR sensor plugin (Phase D5)', () => {
 		const snapshot = createStaticDemoSnapshot();
-		const run = snapshot.runs[0]!;
-		run.status = 'waiting_for_external';
+		const run = snapshot.runs.find((r) => r.id === 'run-atlas-stacked-v2')!;
+		// Start from a clean non-waiting baseline
+		run.status = 'running';
+		for (const c of snapshot.changes) {
+			if (c.run_id === run.id) c.status = 'running';
+		}
+		for (const w of snapshot.external_waits) {
+			if (w.run_id === run.id) w.status = 'resolved';
+		}
+		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(false);
 
-		// No pr.poll plugin in demo plugins -> warning MUST be active
+		// 1. Run-level `waiting_for_external` triggers warning
+		expect(isRunWaitingWithoutPrSensor(snapshot, { ...run, status: 'waiting_for_external' })).toBe(
+			true
+		);
+
+		// 2. Waiting Change independently triggers warning even while Run status is 'running'
+		const ch = snapshot.changes.find((c) => c.run_id === run.id)!;
+		ch.status = 'waiting_for_external';
+		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(true);
+		ch.status = 'running';
+
+		// 3. Pending ExternalWait independently triggers warning even while Run status is 'running'
+		snapshot.external_waits.push({
+			id: 'wait-test-1',
+			run_id: run.id,
+			attempt_id: 'att-any',
+			plugin_id: 'github',
+			status: 'pending',
+			sensor_config_json: '{}',
+			created_at_ms: 1,
+			resolved_at_ms: null,
+			consumed_at_ms: null
+		});
+		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(true);
+
+		// 4. Terminal runs NEVER trigger the warning even with pending waits & no plugin
+		expect(isRunWaitingWithoutPrSensor(snapshot, { ...run, status: 'completed' })).toBe(false);
+		expect(isRunWaitingWithoutPrSensor(snapshot, { ...run, status: 'cancelled' })).toBe(false);
+
+		// 5. Inactive/errored pr.poll plugin STILL triggers the warning
+		snapshot.plugins.push({
+			id: 'github-errored',
+			name: 'External PR Sensor (github)',
+			version: 'json-rpc-2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge'],
+			status: 'degraded',
+			message: 'failed'
+		});
 		expect(hasActivePrSensorPlugin(snapshot)).toBe(false);
 		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(true);
 
-		// Terminal runs NEVER trigger the warning even without a plugin
-		expect(isRunWaitingWithoutPrSensor(snapshot, { ...run, status: 'completed' })).toBe(false);
-
-		// Adding an active pr.poll plugin clears the warning immediately
+		// 6. Active pr.poll plugin clears the warning immediately
 		snapshot.plugins.push({
 			id: 'github',
 			name: 'External PR Sensor (github)',

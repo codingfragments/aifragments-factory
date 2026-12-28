@@ -831,7 +831,7 @@
 					>
 						Initial Prompt &amp; Context
 					</button>
-					{#if selectedSessionAttempt?.mux_handle}
+					{#if selectedSessionAttempt?.mux_handle && missionStore.canMutate}
 						<button
 							type="button"
 							onclick={() => void missionStore.focusRex(selectedSessionAttempt!.id)}
@@ -2357,7 +2357,7 @@
 				{/if}
 				<SessionChatViewer
 					attempt={selectedSessionAttempt}
-					active={sessionTab === 'transcript'}
+					active={sessionTab === 'transcript' && !dagMindmapOpen}
 					baseInitialPrompt={requirement
 						? {
 								title: requirement.title,

@@ -71,9 +71,9 @@
 
 	const dag = $derived(
 		buildRunTaskDag(snapshot, runId, {
-			showSupersededPlans,
-			collapsedPlanIds: collapsedPlansSet,
-			collapsedChangeIds: collapsedChangesSet
+			showSupersededPlans: canvasOnly ? true : showSupersededPlans,
+			collapsedPlanIds: canvasOnly ? new Set<string>() : collapsedPlansSet,
+			collapsedChangeIds: canvasOnly ? new Set<string>() : collapsedChangesSet
 		})
 	);
 
@@ -334,7 +334,7 @@
 							<span
 								class="inline-flex items-center gap-1.5 rounded bg-ctp-blue/20 border border-ctp-blue/50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ctp-blue"
 							>
-								<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue animate-pulse"></span>
+								<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue motion-safe:animate-pulse"></span>
 								{dag.stats.activeAgentCount} active agent{dag.stats.activeAgentCount === 1 ? '' : 's'}
 							</span>
 						{/if}
@@ -512,9 +512,10 @@
 					</marker>
 				{/snippet}
 
-				<!-- Swimlane bands with inline Collapse/Expand controls & clipped header text (Phase D3 #5) -->
+				<!-- Swimlane bands with inline Collapse/Expand controls (disabled in canvasOnly Mindmap so coordinates stay 1:1!) -->
 				{#each dag.lanes as lane, laneIdx (lane.id)}
-					{@const titleX = lane.collapsible ? (lane.collapsed ? 160 : 108) : 22}
+					{@const laneCanToggle = Boolean(lane.collapsible && !canvasOnly)}
+					{@const titleX = laneCanToggle ? (lane.collapsed ? 160 : 108) : 22}
 					{@const hasSubtitle = Boolean(lane.subtitle?.trim())}
 					{@const subtitleReserve = hasSubtitle ? Math.min(240, Math.max(120, dag.width * 0.32)) : 0}
 					{@const titleMaxW = Math.max(80, dag.width - titleX - subtitleReserve - 32)}
@@ -546,7 +547,7 @@
 							stroke="var(--ctp-surface0)"
 							stroke-width="1"
 						/>
-						{#if lane.collapsible}
+						{#if laneCanToggle}
 							{@const noun = lane.entityKind === 'plan' ? 'changes' : 'attempts'}
 							{@const toggleLabel = lane.collapsed
 								? `▸ Expand ${lane.childCount ?? ''} ${noun}`
@@ -945,7 +946,7 @@
 								</button>
 							{/if}
 						{/if}
-						{#if selectedNode.attempt?.mux_handle && missionStore.canMutate}
+						{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canMutate}
 							<button
 								type="button"
 								onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}

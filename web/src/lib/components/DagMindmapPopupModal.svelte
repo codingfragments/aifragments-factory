@@ -22,7 +22,7 @@
 		snapshot: FactorySnapshot;
 		runId: string;
 		initialFocusNodeId?: string | null;
-		/** True while a child modal (Terminal / Markdown / YAML) sits above this popup. */
+		/** True while a parent-owned child modal (Terminal / Briefing / YAML) sits above this popup. */
 		nestedModalOpen?: boolean;
 		onClose: () => void;
 		onSelectAttempt?: (attemptId: string) => void;
@@ -42,9 +42,13 @@
 		onInspectStructured
 	}: Props = $props();
 
+	const DETAIL_TABS = ['session', 'artifacts', 'gates'] as const;
+	type DetailTab = (typeof DETAIL_TABS)[number];
+
+	let dialogEl: HTMLDialogElement | undefined = $state();
 	let zoomPreset = $state<DagZoomPreset>('1-step');
 	let selectedNodeId = $state<string | null>(null);
-	let detailTab = $state<'session' | 'artifacts' | 'gates'>('session');
+	let detailTab = $state<DetailTab>('session');
 	let activeArtifactId = $state<string | null>(null);
 
 	const run = $derived(snapshot.runs.find((r) => r.id === runId) ?? null);
@@ -53,6 +57,18 @@
 	);
 	const dag = $derived(open ? buildRunTaskDag(snapshot, runId, { showSupersededPlans: true }) : null);
 	const missingPrSensor = $derived(isRunWaitingWithoutPrSensor(snapshot, run));
+
+	// Native `<dialog>` top-layer lifecycle: guarantees focus containment, inert background,
+	// automatic focus restoration on close, and 1-layer-at-a-time Escape with nested dialogs!
+	$effect(() => {
+		const el = dialogEl;
+		if (!el) return;
+		if (open && dag && !el.open) {
+			el.showModal();
+		} else if ((!open || !dag) && el.open) {
+			el.close();
+		}
+	});
 
 	// Initialize selection once per open / runId change without clobbering user selection on SSE ticks!
 	let initializedForOpenKey = $state<string | null>(null);
@@ -129,21 +145,65 @@
 		}
 	}
 
-	function handleWindowKeydown(e: KeyboardEvent) {
-		if (!open || nestedModalOpen) return;
-		// Do not intercept typing inside inputs/textareas/selects
-		const target = e.target as HTMLElement | null;
-		const tag = target?.tagName?.toLowerCase();
-		if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
-			return;
-		}
+	function hasNestedOpenDialog(): boolean {
+		if (nestedModalOpen) return true;
+		if (typeof document === 'undefined' || !dialogEl) return false;
+		// Check both descendant nested `<dialog open>` (e.g. MarkdownView's internal MarkdownPopupModal)
+		// AND sibling top-layer dialogs opened after this dialog!
+		const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+		return openDialogs.some((d) => d !== dialogEl);
+	}
 
-		if (e.key === 'Escape') {
-			e.preventDefault();
+	function handleDialogCancel(e: Event) {
+		e.preventDefault();
+		if (hasNestedOpenDialog()) return;
+		onClose();
+	}
+
+	function handleBackdropClick(e: MouseEvent) {
+		if (e.target === dialogEl && !hasNestedOpenDialog()) {
 			onClose();
+		}
+	}
+
+	function handleTablistKeydown(e: KeyboardEvent) {
+		if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
 			return;
 		}
-		if (!dag || !selectedNode) return;
+		e.preventDefault();
+		e.stopPropagation();
+		const idx = DETAIL_TABS.indexOf(detailTab);
+		let nextIdx = idx;
+		if (e.key === 'ArrowRight') nextIdx = (idx + 1) % DETAIL_TABS.length;
+		else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + DETAIL_TABS.length) % DETAIL_TABS.length;
+		else if (e.key === 'Home') nextIdx = 0;
+		else if (e.key === 'End') nextIdx = DETAIL_TABS.length - 1;
+		detailTab = DETAIL_TABS[nextIdx];
+		const tablist = e.currentTarget as HTMLElement | null;
+		const nextBtn = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx];
+		nextBtn?.focus();
+	}
+
+	function handleDialogKeydown(e: KeyboardEvent) {
+		if (!open || !dag || !selectedNode) return;
+		// Never swallow browser/OS modified shortcuts (Cmd/Ctrl+F, Alt+Left, etc.)!
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
+		// Ignore events originating from a nested `<dialog open>` (e.g. Markdown/YAML/Terminal popup)
+		const target = e.target as HTMLElement | null;
+		if (target?.closest('dialog') !== dialogEl || hasNestedOpenDialog()) {
+			return;
+		}
+		// Never intercept typing inside inputs/textareas/selects or ARIA tablists
+		const tag = target?.tagName?.toLowerCase();
+		if (
+			tag === 'input' ||
+			tag === 'textarea' ||
+			tag === 'select' ||
+			target?.isContentEditable ||
+			target?.closest('[role="tablist"]')
+		) {
+			return;
+		}
 
 		if (e.key === 'ArrowLeft') {
 			e.preventDefault();
@@ -212,26 +272,17 @@
 	);
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
-
-{#if open && dag}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center bg-ctp-crust/82 backdrop-blur-xs p-3 sm:p-5"
-		role="dialog"
-		aria-modal="true"
-		aria-label="40/60 Auto-Zooming DAG Mindmap for {requirement?.title ?? runId}"
-	>
-		<!-- Backdrop click closes modal -->
-		<button
-			type="button"
-			aria-label="Close DAG Mindmap modal"
-			onclick={onClose}
-			class="fixed inset-0 cursor-default"
-		></button>
-
-		<div
-			class="relative z-10 flex flex-col w-full max-w-[1620px] h-[90vh] rounded-xl border border-ctp-surface1 bg-ctp-base shadow-2xl overflow-hidden"
-		>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<dialog
+	bind:this={dialogEl}
+	aria-label="40/60 Auto-Zooming DAG Mindmap for {requirement?.title ?? runId}"
+	oncancel={handleDialogCancel}
+	onclick={handleBackdropClick}
+	onkeydown={handleDialogKeydown}
+	class="m-auto w-[96vw] max-w-[1620px] h-[90vh] rounded-xl border border-ctp-surface1 bg-ctp-base text-ctp-text p-0 shadow-2xl backdrop:bg-ctp-crust/82 backdrop:backdrop-blur-xs overflow-hidden"
+>
+	{#if open && dag}
+		<div class="flex flex-col w-full h-full overflow-hidden">
 			<!-- Modal Header: Title, Active Agent Jump Chips, Zoom Presets (1-step / 2-step / Full), Close -->
 			<header
 				class="shrink-0 px-4 py-3 border-b border-ctp-surface0 bg-ctp-mantle flex flex-wrap items-center justify-between gap-3"
@@ -250,7 +301,7 @@
 							<span
 								class="inline-flex items-center gap-1.5 rounded border border-ctp-blue/45 bg-ctp-blue/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ctp-blue"
 							>
-								<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue animate-pulse"></span>
+								<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue motion-safe:animate-pulse"></span>
 								{activeAgentNodes.length} live
 							</span>
 						{/if}
@@ -274,7 +325,7 @@
 										: 'border-ctp-blue/40 bg-ctp-blue/10 text-ctp-blue hover:bg-ctp-blue/18'}"
 									title="Focus active {liveNode.activePersonaId ?? 'agent'} ({liveNode.activeHarnessId ?? ''})"
 								>
-									<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue animate-pulse"></span>
+									<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue motion-safe:animate-pulse"></span>
 									<span>{liveNode.label}</span>
 									{#if liveNode.change}
 										<span class="text-ctp-subtext0">({liveNode.change.slug})</span>
@@ -319,7 +370,9 @@
 			</header>
 
 			<!-- Exact 40% / 60% Split Body -->
-			<div class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[2fr_3fr] divide-y lg:divide-y-0 lg:divide-x divide-ctp-surface0">
+			<div
+				class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[2fr_3fr] divide-y lg:divide-y-0 lg:divide-x divide-ctp-surface0"
+			>
 				<!-- Left 40%: Auto-Zooming Interactive DAG -->
 				<div class="min-h-0 flex flex-col p-3 bg-ctp-mantle/65 overflow-hidden">
 					<TaskHistoryDag
@@ -333,7 +386,6 @@
 						focusBounds={neighborhood?.bounds ?? null}
 						{focusKey}
 						onSelectNode={handleSelectNode}
-						{onSelectAttempt}
 					/>
 				</div>
 
@@ -398,7 +450,7 @@
 										</button>
 									{/if}
 								{/if}
-								{#if selectedNode.attempt?.mux_handle && missionStore.canMutate}
+								{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canMutate}
 									<button
 										type="button"
 										onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}
@@ -419,16 +471,19 @@
 
 						<!-- Node Kind Specific Inspectors -->
 						{#if selectedNode.kind === 'attempt' && selectedNode.attempt}
-							<!-- Sub-tabs: Session Chat / Artifacts / Gates & Waits -->
+							<!-- Sub-tabs: Session Chat / Artifacts / Gates & Waits (with full ARIA tablist keyboard nav) -->
 							<div
 								class="inline-flex rounded-lg border border-ctp-surface1 bg-ctp-mantle p-0.5 text-xs"
 								role="tablist"
 								aria-label="Step inspector detail tabs"
+								tabindex="-1"
+								onkeydown={handleTablistKeydown}
 							>
 								<button
 									type="button"
 									role="tab"
 									aria-selected={detailTab === 'session'}
+									tabindex={detailTab === 'session' ? 0 : -1}
 									onclick={() => (detailTab = 'session')}
 									class="rounded-md px-3 py-1 font-medium transition cursor-pointer {detailTab === 'session'
 										? 'bg-ctp-lavender/20 text-ctp-lavender'
@@ -440,6 +495,7 @@
 									type="button"
 									role="tab"
 									aria-selected={detailTab === 'artifacts'}
+									tabindex={detailTab === 'artifacts' ? 0 : -1}
 									onclick={() => (detailTab = 'artifacts')}
 									class="rounded-md px-3 py-1 font-medium transition cursor-pointer {detailTab === 'artifacts'
 										? 'bg-ctp-lavender/20 text-ctp-lavender'
@@ -451,6 +507,7 @@
 									type="button"
 									role="tab"
 									aria-selected={detailTab === 'gates'}
+									tabindex={detailTab === 'gates' ? 0 : -1}
 									onclick={() => (detailTab = 'gates')}
 									class="rounded-md px-3 py-1 font-medium transition cursor-pointer {detailTab === 'gates'
 										? 'bg-ctp-lavender/20 text-ctp-lavender'
@@ -702,5 +759,5 @@
 				</div>
 			</div>
 		</div>
-	</div>
-{/if}
+	{/if}
+</dialog>

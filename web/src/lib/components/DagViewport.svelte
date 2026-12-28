@@ -60,7 +60,12 @@
 	let panStartY = 0;
 	const activePointers = new Map<number, { x: number; y: number }>();
 	let lastPinchDist = 0;
-	let userAdjustedZoom = $state(false);
+	// Explicit viewport mode state machine (Phase D5 P1 #4):
+	// - 'auto-fit': initial full fit before any focus or manual interaction
+	// - 'focus': intentionally focused on `focusBounds` for the latest `focusKey`
+	// - 'explicit-fit': user clicked Fit — stays fitted on full DAG across SSE ticks until next `focusKey`
+	// - 'manual': user panned/zoomed — never snaps back on unchanged SSE geometry refreshes!
+	let viewportMode = $state<'auto-fit' | 'focus' | 'explicit-fit' | 'manual'>('auto-fit');
 
 	const MAX_FULL_CANVAS_HEIGHT = 580;
 
@@ -123,19 +128,19 @@
 	}
 
 	function resetZoom100() {
-		userAdjustedZoom = true;
+		viewportMode = 'manual';
 		zoom = 1;
 		panX = 12;
 		panY = 8;
 	}
 
 	function handleFitClick() {
-		userAdjustedZoom = false;
+		viewportMode = 'explicit-fit';
 		fitToViewport();
 	}
 
 	function stepZoom(delta: number) {
-		userAdjustedZoom = true;
+		viewportMode = 'manual';
 		const cx = viewportWidth > 0 ? viewportWidth / 2 : contentWidth / 2;
 		const cy = viewportHeight > 0 ? viewportHeight / 2 : contentHeight / 2;
 		const next = zoomAroundPoint(
@@ -163,7 +168,7 @@
 		const py = e.clientY - rect.top;
 		const factor = Math.exp(-e.deltaY * 0.0045);
 		const next = zoomAroundPoint(zoom, zoom * factor, panX, panY, px, py, effectiveMinZoom);
-		userAdjustedZoom = true;
+		viewportMode = 'manual';
 		zoom = next.scale;
 		panX = next.panX;
 		panY = next.panY;
@@ -212,7 +217,7 @@
 					midY,
 					effectiveMinZoom
 				);
-				userAdjustedZoom = true;
+				viewportMode = 'manual';
 				zoom = next.scale;
 				panX = next.panX;
 				panY = next.panY;
@@ -222,7 +227,7 @@
 		}
 
 		if (isPanning && e.pointerId === panPointerId) {
-			userAdjustedZoom = true;
+			viewportMode = 'manual';
 			panX = panOriginX + (e.clientX - panStartX);
 			panY = panOriginY + (e.clientY - panStartY);
 		}
@@ -250,13 +255,22 @@
 		}
 	}
 
+	// Reset viewport mode only when `resetKey` (e.g. runId / workflowId) changes
+	let lastResetKey = $state('');
+	let lastAppliedFocusKey = $state('');
+	let lastGeomKey = $state('');
+
 	$effect(() => {
-		const _rk = resetKey;
-		userAdjustedZoom = false;
+		const rk = resetKey;
+		if (rk === lastResetKey) return;
+		lastResetKey = rk;
+		lastAppliedFocusKey = '';
+		viewportMode = untrack(() => (focusBounds ? 'focus' : 'auto-fit'));
 		untrack(() => {
-			if (viewportWidth > 0) {
+			if (viewportWidth > 0 && (!fillHeight || viewportHeight > 0)) {
 				if (focusBounds) {
 					applyFocusBounds(focusBounds, viewportWidth, viewportHeight);
+					if (focusKey) lastAppliedFocusKey = focusKey;
 				} else {
 					fitToViewport(viewportWidth, viewportHeight);
 				}
@@ -264,43 +278,48 @@
 		});
 	});
 
-	// Re-focus smoothly whenever `focusKey` changes (e.g. selecting a new node or zoom preset in Mindmap)
-	let lastAppliedFocusKey = $state('');
+	// Apply smooth programmatic focus strictly on intentional `focusKey` changes (NOT object identity!)
 	$effect(() => {
 		const fk = focusKey;
-		const fb = focusBounds;
 		const vw = viewportWidth;
 		const vh = viewportHeight;
-		if (!fb || !fk || vw <= 0 || (fillHeight && vh <= 0)) return;
+		if (!fk || vw <= 0 || (fillHeight && vh <= 0)) return;
 		if (fk !== lastAppliedFocusKey) {
+			const fb = untrack(() => focusBounds);
+			if (!fb) return;
 			lastAppliedFocusKey = fk;
-			userAdjustedZoom = false;
+			viewportMode = 'focus';
 			untrack(() => applyFocusBounds(fb, vw, vh));
 		}
 	});
 
+	// React strictly to PRIMITIVE layout / viewport-size changes so unchanged SSE ticks NEVER
+	// snap back a manually panned/zoomed viewport or undo an explicit Fit click!
 	$effect(() => {
 		const w = contentWidth;
 		const h = contentHeight;
 		const vw = viewportWidth;
 		const vh = viewportHeight;
-		const fb = focusBounds;
-		if (vw <= 0) return;
-		if (!userAdjustedZoom) {
-			untrack(() => {
-				if (fb) {
-					applyFocusBounds(fb, vw, vh);
+		if (vw <= 0 || (fillHeight && vh <= 0)) return;
+		const geomKey = `${w}:${h}:${vw}:${vh}`;
+		if (geomKey === lastGeomKey) return;
+		lastGeomKey = geomKey;
+		untrack(() => {
+			if (viewportMode === 'manual') {
+				const hBudget = compact || fillHeight ? vh : MAX_FULL_CANVAS_HEIGHT;
+				const clamped = clampPanToViewport(panX, panY, w, h, zoom, vw, hBudget);
+				panX = clamped.panX;
+				panY = clamped.panY;
+			} else if (viewportMode === 'explicit-fit' || viewportMode === 'auto-fit') {
+				fitToViewport(vw, vh);
+			} else if (viewportMode === 'focus') {
+				if (focusBounds) {
+					applyFocusBounds(focusBounds, vw, vh);
 				} else {
 					fitToViewport(vw, vh);
 				}
-			});
-		} else {
-			untrack(() => {
-				const clamped = clampPanToViewport(panX, panY, w, h, zoom, vw, vh);
-				panX = clamped.panX;
-				panY = clamped.panY;
-			});
-		}
+			}
+		});
 	});
 
 	onMount(() => {
@@ -408,7 +427,7 @@
 			{/if}
 			<g
 				transform="translate({panX}, {panY}) scale({zoom})"
-				style={isPanning ? undefined : 'transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);'}
+				class={isPanning ? undefined : 'dag-viewport-smooth'}
 			>
 				{@render children()}
 			</g>
@@ -421,3 +440,15 @@
 		</div>
 	</div>
 </div>
+
+<style>
+	.dag-viewport-smooth {
+		transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.dag-viewport-smooth {
+			transition: none;
+		}
+	}
+</style>

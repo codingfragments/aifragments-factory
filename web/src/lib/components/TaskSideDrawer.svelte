@@ -308,7 +308,8 @@
 
 	function handleWindowKeydown(ev: KeyboardEvent) {
 		if (ev.key !== 'Escape' || !runId) return;
-		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal) consume Escape first!
+		if (drawerMindmapOpen) return;
+		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal, DagMindmapPopupModal) consume Escape first!
 		if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
 			return;
 		}
@@ -684,7 +685,7 @@
 				>
 					DAG Mindmap ⤢
 				</button>
-				{#if focusableAttempt?.mux_handle}
+				{#if focusableAttempt?.mux_handle && missionStore.canMutate}
 					<button
 						type="button"
 						onclick={() => void missionStore.focusRex(focusableAttempt.id)}

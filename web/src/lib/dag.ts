@@ -156,8 +156,8 @@ const PAD_LEFT = 28;
 const PAD_TOP = 24;
 const LANE_HEADER_OFFSET = 26;
 
-const CONTROLLER_RECOVER_STAGE_ID = '__factory_controller_recover__';
-const FACTORY_CONTROLLER_PERSONA_ID = 'factory-controller';
+export const CONTROLLER_RECOVER_STAGE_ID = 'factory-controller-recover';
+export const FACTORY_CONTROLLER_PERSONA_ID = 'factory-controller';
 
 function isLiveAttemptStatus(status: StageAttempt['status']): boolean {
 	return (
@@ -184,11 +184,15 @@ function attemptMarkerFields(att: StageAttempt, run: Run, superseded: boolean) {
 	const isLive = !superseded && isLiveAttemptStatus(att.status);
 	const isActivelyExecuting = !superseded && isActivelyExecutingStatus(att.status);
 	const isController = isControllerAttempt(att);
+	// Only harness stages execute on a coding harness — human gates and external waits must not
+	// inherit `run.harness_id` as a bogus harness chip!
+	const activeHarnessId =
+		att.stage_kind === 'harness' ? (att.harness_id ?? run.harness_id ?? null) : null;
 	return {
 		isLive,
 		isActivelyExecuting,
 		isController,
-		activeHarnessId: att.harness_id ?? run.harness_id ?? null,
+		activeHarnessId,
 		activePersonaId: att.persona_id ?? null,
 		hasRexHandle: Boolean(att.mux_handle)
 	};
@@ -648,7 +652,10 @@ export function buildRunTaskDag(
 				isLive: Boolean(chActiveAtt),
 				isActivelyExecuting: Boolean(chActiveAtt && isActivelyExecutingStatus(chActiveAtt.status)),
 				isController: Boolean(chActiveAtt && isControllerAttempt(chActiveAtt)),
-				activeHarnessId: chActiveAtt ? (chActiveAtt.harness_id ?? run.harness_id ?? null) : null,
+				activeHarnessId:
+					chActiveAtt && chActiveAtt.stage_kind === 'harness'
+						? (chActiveAtt.harness_id ?? run.harness_id ?? null)
+						: null,
 				activePersonaId: chActiveAtt?.persona_id ?? null,
 				hasRexHandle: Boolean(chActiveAtt?.mux_handle),
 				change: ch,
@@ -805,7 +812,21 @@ export function buildRunTaskDag(
 
 	const maxX = nodes.reduce((acc, n) => Math.max(acc, n.x + n.width), 640) + PAD_LEFT;
 	const totalHeight = Math.max(220, nextLaneY + PAD_TOP);
-	const activeAgentCount = allAttempts.filter((a) => isActivelyExecutingStatus(a.status)).length;
+	// Unified active-agent eligibility rule: count actively executing attempts whose owning Plan
+	// and Change are NOT superseded (including collapsed non-superseded Change lanes!).
+	const planStatusById = new Map(allPlans.map((p) => [p.id, p.status]));
+	const changeById = new Map(allChanges.map((c) => [c.id, c]));
+	const activeAgentCount = allAttempts.filter((a) => {
+		if (!isActivelyExecutingStatus(a.status)) return false;
+		if (a.change_id) {
+			const ch = changeById.get(a.change_id);
+			if (ch) {
+				if (ch.status === 'superseded') return false;
+				if (planStatusById.get(ch.plan_id) === 'superseded') return false;
+			}
+		}
+		return true;
+	}).length;
 
 	return {
 		runId: run.id,
