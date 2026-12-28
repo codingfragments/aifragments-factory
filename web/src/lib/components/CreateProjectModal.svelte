@@ -331,6 +331,9 @@
 <dialog
 	bind:this={dialogEl}
 	oncancel={handleCancel}
+	onclose={() => {
+		if (open) onClose();
+	}}
 	onclick={handleBackdropClick}
 	aria-label="Register New Project"
 	class="m-auto w-[95vw] max-w-3xl max-h-[90vh] rounded-xl border border-ctp-surface1 bg-ctp-mantle p-0 text-xs text-ctp-text shadow-2xl backdrop:bg-ctp-crust/80 backdrop:backdrop-blur-xs overflow-hidden"

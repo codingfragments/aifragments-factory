@@ -56,6 +56,7 @@
 	} from '$lib/hub';
 	import { missionStore } from '$lib/store.svelte';
 
+	let newProjectTrigger = $state(0);
 	let nodeTestModalOpen = $state(false);
 	let nodeTestModalNodeId = $state<string | null>(null);
 
@@ -746,7 +747,16 @@
 				Personas, Workflow v2 Playbooks, Skills &amp; MCP Declarations, 6-Dimension Memory &amp; Awareness Feed, Worker Nodes &amp; Plugins, and Run Telemetry.
 			</p>
 		</div>
-		{#if activeTab === 'personas'}
+		{#if activeTab === 'projects' && !missionStore.staticMode}
+			<button
+				type="button"
+				disabled={!missionStore.connected}
+				onclick={() => (newProjectTrigger += 1)}
+				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text transition disabled:opacity-50 cursor-pointer"
+			>
+				+ New Project
+			</button>
+		{:else if activeTab === 'personas'}
 			<button
 				type="button"
 				disabled={!missionStore.canMutate}
@@ -812,6 +822,7 @@
 	<!-- PILLAR 0: PROJECTS & REPOSITORY SETTINGS -->
 	{#if activeTab === 'projects'}
 		<ProjectSettingsPanel
+			createTrigger={newProjectTrigger}
 			initialProjectId={page.url.searchParams.get('project')}
 			onSelectProject={(projectId) => {
 				const url = new URL(page.url);
