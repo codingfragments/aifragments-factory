@@ -15,9 +15,9 @@
 | **Phase 0 (Smoke Gate)** | `todoapp` ([tutorial-project.md](../tutorial-project.md)) | Verify fresh config dir, D6 `!command` GitHub auth, `rex` + `pi` harness launch, PR polling, review loop, and Story 1→2 memory reuse on a zero-stakes repo | Story 1 merges cleanly (and optionally Story 2 obeys your Project Memory canary rule). **Stop here — do not polish `todoapp` further.** |
 | **Phase 1 (Canary PR)** | `aifragments-factory` | Prove the factory survives full Rust (`fmt`/`clippy`/`test`) + Svelte (`check`/`test`/`build`) + PR review on a real 208k-LoC repo | **`COD-36`** merges cleanly as 1 PR on `bugfix-fast-v2` |
 | **Phase 2 (Linear Bridge)** | `aifragments-factory` | Bridge Linear's parent Story ↔ sub-issue hierarchy so importing `COD-18` brings `COD-30..32` automatically | Linear plugin PR (`parent` + `subIssues` inline + optional `tracker.sync_status`) merges cleanly |
-| **Phase 3 (Multi-Change Story)** | `aifragments-factory` | First true end-to-end multi-Change stacked Story run | **`COD-18`** (`COD-30`, `COD-31`, `COD-32`) plans, stacks, verifies, and merges via `feature-sdlc-v2` |
+| **Phase 3 (Parallel & Multi-Change)** | `aifragments-factory` | Prove the core factory value: parallel multi-Story coordination (`COD-34` + `COD-40` + `COD-42`, capped at 2 active stages) **and** a multi-Change stacked Story (`COD-18` → `COD-30..32`) | Parallel trio + stacked Story merge cleanly with less hands-on effort than running bare Pi panes |
 
-**Feature freeze rule during Phases 0–3:** Do **not** start RFC-007 (Companion Pi), Track 4 (SSH fleet), or Track 5 (multi-harness) until Phase 3 passes. Only fix friction that directly blocks this dogfooding loop.
+**Feature freeze rule during Phases 0–3:** Do **not** start RFC-007 (Companion Pi), Track 4 (SSH fleet), or Track 5 (multi-harness) until Phase 3 passes. Only fix friction that directly blocks this dogfooding loop (including wiring the hidden concurrency/setup properties audited in [Section 5](#5-unwired--hidden-setup-properties-audit-ui--api--cli-gaps)).
 
 ---
 
@@ -148,6 +148,21 @@ $FACTORY_BIN plugin test linear
 
 Open Mission Control at `http://127.0.0.1:4170` (or launch `$FACTORY_BIN tui`) and confirm **Hub → Plugins** shows `github-leika` (`pr_sensor`, default) and `linear` (`tracker`, default) with redacted env entries (never raw tokens).
 
+### 1.5 Cap Local Node Concurrency (`local.max_concurrent_stages = 2`)
+
+Before launching multiple Stories in parallel on a laptop, cap active harness stages on the `local` node to **`2`** (max `3`).
+
+- **Why:** `StageAdmissionController` (`crates/factory-engine/src/admission.rs`) enforces `nodes.max_concurrent_stages` across *all* concurrent Runs inside one SQLite `BEGIN IMMEDIATE` transaction, while 0-token waits (`pr_review_wait`, human gates) automatically release their slot (`count_external_waits_toward_cap: false`). Because each isolated Rust worktree builds its own `target/` directory (~3–5 GB), capping active builds at `2` keeps CPU/RAM sane while letting 3–5 Stories stay in flight simultaneously.
+- **Current gap (see [Section 5](#5-unwired--hidden-setup-properties-audit-ui--api--cli-gaps)):** `nodes.max_concurrent_stages` has **no Web UI, CLI, or HTTP endpoint yet** — it defaults to `NULL` (unbounded). Set it once in SQLite after `factoryd` boots (existing values are preserved across restarts and health probes by `state.rs`):
+
+```fish
+# Run after factoryd has started at least once so the `local` node row exists
+sqlite3 "$FACTORY_CONFIG_DIR/state.db" "UPDATE nodes SET max_concurrent_stages = 2 WHERE id = 'local';"
+
+# Verify (NULL = unbounded)
+sqlite3 "$FACTORY_CONFIG_DIR/state.db" "SELECT id, max_concurrent_stages FROM nodes;"
+```
+
 ---
 
 ## 2. Phase 0 — `todoapp` Smoke Gate (Timeboxed)
@@ -261,19 +276,68 @@ Before running a multi-Change parent Story like `COD-18`, close the single real 
 
 ---
 
-## 5. Honest Value Check (Go / No-Go After Run #3)
+### Run #4 (Core Value Test) — Parallel Multi-Story Coordination on One Node
 
-After `COD-36`, the Linear bridge PR, and `COD-18` land, grade the factory honestly on one question:
+For a single small task, bare Pi is hard to beat. **Parallel multi-Story coordination** is where the factory actually delivers leverage: 3–4 Stories in flight on one Swimlane Board — one awaiting a 10-second `plan_signoff`, two actively implementing/testing within `local.max_concurrent_stages = 2`, one parked at 0 tokens in `pr_review_wait` waiting on CI — without manual terminal/worktree/rebase juggling.
 
-> **Did running these 3 real slices through `aifragments-factory` save time and cognitive load compared to running 2–3 bare Pi panes yourself?**
+#### Single-node caveats to keep in mind
+- **Keep `local.max_concurrent_stages = 2` (max `3`):** Prevents parallel `cargo test` builds across worktrees from saturating laptop RAM/CPU.
+- **Pick disjoint Stories first:** `analyze_plan_concurrency` currently checks file overlap *within* one `plan.yaml`, **not** across two independent Runs on the same repo. Disjoint Stories avoid unnecessary rebase cycles; overlapping Stories exercise `conflict_resolve` + `merge_verify`.
+
+#### Three parallel test patterns (in order)
+
+1. **Best same-repo parallel trio (disjoint files, high value): `COD-34` + `COD-40` + `COD-42`**
+   - **`COD-34`** (*Requirement `depends_on` + cycle validation*) → `factory-domain/workspace.rs`, SQLite migration, Intake UI
+   - **`COD-40`** (*Feedback → GitHub Issue via `TrackerPlugin`*) → `factory-plugins`, `plugins/factory-plugin-github/`, Feedback drawer
+   - **`COD-42`** (*Agent Fleet View*) → read-only `/api/fleet`, Hub Fleet view, `factory-tui` *(clean up the stray `#31` link in Linear first)*
+   - Start all three simultaneously with `local.max_concurrent_stages = 2` and watch `StageAdmissionController` park/dispatch slots automatically as stages enter `pr_review_wait` or human gates.
+2. **Best zero-conflict multi-project parallel pair: `aifragments-factory` (`COD-36`) + `todoapp` (Story 1)**
+   - Zero shared Git repo, zero Cargo contention, and simultaneously tests multi-project Board filtering and D6 per-repo `match_repos` plugin binding.
+3. **Deliberate conflict/rebase stress test (after #1 succeeds): `COD-18` + `COD-51`**
+   - `COD-18` (Coordinator diagnostics/unblocking API) and `COD-51` (Session Insights analytics over SQLite) both touch `routes.rs` and `factory-store`, forcing the factory to prove live `conflict_resolve` → `merge_verify` recovery on real PRs.
+
+---
+
+## 5. Unwired & Hidden Setup Properties Audit (UI / API / CLI Gaps)
+
+An audit of `crates/factory-domain`, `crates/factory-daemon/src/routes.rs`, `crates/factory-cli`, and `web/src/` surfaced **six backend-supported or partially-modeled setup properties that are currently hidden or unwired in the UI/API/CLI**:
+
+| Setup Property | Backend Status | UI / API / CLI Today | Workaround Today |
+|---|---|---|---|
+| **`Node.max_concurrent_stages`** (`nodes` table) | **Fully enforced** by `StageAdmissionController::admit_or_park`; preserved across restarts | **UI: 0 · API: 0 · CLI: 0** *(only `/harnesses` and `/paths` routes exist)* | `sqlite3 "$FACTORY_CONFIG_DIR/state.db" "UPDATE nodes SET max_concurrent_stages = 2 WHERE id = 'local';"` |
+| **Workflow `change_loop` concurrency knobs:** `max_concurrent_changes`, `concurrency_policy` (`warn` \| `block_on_overlap`), `count_external_waits_toward_cap` | **Fully enforced** by `StageAdmissionController` + `analyze_plan_concurrency` | Read-only badges for the first two in Hub → Workflows; **`count_external_waits_toward_cap` is completely hidden (UI: 0 · API: 0 · CLI: 0)** | Hand-edit `<config_dir>/workflows/*.yaml` (or Plan delivery override YAML) |
+| **3-Layer MCP Allowlist — Global & Project layers** (`resolve_mcp_allowlist`) | Domain merge helper exists; Persona & HarnessType/Profile layers are wired | **No Global Factory or Project-level `mcp_allowlist` field/UI/API/CLI** — only Persona & Harness layers are editable | Configure MCP opt-ins on the Persona or Harness Profile in Hub |
+| **Central Skill/Extension Registry (`local_registry_root`)** | Noted as follow-up in `roadmap.md` | **UI: 0 · API: 0 · CLI: 0** (Hub audits Persona declarations only) | Keep skills/extensions in Persona declarations or project paths |
+| **Tracker Sync Defaults & Closure (`tracker.sync_status` + saved project filter config)** | `tracker.poll_issues` & `tracker.comment_pr_link` shipped | No `tracker.sync_status`; no saved per-project tracker filter config or scheduled poll toggle in Project Settings UI | Run `factory req sync ... --config-json '...'` manually; update Linear state manually until Run #2 adds `sync_status` |
+| **Cross-Story File-Overlap Guard** | `analyze_plan_concurrency` checks overlap *within* one `plan.yaml` only | No cross-Run overlap check across concurrent Stories on the same repo | Pick disjoint Stories for parallel runs (e.g. `COD-34` + `COD-40` + `COD-42`) |
+
+### Recommended Dogfooding Quick-Win Ticket: Wire Node & Workflow Concurrency Controls
+
+Before (or right alongside) Run #4, this is an ideal 1-PR `bugfix-fast-v2` self-hosting ticket to eliminate the SQLite workaround permanently:
+
+- **Title:** `Expose Node.max_concurrent_stages and Workflow concurrency controls in HTTP API, CLI & Hub UI`
+- **Scope:**
+  1. Add `PUT /api/nodes/{id}/concurrency` (validating `None | Some(n >= 1)`, returning updated `Node` + broadcasting SSE snapshot) and export request/response types via `ts-rs` from `crates/factory-domain`.
+  2. Add `factory node concurrency <id> --max <N|unlimited>` in `crates/factory-cli` (and display `max_concurrent_stages` in `factory node list`).
+  3. Add an inline **Max Concurrent Stages** numeric input (with "Unlimited" toggle and live active/cap indicator) on each Node card in **Hub → Nodes**.
+  4. Expose `max_concurrent_changes`, `concurrency_policy`, and `count_external_waits_toward_cap` in the Hub Workflow details / Run-start override drawer (or project workflow defaults) so operators never need to hand-edit YAML or SQLite to tune single-node parallelism.
+  5. Integration tests covering `PUT /api/nodes/{id}/concurrency`, invalid `0` rejection (`400`), persistence across restart, and `StageAdmissionController` live cap enforcement.
+
+---
+
+## 6. Honest Value Check (Go / No-Go After Phase 3)
+
+After `COD-36`, the Linear bridge PR, `COD-18`, and the parallel trio (`COD-34` + `COD-40` + `COD-42`) land, grade the factory honestly on one question:
+
+> **Did running these real single- and multi-Story slices through `aifragments-factory` save time and cognitive load compared to running 2–3 bare Pi panes yourself?**
 
 Track four numbers during Phases 0–3:
 1. **Unattended ratio:** How many stages ran start-to-green without manual `PausedForTakeover` rescue?
-2. **Review & rebase savings:** Did PR polling, review-comment remediation, and stacked restacking save real wall-clock attention?
+2. **Parallel & review savings:** Did overlapping 3–4 Stories (within `max_concurrent_stages = 2`), PR review-comment remediation, and stacked restacking save real wall-clock attention?
 3. **First-pass PR quality:** Did `test_review` + cross-model verification catch real bugs before you looked at the GitHub diff?
 4. **Top 3 friction points:** Captured directly via the in-app **Feedback** button during the runs.
 
-### Decision Matrix After Run #3
+### Decision Matrix After Phase 3
 
-- **If single-node local delivery is a clear net win:** Fix the top 3 recorded friction items, then greenlight the next big pillar (**RFC-007 Companion Pi** or **Track 4 SSH Fleet**, whichever hurts more in real daily use).
+- **If single-node local delivery (especially parallel Stories) is a clear net win:** Fix the top 3 recorded friction items, then greenlight the next big pillar (**RFC-007 Companion Pi** or **Track 4 SSH Fleet**, whichever hurts more in real daily use).
 - **If bare Pi still felt faster:** Keep big new pillars frozen and spend one focused sprint cutting ceremony, speeding up stage transitions, and hardening recovery on the single-node loop until it clearly beats bare Pi.
