@@ -1068,7 +1068,7 @@
 						>
 							{intervening === 'reingest_and_advance' ? 'Re-ingesting…' : 'Re-ingest Artifacts & Advance'}
 						</button>
-						{#if latestAttempt?.mux_handle}
+						{#if latestAttempt?.mux_handle && missionStore.canFocusRex}
 							<button
 								type="button"
 								onclick={() => void missionStore.focusRex(latestAttempt.id)}
