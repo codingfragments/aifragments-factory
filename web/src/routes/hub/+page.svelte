@@ -649,7 +649,7 @@
 	}
 
 	async function handleTestPlugin(pluginId: string) {
-		if (testingPluginIds.has(pluginId)) return;
+		if (testingPluginIds.has(pluginId) || deletingPluginId === pluginId) return;
 		const rev = (pluginTestRevisions[pluginId] ?? 0) + 1;
 		pluginTestRevisions = { ...pluginTestRevisions, [pluginId]: rev };
 		const next = new Set(testingPluginIds);
@@ -2072,7 +2072,7 @@
 										{#if missionStore.canFocusRex}
 											<button
 												type="button"
-												disabled={testingPluginIds.has(prof.id)}
+												disabled={testingPluginIds.has(prof.id) || deletingPluginId === prof.id}
 												onclick={() => void handleTestPlugin(prof.id)}
 												class="rounded-md border border-ctp-lavender/55 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-ctp-lavender cursor-pointer disabled:opacity-45"
 											>
@@ -2081,8 +2081,9 @@
 											{#if prof.source === 'config_dir'}
 												<button
 													type="button"
+													disabled={deletingPluginId === prof.id}
 													onclick={() => openEditPluginProfile(prof)}
-													class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10.5px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer"
+													class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10.5px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer disabled:opacity-45"
 												>
 													Edit
 												</button>

@@ -327,6 +327,49 @@ pub struct LoadedPluginFile {
 }
 
 /// Kernel-pinned handle to `<config_dir>/plugins/` retained across the ENTIRE inspection,
+#[cfg(unix)]
+fn clear_posix_errno() -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        unsafe {
+            *libc::__error() = 0;
+        }
+        true
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        true
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    {
+        unsafe {
+            *libc::__errno() = 0;
+        }
+        true
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        false
+    }
+}
+
 /// publication, deletion, and rollback lifecycle of a CRUD transaction (Phase D6 P1 #3 & #4)!
 pub struct PinnedPluginsDir {
     dir_path: PathBuf,
@@ -433,23 +476,20 @@ impl PinnedPluginsDir {
             let mut scan_err: Option<String> = None;
             loop {
                 // POSIX requires resetting errno to 0 before calling `readdir()` to distinguish
-                // clean EOF (`NULL` with errno == 0) from a directory read error (Phase D6 P2)!
-                #[cfg(target_os = "macos")]
-                unsafe {
-                    *libc::__error() = 0;
-                }
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    *libc::__errno_location() = 0;
-                }
+                // clean EOF (`NULL` with errno == 0) from a directory read error (Phase D6 P2).
+                // On any unlisted Unix target where errno wasn't reset, treat NULL as EOF rather
+                // than failing on stale errno.
+                let errno_cleared = clear_posix_errno();
                 let ent = unsafe { libc::readdir(dirp) };
                 if ent.is_null() {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error().unwrap_or(0) != 0 {
-                        scan_err = Some(format!(
-                            "readdir() failed on `{}`: {err}",
-                            self.dir_path.display()
-                        ));
+                    if errno_cleared {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error().unwrap_or(0) != 0 {
+                            scan_err = Some(format!(
+                                "readdir() failed on `{}`: {err}",
+                                self.dir_path.display()
+                            ));
+                        }
                     }
                     break;
                 }
