@@ -14343,6 +14343,7 @@ impl FactoryEngine {
                     "attempt_id": attempt.id,
                     "attempt_no": attempt.attempt_no,
                     "change_id": attempt.change_id,
+                    "allowed_transitions": allowed_transitions,
                 },
                 "plan": null,
                 "artifacts": [],
@@ -15911,63 +15912,68 @@ fn is_sensitive_worker_key(key: &str) -> bool {
     .any(|pat| kl.contains(pat))
 }
 
+fn contains_sensitive_token_shape(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let has_kv_secret = [
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "access_token=",
+        "auth_token=",
+        "private_key=",
+        "authorization:",
+        "bearer ",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat));
+    let has_token_prefix = [
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "npm_",
+        "pypi-",
+    ]
+    .iter()
+    .any(|pref| lower.contains(pref));
+    has_kv_secret || has_token_prefix
+}
+
 fn sanitize_worker_context_text(raw: &str) -> String {
-    // Scrub common credential/secret token shapes AND complete multiline PEM blocks before
-    // writing worker-visible `stage-context.json`!
+    // Scrub common credential/secret token shapes AND complete multiline PEM blocks (including
+    // inline PEM openers like `key="-----BEGIN ... PRIVATE KEY-----"`) before writing
+    // worker-visible `stage-context.json`!
     let mut out = String::with_capacity(raw.len());
     let mut in_pem_block = false;
     for line in raw.split_inclusive('\n') {
-        let trimmed = line.trim();
         let newline = if line.ends_with('\n') { "\n" } else { "" };
         if in_pem_block {
-            if trimmed.starts_with("-----END ") && trimmed.ends_with("-----") {
+            if line.contains("-----END ") && line.contains("-----") {
                 in_pem_block = false;
             }
             continue;
         }
-        if trimmed.starts_with("-----BEGIN ")
-            && (trimmed.contains("PRIVATE KEY") || trimmed.contains("SECRET"))
+        if line.contains("-----BEGIN ") && (line.contains("PRIVATE KEY") || line.contains("SECRET"))
         {
-            in_pem_block = true;
+            if !line.contains("-----END ") {
+                in_pem_block = true;
+            }
             out.push_str("[REDACTED_PEM_BLOCK]");
             out.push_str(newline);
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        let has_kv_secret = [
-            "api_key=",
-            "apikey=",
-            "secret=",
-            "password=",
-            "passwd=",
-            "access_token=",
-            "auth_token=",
-            "private_key=",
-            "authorization:",
-            "bearer ",
-        ]
-        .iter()
-        .any(|pat| lower.contains(pat));
-        let has_token_prefix = [
-            "ghp_",
-            "gho_",
-            "ghs_",
-            "ghu_",
-            "ghr_",
-            "github_pat_",
-            "glpat-",
-            "sk-ant-",
-            "sk-proj-",
-            "sk-",
-            "akia",
-            "xoxb-",
-            "xoxp-",
-            "npm_",
-            "pypi-",
-        ]
-        .iter()
-        .any(|pref| lower.contains(pref));
-        if has_kv_secret || has_token_prefix {
+        if contains_sensitive_token_shape(line) {
             out.push_str("[REDACTED_SENSITIVE_LINE]");
             out.push_str(newline);
         } else {
@@ -15978,14 +15984,15 @@ fn sanitize_worker_context_text(raw: &str) -> String {
 }
 
 fn sanitize_worker_https_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with("https://")
-        || trimmed.len() > 600
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    // Reject ANY whitespace or control characters BEFORE trimming!
+    if raw.is_empty()
+        || !raw.starts_with("https://")
+        || raw.len() > 600
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
     }
-    let after_scheme = &trimmed["https://".len()..];
+    let after_scheme = &raw["https://".len()..];
     let auth_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
@@ -16010,11 +16017,18 @@ fn sanitize_worker_https_url(raw: &str) -> Option<String> {
     if !path_only.is_empty() && !path_only.starts_with('/') {
         return None;
     }
+    // Screen preserved URL path against sensitive token shapes!
+    if contains_sensitive_token_shape(path_only) {
+        return None;
+    }
+    // Preserve ONLY benign anchor fragments (e.g. `#discussion_r123`, `#issuecomment-456`) with
+    // strictly `[A-Za-z0-9_-]` chars AND zero sensitive token prefixes!
     let safe_frag = frag_opt.filter(|f| {
         !f.is_empty()
             && f.len() <= 80
             && f.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && !contains_sensitive_token_shape(f)
     });
     match safe_frag {
         Some(f) => Some(format!("https://{authority}{path_only}#{f}")),

@@ -1790,16 +1790,19 @@ impl AppState {
                 }
                 if changed {
                     store.upsert_harness_profile(&existing_plain)?;
-                    if let Some(cfg_dir) = self.live_data_root()
-                        && let Ok((_, true)) = crate::config_dir::resolve_harness_file_path(
+                    if let Some(cfg_dir) = self.live_data_root() {
+                        let (_, exists) = crate::config_dir::resolve_harness_file_path(
                             &cfg_dir,
                             DEFAULT_HARNESS_ID,
                         )
-                    {
-                        let _ = crate::config_dir::write_harness_profile_yaml(
-                            &cfg_dir,
-                            &existing_plain,
-                        );
+                        .map_err(ApiError::Internal)?;
+                        if exists {
+                            crate::config_dir::write_harness_profile_yaml(
+                                &cfg_dir,
+                                &existing_plain,
+                            )
+                            .map_err(ApiError::Internal)?;
+                        }
                     }
                 }
             }

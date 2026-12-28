@@ -700,8 +700,27 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
         let cfg_dir = state.live_data_root().expect("live data root");
         config_dir::write_harness_profile_yaml(&cfg_dir, &legacy_plain).unwrap();
     }
-    // First restart + second restart must both stay upgraded!
+    // First restart MUST persist the upgraded profile back to `harnesses/pi-plain.yaml` on disk!
     state.ensure_live_defaults().unwrap();
+    {
+        let cfg_dir = state.live_data_root().expect("live data root");
+        let on_disk = config_dir::load_config_harnesses(&cfg_dir)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == DEFAULT_HARNESS_ID)
+            .expect("pi-plain.yaml must exist on disk");
+        assert!(on_disk.persona_models.contains_key("spec-analyst"));
+        assert_eq!(
+            on_disk.persona_models["careful-implementer"][0].thinking,
+            ThinkingLevel::Medium,
+            "upgraded careful-implementer chain must be persisted to pi-plain.yaml"
+        );
+        assert_eq!(
+            on_disk.persona_models["release-operator"][0].id, "gpt-6.3-astra",
+            "user-customized chain must stay preserved on disk"
+        );
+    }
+    // Second restart must keep both disk & SQLite upgraded!
     state.ensure_live_defaults().unwrap();
     {
         let store = state.store.lock().unwrap();
@@ -930,7 +949,8 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
             })
             .unwrap();
 
-        // Seed 205 unrelated PR events AFTER our run's PR event to verify run-scoped ledger query!
+        // Seed our PR comments (including inline PEM opener, sensitive URL path/fragment/whitespace)
+        // plus 205 newer unrelated PR events to verify run-scoped ledger + non-vacuous sanitization!
         store
             .record_external_event_if_new(&ExternalEventLedgerEntry {
                 id: "ev-ours".into(),
@@ -944,11 +964,74 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                     "change_id": ch_id,
                     "author": "bob ghp_AUTHOR_SECRET_LEAK",
                     "path": "src/lib.rs?password=PATH_SECRET_LEAK",
-                    "body": "Fix it\n-----BEGIN RSA PRIVATE KEY-----\nSENSITIVE_PEM_BODY_LINE_XYZ\n-----END RSA PRIVATE KEY-----\nAfter PEM",
+                    "body": "Fix it\nkey=\"-----BEGIN RSA PRIVATE KEY-----\nSENSITIVE_PEM_BODY_LINE_XYZ\n-----END RSA PRIVATE KEY-----\"\nAfter PEM",
                     "comment_url": "https://github.com/org/app/pull/42?token=QUERY_SECRET_999#discussion_r123"
                 })
                 .to_string(),
                 observed_at_ms: now + 1,
+                consumed_by_wait_id: None,
+            })
+            .unwrap();
+        store
+            .record_external_event_if_new(&ExternalEventLedgerEntry {
+                id: "ev-ours-urls".into(),
+                provider: "github".into(),
+                repo_id: repo_id.clone(),
+                pr_number: 42,
+                external_event_id: "our-comment-2".into(),
+                event_type: "review_comment".into(),
+                head_sha: None,
+                payload_json: serde_json::json!({
+                    "change_id": ch_id,
+                    "author": "alice",
+                    "path": "src/main.rs",
+                    "body": "Check anchor",
+                    "comment_url": "https://github.com/org/app/pull/42#ghp_FRAG_SECRET_TOKEN"
+                })
+                .to_string(),
+                observed_at_ms: now + 2,
+                consumed_by_wait_id: None,
+            })
+            .unwrap();
+        store
+            .record_external_event_if_new(&ExternalEventLedgerEntry {
+                id: "ev-ours-ws-url".into(),
+                provider: "github".into(),
+                repo_id: repo_id.clone(),
+                pr_number: 42,
+                external_event_id: "our-comment-3".into(),
+                event_type: "review_comment".into(),
+                head_sha: None,
+                payload_json: serde_json::json!({
+                    "change_id": ch_id,
+                    "author": "carol",
+                    "path": "src/ws.rs",
+                    "body": "Whitespace URL",
+                    "comment_url": " https://github.com/org/app/pull/42 "
+                })
+                .to_string(),
+                observed_at_ms: now + 3,
+                consumed_by_wait_id: None,
+            })
+            .unwrap();
+        store
+            .record_external_event_if_new(&ExternalEventLedgerEntry {
+                id: "ev-ours-path-url".into(),
+                provider: "github".into(),
+                repo_id: repo_id.clone(),
+                pr_number: 42,
+                external_event_id: "our-comment-4".into(),
+                event_type: "review_comment".into(),
+                head_sha: None,
+                payload_json: serde_json::json!({
+                    "change_id": ch_id,
+                    "author": "dave",
+                    "path": "src/path.rs",
+                    "body": "Path secret URL",
+                    "comment_url": "https://github.com/org/ghp_PATH_SECRET_TOKEN/pull/42"
+                })
+                .to_string(),
+                observed_at_ms: now + 4,
                 consumed_by_wait_id: None,
             })
             .unwrap();
@@ -1198,6 +1281,38 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         r.status = RunStatus::NeedsIntervention;
         r.intervention_reason = Some("simulated stall".into());
         store.upsert_run(&r).unwrap();
+        // Resolved gate with nested sensitive key inside allowlisted `answers` object!
+        store
+            .register_gate_request(&GateRecord {
+                id: "gate-reg-nested".into(),
+                run_id: run_id.clone(),
+                attempt_id: bt_att_id.clone(),
+                gate_type: GateType::StageApproval,
+                status: GateStatus::Pending,
+                request: GatePayload::StageApproval {
+                    stage_id: "test_review".into(),
+                    artifact_ids: vec![],
+                    memory_proposal_ids: vec![],
+                },
+                response: None,
+                created_at_ms: now + 1,
+                resolved_at_ms: None,
+            })
+            .unwrap();
+        store
+            .resolve_gate(
+                "gate-reg-nested",
+                &serde_json::json!({
+                    "transition": "approve",
+                    "note": "Looks good",
+                    "answers": {
+                        "safe_choice": "yes",
+                        "api_token": "NESTED_GATE_SECRET_LEAK"
+                    }
+                }),
+                now + 5,
+            )
+            .unwrap();
     }
     let ctrl_att = state
         .engine
@@ -1228,16 +1343,128 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         "controller stage-context.json and stage.env.json allowed_transitions must match"
     );
     let pr_comments = ctrl_ctx["feedback"]["pr_comments"].as_array().unwrap();
-    assert_eq!(pr_comments.len(), 1);
+    assert_eq!(pr_comments.len(), 4);
+    let by_body = |needle: &str| -> &serde_json::Value {
+        pr_comments
+            .iter()
+            .find(|c| c["body"].as_str().unwrap_or("").contains(needle))
+            .unwrap_or_else(|| panic!("expected PR comment containing `{needle}`: {pr_comments:?}"))
+    };
+    let c1 = by_body("After PEM");
+    assert_eq!(c1["author"], "[REDACTED_SENSITIVE_LINE]");
+    assert_eq!(c1["path"], "[REDACTED_SENSITIVE_LINE]");
     assert_eq!(
-        pr_comments[0]["comment_url"],
+        c1["comment_url"],
         "https://github.com/org/app/pull/42#discussion_r123"
     );
     assert!(
-        !serde_json::to_string(&pr_comments[0])
+        c1["body"]
+            .as_str()
             .unwrap()
-            .contains("SENSITIVE_PEM_BODY_LINE_XYZ")
+            .contains("[REDACTED_PEM_BLOCK]")
+            && !c1["body"]
+                .as_str()
+                .unwrap()
+                .contains("SENSITIVE_PEM_BODY_LINE_XYZ"),
+        "inline PEM block must be fully redacted: {c1:?}"
     );
+    // Sensitive `#ghp_...` fragment stripped, keeping clean base URL!
+    assert_eq!(
+        by_body("Check anchor")["comment_url"],
+        "https://github.com/org/app/pull/42"
+    );
+    // Raw whitespace URL rejected -> null!
+    assert!(by_body("Whitespace URL")["comment_url"].is_null());
+    // Token-shaped URL path rejected -> null!
+    assert!(by_body("Path secret URL")["comment_url"].is_null());
+    // Retained change PR URL has query stripped (non-vacuous check on retained `plan.changes[0].prs[0]`)!
+    assert_eq!(
+        ctrl_ctx["plan"]["changes"][0]["prs"][0]["pr_url"],
+        "https://github.com/org/app/pull/42"
+    );
+    // Retained gate decision preserves benign `answers.safe_choice` while dropping `answers.api_token`!
+    let gate_decs = ctrl_ctx["feedback"]["gate_decisions"].as_array().unwrap();
+    assert_eq!(gate_decs.len(), 1);
+    assert_eq!(gate_decs[0]["response"]["answers"]["safe_choice"], "yes");
+    assert!(
+        gate_decs[0]["response"]["answers"]
+            .get("api_token")
+            .is_none(),
+        "nested sensitive gate answer key must be dropped"
+    );
+    let ctrl_ctx_str = serde_json::to_string(&ctrl_ctx).unwrap();
+    for forbidden in [
+        "PARAM_SECRET_SHOULD_DROP",
+        "SENSITIVE_PEM_BODY_LINE_XYZ",
+        "QUERY_SECRET_999",
+        "PR_URL_QUERY_SECRET",
+        "ghp_AUTHOR_SECRET_LEAK",
+        "PATH_SECRET_LEAK",
+        "ghp_FRAG_SECRET_TOKEN",
+        "ghp_PATH_SECRET_TOKEN",
+        "NESTED_GATE_SECRET_LEAK",
+    ] {
+        assert!(
+            !ctrl_ctx_str.contains(forbidden),
+            "forbidden secret `{forbidden}` leaked into compact controller stage-context.json"
+        );
+    }
+
+    // P1: Exercise the FINAL minimal `<= 128 KiB` fallback directly (oversized `requirement.title`
+    // > 130 KiB) and verify `truncated: true` STILL preserves controller `allowed_transitions`!
+    {
+        let store = state.store.lock().unwrap();
+        let mut prev_ctrl = ctrl_att.clone();
+        prev_ctrl.status = StageAttemptStatus::NeedsIntervention;
+        prev_ctrl.ended_at_ms = Some(prev_ctrl.started_at_ms + 10);
+        store.upsert_stage_attempt(&prev_ctrl).unwrap();
+        store
+            .mark_attempt_process_exited_only(&prev_ctrl.id, prev_ctrl.started_at_ms + 10)
+            .unwrap();
+        let mut req = store
+            .list_requirements()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == req_id)
+            .unwrap();
+        req.title = "T".repeat(140_000);
+        store.upsert_requirement(&req).unwrap();
+    }
+    let ctrl_min_att = state
+        .engine
+        .spawn_controller_recovery_for_stuck_attempt(
+            &state.store,
+            &run_id,
+            &rem_att.id,
+            Some("minimal fallback"),
+            true,
+        )
+        .await
+        .expect("controller recovery minimal fallback spawn")
+        .expect("controller minimal attempt created");
+    let ctrl_min_dir = work_root.join("stages").join(&ctrl_min_att.id);
+    let ctrl_min_raw =
+        std::fs::read_to_string(ctrl_min_dir.join("inputs/stage-context.json")).unwrap();
+    assert!(ctrl_min_raw.len() <= 128 * 1024);
+    let ctrl_min_ctx: serde_json::Value = serde_json::from_str(&ctrl_min_raw).unwrap();
+    assert_eq!(ctrl_min_ctx["truncated"], true);
+    assert_eq!(
+        ctrl_min_ctx["run"]["allowed_transitions"],
+        serde_json::json!(["reingest", "retry_stage", "escalate"]),
+        "minimal fallback must preserve controller allowed_transitions parity"
+    );
+    // Restore short requirement title for the rest of the test.
+    {
+        let store = state.store.lock().unwrap();
+        let mut req = store
+            .list_requirements()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == req_id)
+            .unwrap();
+        req.title = "Regression matrix".into();
+        store.upsert_requirement(&req).unwrap();
+    }
 
     // P1-3: On a passing `test_review` carrying a prior bounded footer + trailing narrative,
     // `append_engine_checks_footer` replaces ONLY the bounded block and preserves trailing text!
@@ -1252,7 +1479,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         prior_cycle_report,
     )
     .unwrap();
-    let pass_ts = ctrl_att.started_at_ms + 500;
+    let pass_ts = ctrl_min_att.started_at_ms + 500;
     {
         let store = state.store.lock().unwrap();
         let mut r = store
