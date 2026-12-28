@@ -2128,6 +2128,34 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
         env_reg.get("env-shared").unwrap().source,
         PluginProfileSource::EnvVar
     );
+    let env_summaries = env_reg.list_profile_summaries();
+    assert_eq!(env_summaries.len(), 1);
+    assert!(env_summaries[0].is_default);
+    assert!(
+        !env_summaries[0].configured_default,
+        "non-ConfigDir CLI/EnvVar fallback must report configured_default: false"
+    );
+
+    // 7d. P2 Disabled YAML tracker with `default: true` reports `configured_default: true`, `is_default: false`!
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_def).join("disabled-tracker.yaml"),
+        "id: disabled-tracker\nkind: tracker\nprogram: echo\nenabled: false\ndefault: true\n",
+    )
+    .unwrap();
+    state_def
+        .load_declarative_plugins_from_config_dir()
+        .unwrap();
+    let dt_summary = state_def
+        .all_plugin_profile_summaries()
+        .into_iter()
+        .find(|p| p.id == "disabled-tracker")
+        .expect("disabled-tracker summary");
+    assert!(dt_summary.configured_default);
+    assert!(
+        !dt_summary.is_default,
+        "disabled tracker must NEVER report is_default: true"
+    );
+    let _ = std::fs::remove_file(config_dir::plugins_dir(&cfg_def).join("disabled-tracker.yaml"));
 
     // 8. P1 #3 Pinned Directory Handle Identity THROUGH Registry Reload: swapping `<cfg>/plugins`
     //    pathname AFTER opening `PinnedPluginsDir` still reads, writes, AND publishes registry

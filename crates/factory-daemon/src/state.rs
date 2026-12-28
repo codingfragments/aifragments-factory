@@ -140,6 +140,10 @@ pub struct AppState {
     pub harness_crud_lock: Mutex<()>,
     /// Serializes declarative Plugin Profile CRUD mutations in `<config_dir>/plugins/*.yaml` (Phase D6).
     pub plugin_crud_lock: Mutex<()>,
+    /// Fast in-memory lock synchronizing atomic cross-registry publication (`pr_sensor` + `tracker`)
+    /// with `/api/state`, `/api/plugins`, and `test_any_plugin` lookups so a live kind change can
+    /// NEVER expose duplicate profile IDs across registries (Phase D6 P1).
+    plugin_publish_lock: Mutex<()>,
     inbox_seqs: Mutex<BTreeMap<String, u64>>,
     attempt_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     run_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -271,6 +275,7 @@ impl AppState {
             persona_crud_lock: Mutex::new(()),
             harness_crud_lock: Mutex::new(()),
             plugin_crud_lock: Mutex::new(()),
+            plugin_publish_lock: Mutex::new(()),
             inbox_seqs: Mutex::new(BTreeMap::new()),
             attempt_locks: Mutex::new(BTreeMap::new()),
             run_locks: Mutex::new(BTreeMap::new()),
@@ -1999,7 +2004,7 @@ impl AppState {
                         args: raw_args,
                         timeout_ms: cfg.timeout_ms,
                         enabled: cfg.enabled,
-                        is_default: cfg.default,
+                        is_default: false,
                         configured_default: cfg.default,
                         source: PluginProfileSource::ConfigDir,
                         match_repos: cfg.match_repos,
@@ -2020,6 +2025,31 @@ impl AppState {
             }
         }
 
+        // Compute effective default YAML tracker strictly among enabled trackers so a disabled
+        // tracker with `default: true` reports `configured_default: true`, `is_default: false` (P2)!
+        let effective_default_tracker_id: Option<String> = tracker_summaries
+            .iter()
+            .find(|t| t.enabled && t.configured_default)
+            .map(|t| t.id.clone())
+            .or_else(|| {
+                let enabled_ids: Vec<&str> = tracker_summaries
+                    .iter()
+                    .filter(|t| t.enabled)
+                    .map(|t| t.id.as_str())
+                    .collect();
+                (enabled_ids.len() == 1).then(|| enabled_ids[0].to_string())
+            });
+        for summary in &mut tracker_summaries {
+            summary.is_default =
+                effective_default_tracker_id.as_deref() == Some(summary.id.as_str());
+        }
+
+        // Publish PR and tracker registries atomically under `plugin_publish_lock` so concurrent
+        // `/api/state` / `/api/plugins` snapshots NEVER observe duplicate profile IDs mid-kind-change!
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.engine.replace_config_dir_pr_plugins(pr_entries);
 
         // Reconstruct effective `tracker_plugins` cleanly from immutable `base_discovered_trackers`
@@ -2049,6 +2079,7 @@ impl AppState {
             }
             *guard = rebuilt;
         }
+        drop(_pub_guard);
         Ok(())
     }
 
@@ -2072,8 +2103,7 @@ impl AppState {
         self.plugin_env_resolver.invalidate_plugin(plugin_id);
     }
 
-    /// Return secret-free summaries of ALL loaded external plugin profiles (`pr_sensor` + `tracker`).
-    pub fn all_plugin_profile_summaries(&self) -> Vec<PluginProfileSummary> {
+    fn collect_plugin_profile_summaries_locked(&self) -> Vec<PluginProfileSummary> {
         let mut out = self.engine.pr_plugin_profile_summaries();
         if let Ok(trackers) = self.yaml_tracker_profiles.lock() {
             out.extend(trackers.iter().cloned());
@@ -2082,8 +2112,7 @@ impl AppState {
         out
     }
 
-    /// Return `PluginRecord` rows for ALL loaded external plugins (`pr_sensor` + `tracker`).
-    pub fn all_external_plugin_records(&self) -> Vec<PluginRecord> {
+    fn collect_external_plugin_records_locked(&self) -> Vec<PluginRecord> {
         let mut out = self.engine.pr_plugin_records();
         if let Ok(trackers) = self.yaml_tracker_profiles.lock() {
             for t in trackers.iter() {
@@ -2101,23 +2130,64 @@ impl AppState {
         out
     }
 
+    /// Return a single atomic snapshot of BOTH `PluginRecord` rows and `PluginProfileSummary` rows
+    /// across `pr_sensor` + `tracker` registries (Phase D6 P1).
+    pub fn all_plugin_snapshots(&self) -> (Vec<PluginRecord>, Vec<PluginProfileSummary>) {
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            self.collect_external_plugin_records_locked(),
+            self.collect_plugin_profile_summaries_locked(),
+        )
+    }
+
+    /// Return secret-free summaries of ALL loaded external plugin profiles (`pr_sensor` + `tracker`).
+    pub fn all_plugin_profile_summaries(&self) -> Vec<PluginProfileSummary> {
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.collect_plugin_profile_summaries_locked()
+    }
+
+    /// Return `PluginRecord` rows for ALL loaded external plugins (`pr_sensor` + `tracker`).
+    pub fn all_external_plugin_records(&self) -> Vec<PluginRecord> {
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.collect_external_plugin_records_locked()
+    }
+
     /// Run a live read-only health/auth check against either a PR sensor or YAML tracker profile.
     pub async fn test_any_plugin(&self, plugin_id: &str) -> ApiResult<PluginHealthTestResponse> {
-        if self
-            .engine
-            .pr_plugin_registry_snapshot()
-            .get(plugin_id)
-            .is_some()
-        {
+        let target = {
+            let _pub_guard = self
+                .plugin_publish_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .engine
+                .pr_plugin_registry_snapshot()
+                .get(plugin_id)
+                .is_some()
+            {
+                Ok(None)
+            } else if let Some(tracker) = self
+                .yaml_tracker_clients
+                .lock()
+                .ok()
+                .and_then(|g| g.get(plugin_id).cloned())
+            {
+                Ok(Some(tracker))
+            } else {
+                Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")))
+            }
+        }?;
+        let Some((enabled, tracker)) = target else {
             return Ok(self.engine.test_pr_plugin(plugin_id).await?);
-        }
-        let tracker_opt = self
-            .yaml_tracker_clients
-            .lock()
-            .ok()
-            .and_then(|g| g.get(plugin_id).cloned());
-        let Some((enabled, tracker)) = tracker_opt else {
-            return Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")));
         };
         let started = Instant::now();
         if !enabled {

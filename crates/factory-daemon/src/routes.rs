@@ -363,14 +363,15 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
     };
     snapshot.default_work_root = state.work_root.to_string_lossy().into_owned();
     if !state.demo_mode {
-        for ext_plugin in state.all_external_plugin_records() {
+        let (ext_plugins, plugin_profiles) = state.all_plugin_snapshots();
+        for ext_plugin in ext_plugins {
             if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == ext_plugin.id) {
                 *existing = ext_plugin;
             } else {
                 snapshot.plugins.push(ext_plugin);
             }
         }
-        snapshot.plugin_profiles = state.all_plugin_profile_summaries();
+        snapshot.plugin_profiles = plugin_profiles;
     }
     Ok(Json(snapshot))
 }

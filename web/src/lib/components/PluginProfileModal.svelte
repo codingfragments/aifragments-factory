@@ -280,7 +280,11 @@
 						{editing ? `Edit Plugin Profile — ${editing.id}` : 'New Declarative Plugin Profile'}
 					</h3>
 					<p class="text-[11px] font-mono text-ctp-subtext0">
-						Stored strictly on disk in ~/.aifragments-factory/plugins/{idDraft.trim() || '<id>'}.yaml (mode 0600, never SQLite)
+						{#if editing}
+							Stored strictly on disk in ~/.aifragments-factory/plugins/ (mode 0600, existing file updated in place — never SQLite)
+						{:else}
+							Stored strictly on disk in ~/.aifragments-factory/plugins/{idDraft.trim() || '<id>'}.yaml (mode 0600, never SQLite)
+						{/if}
 					</p>
 				</div>
 				<button
