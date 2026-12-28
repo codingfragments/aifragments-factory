@@ -152,9 +152,10 @@ pub struct AppState {
     yaml_tracker_profiles: Mutex<Vec<PluginProfileSummary>>,
     /// Live `kind: tracker` clients loaded from `<config_dir>/plugins/*.yaml` (keyed by profile ID).
     yaml_tracker_clients: Mutex<YamlTrackerClientMap>,
-    /// Vendor-neutral external issue tracker plugins discovered on the coordinator host
-    /// (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/`, or `./plugins/`).
-    /// HTTP callers select ONLY pre-registered `plugin_id`s (never arbitrary executable paths!).
+    /// Immutable baseline of host-discovered external issue tracker plugins (kept separate from
+    /// YAML-loaded trackers so deleting/disabling a YAML profile always restores discovered ones!).
+    base_discovered_trackers: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
+    /// Effective external issue tracker plugins (`base_discovered_trackers` + enabled YAML + explicit).
     tracker_plugins: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
     /// Explicit programmatically registered tracker plugins (take priority across config reloads).
     explicit_tracker_plugins: Mutex<BTreeMap<String, Arc<dyn TrackerPlugin>>>,
@@ -279,6 +280,7 @@ impl AppState {
             plugin_env_resolver: Arc::new(PluginEnvResolver::new()),
             yaml_tracker_profiles: Mutex::new(Vec::new()),
             yaml_tracker_clients: Mutex::new(BTreeMap::new()),
+            base_discovered_trackers: Mutex::new(discovered_trackers.clone()),
             tracker_plugins: Mutex::new(discovered_trackers),
             explicit_tracker_plugins: Mutex::new(BTreeMap::new()),
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
@@ -1957,6 +1959,7 @@ impl AppState {
                         timeout_ms: cfg.timeout_ms,
                         enabled: cfg.enabled,
                         is_default: cfg.default,
+                        configured_default: cfg.default,
                         source: PluginProfileSource::ConfigDir,
                         match_repos: cfg.match_repos,
                         capabilities: vec![
@@ -1978,11 +1981,9 @@ impl AppState {
 
         self.engine.replace_config_dir_pr_plugins(pr_entries);
 
-        let prev_yaml_tracker_ids: BTreeSet<String> = self
-            .yaml_tracker_clients
-            .lock()
-            .map(|g| g.keys().cloned().collect())
-            .unwrap_or_default();
+        // Reconstruct effective `tracker_plugins` cleanly from immutable `base_discovered_trackers`
+        // + enabled YAML trackers + `explicit_tracker_plugins` so deleting or disabling a YAML
+        // profile NEVER wipes out a host-discovered or explicit tracker (Phase D6 P1 #6)!
         if let Ok(mut guard) = self.yaml_tracker_profiles.lock() {
             *guard = tracker_summaries;
         }
@@ -1990,23 +1991,40 @@ impl AppState {
             *guard = yaml_trackers.clone();
         }
         if let Ok(mut guard) = self.tracker_plugins.lock() {
-            let explicit_ids: BTreeSet<String> = self
-                .explicit_tracker_plugins
+            let mut rebuilt: BTreeMap<String, Arc<dyn TrackerPlugin>> = self
+                .base_discovered_trackers
                 .lock()
-                .map(|g| g.keys().cloned().collect())
+                .map(|g| g.clone())
                 .unwrap_or_default();
-            for old_id in prev_yaml_tracker_ids {
-                if !explicit_ids.contains(&old_id) {
-                    guard.remove(&old_id);
-                }
-            }
             for (id, (enabled, plugin)) in yaml_trackers {
-                if enabled && !explicit_ids.contains(&id) {
-                    guard.insert(id, plugin);
+                if enabled && !rebuilt.contains_key(&id) {
+                    rebuilt.insert(id, plugin);
                 }
             }
+            if let Ok(explicit) = self.explicit_tracker_plugins.lock() {
+                for (id, plugin) in explicit.iter() {
+                    rebuilt.insert(id.clone(), Arc::clone(plugin));
+                }
+            }
+            *guard = rebuilt;
         }
         Ok(())
+    }
+
+    /// True if `id` is already occupied by an immutable host-discovered or programmatically
+    /// registered tracker plugin (so YAML CRUD refuses conflicting IDs cleanly).
+    pub fn is_immutable_tracker_id(&self, id: &str) -> bool {
+        let in_base = self
+            .base_discovered_trackers
+            .lock()
+            .map(|g| g.contains_key(id))
+            .unwrap_or(false);
+        let in_explicit = self
+            .explicit_tracker_plugins
+            .lock()
+            .map(|g| g.contains_key(id))
+            .unwrap_or(false);
+        in_base || in_explicit
     }
 
     pub fn invalidate_plugin_env_cache(&self, plugin_id: &str) {
@@ -2167,7 +2185,11 @@ impl AppState {
         // P1 #7: Rebuild discovered tracker plugins WITH the active `config_dir` so
         // `<config_dir>/plugins/` strictly takes documented precedence over `./plugins/`!
         if !self.demo_mode {
-            let mut rebuilt = discover_configured_tracker_plugins(Some(&dir));
+            let discovered = discover_configured_tracker_plugins(Some(&dir));
+            if let Ok(mut base) = self.base_discovered_trackers.lock() {
+                *base = discovered.clone();
+            }
+            let mut rebuilt = discovered;
             if let Ok(explicit) = self.explicit_tracker_plugins.lock() {
                 for (k, v) in explicit.iter() {
                     rebuilt.insert(k.clone(), v.clone());

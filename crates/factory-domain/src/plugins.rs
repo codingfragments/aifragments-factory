@@ -103,7 +103,11 @@ pub struct PluginProfileSummary {
     #[ts(type = "number | null")]
     pub timeout_ms: Option<u64>,
     pub enabled: bool,
+    /// True if this profile is the effective global default (explicit OR sole enabled fallback).
     pub is_default: bool,
+    /// True strictly when `default: true` is explicitly configured in the profile YAML (Phase D6 P1 #9).
+    #[serde(default)]
+    pub configured_default: bool,
     pub source: PluginProfileSource,
     #[serde(default)]
     pub match_repos: Vec<String>,
@@ -294,11 +298,11 @@ pub fn validate_plugin_profile_config(cfg: &PluginProfileConfig) -> Result<(), S
         || id.len() > 64
         || !id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
         || id.starts_with('-')
     {
         return Err(format!(
-            "invalid plugin profile id `{}` (expected 1..=64 canonical ASCII alphanumeric/`-`/`_` chars with no leading/trailing whitespace and not starting with `-`)",
+            "invalid plugin profile id `{}` (expected 1..=64 canonical lowercase ASCII letters/digits/`-`/`_` with no whitespace and not starting with `-`)",
             cfg.id
         ));
     }
@@ -544,20 +548,25 @@ mod tests {
             );
         }
 
-        // 2. Whitespace-padded IDs must be rejected so validation/dedup/registration never disagree!
-        let padded = PluginProfileConfig {
-            id: " personal ".into(),
-            name: None,
-            kind: PluginKind::PrSensor,
-            program: "node".into(),
-            args: vec![],
-            enabled: true,
-            match_repos: vec![],
-            env: BTreeMap::new(),
-            timeout_ms: None,
-            default: false,
-        };
-        assert!(validate_plugin_profile_config(&padded).is_err());
+        // 2. Whitespace-padded and mixed-case IDs must be rejected so validation/dedup/lookup agree!
+        for bad_id in [" personal ", "LinearWork", "-bad"] {
+            let bad = PluginProfileConfig {
+                id: bad_id.into(),
+                name: None,
+                kind: PluginKind::PrSensor,
+                program: "node".into(),
+                args: vec![],
+                enabled: true,
+                match_repos: vec![],
+                env: BTreeMap::new(),
+                timeout_ms: None,
+                default: false,
+            };
+            assert!(
+                validate_plugin_profile_config(&bad).is_err(),
+                "expected id `{bad_id}` to be rejected"
+            );
+        }
 
         // 3. Literal truncation across a multibyte UTF-8 boundary (63 ASCII + 'é' + 'x') must not panic!
         let tricky = format!("{}éx", "a".repeat(63));

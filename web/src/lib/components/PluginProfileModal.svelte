@@ -5,6 +5,7 @@
 		PluginProfileSummary,
 		UpsertPluginProfileRequest
 	} from '$lib/generated';
+	import { parsePluginTimeoutMs } from '$lib/plugins';
 	import { missionStore } from '$lib/store.svelte';
 
 	interface Props {
@@ -33,7 +34,7 @@
 	let programDraft = $state('node');
 	let argsText = $state('');
 	let matchReposText = $state('');
-	let timeoutMsText = $state('');
+	let timeoutMsDraft = $state<number | null>(null);
 	let enabledDraft = $state(true);
 	let defaultDraft = $state(false);
 	let envRows = $state<EnvRowDraft[]>([]);
@@ -60,9 +61,10 @@
 			programDraft = target.program || 'node';
 			argsText = (target.args ?? []).join('\n');
 			matchReposText = (target.match_repos ?? []).join('\n');
-			timeoutMsText = target.timeout_ms ? String(target.timeout_ms) : '';
+			timeoutMsDraft = target.timeout_ms ?? null;
 			enabledDraft = target.enabled;
-			defaultDraft = target.is_default;
+			// Initialize strictly from `configured_default` (never effective sole-enabled fallback — P1 #9)!
+			defaultDraft = target.configured_default;
 			envRows = (target.env_keys ?? []).map((ek) =>
 				makeEnvRow(ek.key, '', true, ek.display)
 			);
@@ -80,7 +82,7 @@
 			programDraft = 'node';
 			argsText = 'plugins/factory-plugin-github/factory-plugin-github.mjs';
 			matchReposText = 'github.com/<owner>/*';
-			timeoutMsText = '30000';
+			timeoutMsDraft = 30000;
 			enabledDraft = true;
 			defaultDraft = false;
 			envRows = [makeEnvRow('GH_TOKEN', '!gh auth token --user <handle>')];
@@ -91,7 +93,7 @@
 			programDraft = 'node';
 			argsText = 'plugins/factory-plugin-github/factory-plugin-github.mjs';
 			matchReposText = '';
-			timeoutMsText = '30000';
+			timeoutMsDraft = 30000;
 			enabledDraft = true;
 			defaultDraft = false;
 			envRows = [makeEnvRow('GH_TOKEN', '!gh auth token --user <handle>')];
@@ -102,7 +104,7 @@
 			programDraft = 'node';
 			argsText = 'plugins/factory-plugin-linear/factory-plugin-linear.mjs';
 			matchReposText = '';
-			timeoutMsText = '30000';
+			timeoutMsDraft = 30000;
 			enabledDraft = true;
 			defaultDraft = false;
 			envRows = [makeEnvRow('LINEAR_API_KEY', 'env:LINEAR_API_KEY')];
@@ -113,7 +115,7 @@
 			programDraft = 'node';
 			argsText = '';
 			matchReposText = '';
-			timeoutMsText = '';
+			timeoutMsDraft = null;
 			enabledDraft = true;
 			defaultDraft = false;
 			envRows = [];
@@ -186,15 +188,12 @@
 			return;
 		}
 
-		let timeout_ms: number | null = null;
-		if (timeoutMsText.trim()) {
-			const parsed = Number(timeoutMsText.trim());
-			if (!Number.isInteger(parsed) || parsed < 1000 || parsed > 120000) {
-				formError = 'Timeout must be an integer between 1000 and 120000 ms.';
-				return;
-			}
-			timeout_ms = parsed;
+		const parsedTimeout = parsePluginTimeoutMs(timeoutMsDraft);
+		if (!parsedTimeout.ok) {
+			formError = parsedTimeout.error;
+			return;
 		}
+		const timeout_ms = parsedTimeout.value;
 
 		const envPatches: PluginEnvEntryPatch[] = [];
 		const seenKeys = new Set<string>();
@@ -384,7 +383,7 @@
 								type="number"
 								min="1000"
 								max="120000"
-								bind:value={timeoutMsText}
+								bind:value={timeoutMsDraft}
 								placeholder="30000"
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 							/>

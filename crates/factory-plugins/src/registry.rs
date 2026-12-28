@@ -320,6 +320,7 @@ impl PrPluginRegistry {
                     timeout_ms: entry.timeout_ms,
                     enabled: entry.enabled,
                     is_default,
+                    configured_default: entry.is_default,
                     source: entry.source,
                     match_repos: entry.match_repos.clone(),
                     capabilities: vec![

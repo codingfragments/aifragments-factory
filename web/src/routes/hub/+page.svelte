@@ -608,10 +608,20 @@
 
 	let testingPluginIds = $state<Set<string>>(new Set());
 	let pluginTestResults = $state<Record<string, PluginHealthTestResponse>>({});
+	let pluginTestRevisions = $state<Record<string, number>>({});
 	let pluginModalOpen = $state(false);
 	let editingPluginProfile = $state<PluginProfileSummary | null>(null);
 	let confirmingDeletePluginId = $state<string | null>(null);
 	let deletingPluginId = $state<string | null>(null);
+
+	function invalidatePluginHealthResult(pluginId: string) {
+		pluginTestRevisions = {
+			...pluginTestRevisions,
+			[pluginId]: (pluginTestRevisions[pluginId] ?? 0) + 1
+		};
+		const { [pluginId]: _, ...rest } = pluginTestResults;
+		pluginTestResults = rest;
+	}
 
 	function openCreatePluginProfile() {
 		editingPluginProfile = null;
@@ -630,8 +640,7 @@
 			const res = await missionStore.deletePluginProfile(pluginId);
 			if (res.ok) {
 				confirmingDeletePluginId = null;
-				const { [pluginId]: _, ...rest } = pluginTestResults;
-				pluginTestResults = rest;
+				invalidatePluginHealthResult(pluginId);
 			}
 		} finally {
 			deletingPluginId = null;
@@ -640,11 +649,15 @@
 
 	async function handleTestPlugin(pluginId: string) {
 		if (testingPluginIds.has(pluginId)) return;
+		const rev = (pluginTestRevisions[pluginId] ?? 0) + 1;
+		pluginTestRevisions = { ...pluginTestRevisions, [pluginId]: rev };
 		const next = new Set(testingPluginIds);
 		next.add(pluginId);
 		testingPluginIds = next;
 		try {
 			const res = await missionStore.testPlugin(pluginId);
+			// Discard stale in-flight health result if profile was saved/edited/deleted meanwhile (P1 #10)!
+			if (pluginTestRevisions[pluginId] !== rev) return;
 			if (res.result) {
 				pluginTestResults = { ...pluginTestResults, [pluginId]: res.result };
 			} else if (res.error) {
@@ -2141,6 +2154,7 @@
 				open={pluginModalOpen}
 				editing={editingPluginProfile}
 				onClose={() => (pluginModalOpen = false)}
+				onSaved={(prof) => invalidatePluginHealthResult(prof.id)}
 			/>
 
 			<div class="space-y-2.5">

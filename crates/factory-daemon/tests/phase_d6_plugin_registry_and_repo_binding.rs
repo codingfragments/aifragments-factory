@@ -1529,7 +1529,7 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
                         "program": "python3",
                         "args": [script.display().to_string()],
                         "enabled": true,
-                        "default": true,
+                        "default": false,
                         "match_repos": ["github.com/org-one/*"],
                         "env": [
                             { "key": "GH_TOKEN", "value": "!printf 'SECRET_UI_CREATED_777'", "keep_existing": false }
@@ -1554,6 +1554,116 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
         !create_pr_raw.contains("SECRET_UI_CREATED_777")
             && create_pr_raw.contains("!command (redacted)"),
         "create response must redact secret env: {create_pr_raw}"
+    );
+    // P1 #9: Sole enabled PR sensor with `default: false` has `is_default == true` (effective)
+    // AND `configured_default == false` (explicit YAML value)!
+    let created_pr_resp: PluginProfileActionResponse =
+        serde_json::from_str(&create_pr_raw).unwrap();
+    assert!(created_pr_resp.profile.is_default);
+    assert!(!created_pr_resp.profile.configured_default);
+
+    // P0 #2: Secret-bearing YAML file MUST be created strictly with mode 0600 on Unix!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let yaml_path = config_dir::plugins_dir(&cfg_dir).join("gh-ui-1.yaml");
+        let mode = std::fs::metadata(&yaml_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "plugin YAML must have mode 0600, got {mode:o}");
+    }
+
+    // P1 #7: Mixed-case profile IDs are rejected with 400 Bad Request!
+    let mixed_case = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "LinearWork",
+                        "kind": "tracker",
+                        "program": "python3",
+                        "args": [],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_case.status(), StatusCode::BAD_REQUEST);
+
+    // P1 #4: Oversized (> 64 KiB) YAML payload is rejected BEFORE touching disk!
+    let oversized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "too-big",
+                        "kind": "tracker",
+                        "program": "python3",
+                        "args": ["a".repeat(70_000)],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+
+    // P0 #1: Existing custom-named file `occupied.yaml` declaring `id: custom-owner` MUST NOT be
+    // overwritten when POST tries to create `id: occupied`!
+    let occupied_path = config_dir::plugins_dir(&cfg_dir).join("occupied.yaml");
+    std::fs::write(
+        &occupied_path,
+        "id: custom-owner\nkind: pr_sensor\nprogram: echo\nenabled: true\n",
+    )
+    .unwrap();
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    let collide_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "occupied",
+                        "kind": "pr_sensor",
+                        "program": "python3",
+                        "args": [],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(collide_resp.status(), StatusCode::CONFLICT);
+    assert!(
+        std::fs::read_to_string(&occupied_path)
+            .unwrap()
+            .contains("id: custom-owner"),
+        "P0 #1: occupied.yaml must remain untouched after filename collision!"
     );
 
     let create_tracker = app
@@ -1687,6 +1797,35 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
             })
             .unwrap();
     }
+    // P1 #5: Converting a bound PR sensor into a `tracker` via PUT MUST ALSO return 409 Conflict!
+    let kind_change_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/plugins/gh-ui-1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "gh-ui-1",
+                        "kind": "tracker",
+                        "program": "python3",
+                        "args": [script.display().to_string()],
+                        "enabled": true,
+                        "default": false,
+                        "match_repos": [],
+                        "env": [
+                            { "key": "GH_TOKEN", "value": null, "keep_existing": true }
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kind_change_blocked.status(), StatusCode::CONFLICT);
+
     let del_blocked = app
         .clone()
         .oneshot(
@@ -1700,11 +1839,47 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
         .unwrap();
     assert_eq!(del_blocked.status(), StatusCode::CONFLICT);
 
+    // Clear Project binding and verify Repository-level binding ALSO blocks deletion!
     {
         let store = state.store.lock().unwrap();
         let mut p = store.list_projects().unwrap().pop().unwrap();
         p.pr_plugin_id = None;
         store.upsert_project(&p).unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-bound-1".into(),
+                project_id: "proj-bound".into(),
+                slug: "bound-repo".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: tmp.join("rb").to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "app".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::RemotePr,
+                pr_plugin_id: Some("gh-ui-1".into()),
+            })
+            .unwrap();
+    }
+    let del_repo_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/plugins/gh-ui-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_repo_blocked.status(), StatusCode::CONFLICT);
+
+    {
+        let store = state.store.lock().unwrap();
+        let mut r = store.list_repositories().unwrap().pop().unwrap();
+        r.pr_plugin_id = None;
+        store.upsert_repository(&r).unwrap();
     }
     let del_ok = app
         .clone()

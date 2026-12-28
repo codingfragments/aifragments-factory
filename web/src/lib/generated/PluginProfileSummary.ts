@@ -7,4 +7,12 @@ import type { RedactedPluginEnvEntry } from "./RedactedPluginEnvEntry";
 /**
  * Secret-free summary of a configured plugin profile exposed in `FactorySnapshot` & `factory plugin list`.
  */
-export type PluginProfileSummary = { id: string, name: string, kind: PluginKind, program: string, args: Array<string>, timeout_ms: number | null, enabled: boolean, is_default: boolean, source: PluginProfileSource, match_repos: Array<string>, capabilities: Array<string>, env_keys: Array<RedactedPluginEnvEntry>, status: PluginStatus, message: string | null, };
+export type PluginProfileSummary = { id: string, name: string, kind: PluginKind, program: string, args: Array<string>, timeout_ms: number | null, enabled: boolean, 
+/**
+ * True if this profile is the effective global default (explicit OR sole enabled fallback).
+ */
+is_default: boolean, 
+/**
+ * True strictly when `default: true` is explicitly configured in the profile YAML (Phase D6 P1 #9).
+ */
+configured_default: boolean, source: PluginProfileSource, match_repos: Array<string>, capabilities: Array<string>, env_keys: Array<RedactedPluginEnvEntry>, status: PluginStatus, message: string | null, };

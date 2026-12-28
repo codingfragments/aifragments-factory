@@ -527,6 +527,104 @@ fn build_plugin_config_from_upsert_req(
     Ok(cfg)
 }
 
+fn check_plugin_unbound_in_store(state: &AppState, plugin_id: &str) -> ApiResult<()> {
+    let bound_refs: Vec<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        let mut refs = Vec::new();
+        for p in store.list_projects()? {
+            if p.pr_plugin_id.as_deref() == Some(plugin_id) {
+                refs.push(format!("project `{}`", p.slug));
+            }
+        }
+        for r in store.list_repositories()? {
+            if r.pr_plugin_id.as_deref() == Some(plugin_id) {
+                refs.push(format!("repository `{}`", r.slug));
+            }
+        }
+        refs
+    };
+    if !bound_refs.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "cannot remove or change kind of PR plugin profile `{plugin_id}` while bound by {} — clear those bindings in Project Settings first",
+            bound_refs.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Apply pre-serialized plugin YAML writes atomically with full rollback on any write or reload
+/// failure so default switching or reload errors NEVER leave partial/unusable state (Phase D6 P1 #4)!
+#[allow(clippy::too_many_arguments)]
+fn apply_plugin_yaml_writes_with_rollback(
+    state: &AppState,
+    cfg_dir: &std::path::Path,
+    cleared_defaults: Vec<(String, Vec<u8>, Vec<u8>)>,
+    target_filename: &str,
+    target_old_bytes: Option<Vec<u8>>,
+    target_new_bytes: Vec<u8>,
+    create_exclusive: bool,
+    target_id: &str,
+) -> ApiResult<()> {
+    let mut written_defaults: Vec<(String, Vec<u8>)> = Vec::new();
+
+    let rollback = |written_defs: &[(String, Vec<u8>)],
+                    wrote_target: bool,
+                    tgt_old: Option<&[u8]>| {
+        if wrote_target {
+            if let Some(old_b) = tgt_old {
+                let _ = crate::config_dir::write_plugin_profile_yaml_in_dir(
+                    cfg_dir,
+                    target_filename,
+                    old_b,
+                    false,
+                );
+            } else {
+                let _ =
+                    crate::config_dir::remove_plugin_profile_file_in_dir(cfg_dir, target_filename);
+            }
+        }
+        for (fname, old_b) in written_defs.iter().rev() {
+            let _ =
+                crate::config_dir::write_plugin_profile_yaml_in_dir(cfg_dir, fname, old_b, false);
+        }
+        let _ = state.load_declarative_plugins_from_config_dir();
+    };
+
+    for (fname, old_b, new_b) in cleared_defaults {
+        if let Err(err) =
+            crate::config_dir::write_plugin_profile_yaml_in_dir(cfg_dir, &fname, &new_b, false)
+        {
+            rollback(&written_defaults, false, target_old_bytes.as_deref());
+            return Err(ApiError::Internal(err));
+        }
+        written_defaults.push((fname, old_b));
+    }
+
+    if let Err(err) = crate::config_dir::write_plugin_profile_yaml_in_dir(
+        cfg_dir,
+        target_filename,
+        &target_new_bytes,
+        create_exclusive,
+    ) {
+        rollback(&written_defaults, false, target_old_bytes.as_deref());
+        let is_conflict = err.contains("already exists");
+        return Err(if is_conflict {
+            ApiError::Conflict(err)
+        } else {
+            ApiError::Internal(err)
+        });
+    }
+    state.invalidate_plugin_env_cache(target_id);
+    if let Err(err) = state.load_declarative_plugins_from_config_dir() {
+        rollback(&written_defaults, true, target_old_bytes.as_deref());
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn post_create_plugin_profile(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -540,6 +638,9 @@ async fn post_create_plugin_profile(
     }
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     let cfg = build_plugin_config_from_upsert_req(req, None)?;
+    // Serialize & enforce 64 KiB cap BEFORE touching the filesystem!
+    let target_new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cfg)
+        .map_err(ApiError::BadRequest)?;
     let cfg_dir = state.live_data_root().ok_or_else(|| {
         ApiError::Conflict(
             "daemon has no live config directory configured to store plugins/*.yaml".into(),
@@ -560,28 +661,57 @@ async fn post_create_plugin_profile(
             cfg.id
         )));
     }
-    let existing_disk =
-        crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
-    if existing_disk.iter().any(|p| p.id == cfg.id) {
+    if cfg.kind == PluginKind::Tracker && state.is_immutable_tracker_id(&cfg.id) {
+        return Err(ApiError::Conflict(format!(
+            "tracker plugin id `{}` conflicts with an existing host-discovered or built-in tracker plugin — choose a distinct profile id",
+            cfg.id
+        )));
+    }
+    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
+        .map_err(ApiError::Internal)?;
+    if existing_disk.iter().any(|(p, _)| p.id == cfg.id) {
         return Err(ApiError::Conflict(format!(
             "plugin profile `{}` already exists on disk",
             cfg.id
         )));
     }
+    let target_filename = format!("{}.yaml", cfg.id);
+    // Reject occupied canonical filename belonging to another profile (P0 #1)!
+    if let Some((owner, _)) = existing_disk
+        .iter()
+        .find(|(_, fname)| fname.eq_ignore_ascii_case(&target_filename))
+    {
+        return Err(ApiError::Conflict(format!(
+            "filename `{target_filename}` is already occupied by plugin profile `{}` — choose a different profile id",
+            owner.id
+        )));
+    }
 
+    let mut cleared_defaults = Vec::new();
     if cfg.enabled && cfg.default {
-        for mut other in existing_disk {
+        for (other, fname) in &existing_disk {
             if other.kind == cfg.kind && other.default {
-                other.default = false;
-                crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &other)
+                let old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(other)
                     .map_err(ApiError::Internal)?;
+                let mut cleared = other.clone();
+                cleared.default = false;
+                let new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cleared)
+                    .map_err(ApiError::Internal)?;
+                cleared_defaults.push((fname.clone(), old_bytes, new_bytes));
             }
         }
     }
 
-    crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cfg).map_err(ApiError::Internal)?;
-    state.invalidate_plugin_env_cache(&cfg.id);
-    state.load_declarative_plugins_from_config_dir()?;
+    apply_plugin_yaml_writes_with_rollback(
+        &state,
+        &cfg_dir,
+        cleared_defaults,
+        &target_filename,
+        None,
+        target_new_bytes,
+        true,
+        &cfg.id,
+    )?;
 
     let summary = state
         .all_plugin_profile_summaries()
@@ -645,29 +775,55 @@ async fn put_update_plugin_profile(
         )));
     }
 
-    let existing_disk =
-        crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
-    let existing = existing_disk
+    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
+        .map_err(ApiError::Internal)?;
+    let (existing, target_filename) = existing_disk
         .iter()
-        .find(|p| p.id == plugin_id)
+        .find(|(p, _)| p.id == plugin_id)
         .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
 
     let cfg = build_plugin_config_from_upsert_req(req, Some(&existing.env))?;
+    // P1 #5: Refuse converting a bound PR sensor into a Tracker while Projects/Repos reference it!
+    if existing.kind == PluginKind::PrSensor && cfg.kind != PluginKind::PrSensor {
+        check_plugin_unbound_in_store(&state, &plugin_id)?;
+    }
+    if cfg.kind == PluginKind::Tracker && state.is_immutable_tracker_id(&cfg.id) {
+        return Err(ApiError::Conflict(format!(
+            "tracker plugin id `{}` conflicts with an immutable host-discovered tracker plugin",
+            cfg.id
+        )));
+    }
 
+    let target_old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(existing)
+        .map_err(ApiError::Internal)?;
+    let target_new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cfg)
+        .map_err(ApiError::BadRequest)?;
+
+    let mut cleared_defaults = Vec::new();
     if cfg.enabled && cfg.default {
-        for other in &existing_disk {
+        for (other, fname) in &existing_disk {
             if other.id != cfg.id && other.kind == cfg.kind && other.default {
+                let old_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(other)
+                    .map_err(ApiError::Internal)?;
                 let mut cleared = other.clone();
                 cleared.default = false;
-                crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cleared)
+                let new_bytes = crate::config_dir::serialize_plugin_profile_yaml_bounded(&cleared)
                     .map_err(ApiError::Internal)?;
+                cleared_defaults.push((fname.clone(), old_bytes, new_bytes));
             }
         }
     }
 
-    crate::config_dir::write_plugin_profile_yaml(&cfg_dir, &cfg).map_err(ApiError::Internal)?;
-    state.invalidate_plugin_env_cache(&cfg.id);
-    state.load_declarative_plugins_from_config_dir()?;
+    apply_plugin_yaml_writes_with_rollback(
+        &state,
+        &cfg_dir,
+        cleared_defaults,
+        target_filename,
+        Some(target_old_bytes),
+        target_new_bytes,
+        false,
+        &cfg.id,
+    )?;
 
     let summary = state
         .all_plugin_profile_summaries()
@@ -719,38 +875,17 @@ async fn delete_plugin_profile(
         )));
     }
 
-    let bound_refs: Vec<String> = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let mut refs = Vec::new();
-        for p in store.list_projects()? {
-            if p.pr_plugin_id.as_deref() == Some(plugin_id.as_str()) {
-                refs.push(format!("project `{}`", p.slug));
-            }
-        }
-        for r in store.list_repositories()? {
-            if r.pr_plugin_id.as_deref() == Some(plugin_id.as_str()) {
-                refs.push(format!("repository `{}`", r.slug));
-            }
-        }
-        refs
-    };
-    if !bound_refs.is_empty() {
-        return Err(ApiError::Conflict(format!(
-            "cannot delete plugin profile `{plugin_id}` while bound by {} — clear those bindings in Project Settings first",
-            bound_refs.join(", ")
-        )));
-    }
+    check_plugin_unbound_in_store(&state, &plugin_id)?;
 
-    let removed = crate::config_dir::remove_plugin_profile_yaml(&cfg_dir, &plugin_id)
+    let existing_disk = crate::config_dir::load_config_plugin_profiles_with_filenames(&cfg_dir)
         .map_err(ApiError::Internal)?;
-    if !removed {
-        return Err(ApiError::NotFound(format!(
-            "declarative plugin profile `{plugin_id}`"
-        )));
-    }
+    let (_, target_filename) = existing_disk
+        .iter()
+        .find(|(p, _)| p.id == plugin_id)
+        .ok_or_else(|| ApiError::NotFound(format!("declarative plugin profile `{plugin_id}`")))?;
+
+    crate::config_dir::remove_plugin_profile_file_in_dir(&cfg_dir, target_filename)
+        .map_err(ApiError::Internal)?;
     state.invalidate_plugin_env_cache(&plugin_id);
     state.load_declarative_plugins_from_config_dir()?;
 
@@ -7100,20 +7235,32 @@ async fn put_update_project(
         None
     };
 
-    if let Some(Some(ref pid)) = req.pr_plugin_id {
-        let trimmed = pid.trim();
-        if !trimmed.is_empty() {
-            validate_safe_id(trimmed, "pr_plugin_id")?;
-            let reg = state.engine.pr_plugin_registry_snapshot();
-            if reg.get(trimmed).is_none() {
-                return Err(ApiError::BadRequest(format!(
-                    "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
-                )));
+    // P1 #5: Serialize binding validation + persistence under `plugin_crud_lock` (consistent lock
+    // order `plugin_crud_lock -> store`) so concurrent plugin deletion/kind-change cannot race!
+    let updated = {
+        let _plugin_lock = if req.pr_plugin_id.is_some() {
+            Some(
+                state
+                    .plugin_crud_lock
+                    .lock()
+                    .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(Some(ref pid)) = req.pr_plugin_id {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() {
+                validate_safe_id(trimmed, "pr_plugin_id")?;
+                let reg = state.engine.pr_plugin_registry_snapshot();
+                if reg.get(trimmed).is_none() {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
+                    )));
+                }
             }
         }
-    }
 
-    let updated = {
         let store = state
             .store
             .lock()
@@ -7261,20 +7408,31 @@ async fn put_update_repository_settings(
         None
     };
 
-    if let Some(Some(ref pid)) = req.pr_plugin_id {
-        let trimmed = pid.trim();
-        if !trimmed.is_empty() {
-            validate_safe_id(trimmed, "pr_plugin_id")?;
-            let reg = state.engine.pr_plugin_registry_snapshot();
-            if reg.get(trimmed).is_none() {
-                return Err(ApiError::BadRequest(format!(
-                    "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
-                )));
+    // P1 #5: Serialize repository binding validation + persistence under `plugin_crud_lock`!
+    let updated = {
+        let _plugin_lock = if req.pr_plugin_id.is_some() {
+            Some(
+                state
+                    .plugin_crud_lock
+                    .lock()
+                    .map_err(|_| ApiError::Internal("plugin_crud_lock poisoned".into()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(Some(ref pid)) = req.pr_plugin_id {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() {
+                validate_safe_id(trimmed, "pr_plugin_id")?;
+                let reg = state.engine.pr_plugin_registry_snapshot();
+                if reg.get(trimmed).is_none() {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
+                    )));
+                }
             }
         }
-    }
 
-    let updated = {
         let store = state
             .store
             .lock()
