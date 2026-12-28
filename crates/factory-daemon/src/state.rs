@@ -112,6 +112,15 @@ struct GateReconcileBackoff {
 
 type YamlTrackerClientMap = BTreeMap<String, (bool, Arc<dyn TrackerPlugin>)>;
 
+/// Captured health-test target resolved atomically under `plugin_publish_lock` (Phase D6 P1).
+pub enum PluginHealthTarget {
+    Pr(factory_plugins::PrPluginRegistry),
+    Tracker {
+        enabled: bool,
+        tracker: Arc<dyn TrackerPlugin>,
+    },
+}
+
 pub struct AppState {
     pub store: Arc<Mutex<FactoryStore>>,
     pub transport: Arc<dyn NodeTransport>,
@@ -2161,33 +2170,49 @@ impl AppState {
         self.collect_external_plugin_records_locked()
     }
 
-    /// Run a live read-only health/auth check against either a PR sensor or YAML tracker profile.
+    /// Atomically select a health-test target under `plugin_publish_lock` and run the health check
+    /// strictly against that captured snapshot/client after releasing the lock so a concurrent
+    /// PR↔tracker kind change can NEVER cause a second-lookup `Protocol` / HTTP 500 error (Phase D6 P1).
     pub async fn test_any_plugin(&self, plugin_id: &str) -> ApiResult<PluginHealthTestResponse> {
-        let target = {
-            let _pub_guard = self
-                .plugin_publish_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self
-                .engine
-                .pr_plugin_registry_snapshot()
-                .get(plugin_id)
-                .is_some()
-            {
-                Ok(None)
-            } else if let Some(tracker) = self
-                .yaml_tracker_clients
-                .lock()
-                .ok()
-                .and_then(|g| g.get(plugin_id).cloned())
-            {
-                Ok(Some(tracker))
-            } else {
-                Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")))
+        let target = self.select_plugin_health_target(plugin_id)?;
+        Self::execute_plugin_health_target(plugin_id, target).await
+    }
+
+    /// Snapshot the target plugin client (`pr_sensor` registry snapshot OR `tracker` client)
+    /// atomically under `plugin_publish_lock` without holding the lock across any subprocess I/O.
+    pub fn select_plugin_health_target(&self, plugin_id: &str) -> ApiResult<PluginHealthTarget> {
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pr_reg = self.engine.pr_plugin_registry_snapshot();
+        if pr_reg.get(plugin_id).is_some() {
+            return Ok(PluginHealthTarget::Pr(pr_reg));
+        }
+        if let Some((enabled, tracker)) = self
+            .yaml_tracker_clients
+            .lock()
+            .ok()
+            .and_then(|g| g.get(plugin_id).cloned())
+        {
+            return Ok(PluginHealthTarget::Tracker { enabled, tracker });
+        }
+        Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")))
+    }
+
+    /// Execute the live read-only health check strictly against a pre-selected `PluginHealthTarget`.
+    pub async fn execute_plugin_health_target(
+        plugin_id: &str,
+        target: PluginHealthTarget,
+    ) -> ApiResult<PluginHealthTestResponse> {
+        let (enabled, tracker) = match target {
+            PluginHealthTarget::Pr(pr_reg) => {
+                return pr_reg
+                    .test_plugin(plugin_id)
+                    .await
+                    .map_err(|err| ApiError::from(factory_engine::EngineError::Plugin(err)));
             }
-        }?;
-        let Some((enabled, tracker)) = target else {
-            return Ok(self.engine.test_pr_plugin(plugin_id).await?);
+            PluginHealthTarget::Tracker { enabled, tracker } => (enabled, tracker),
         };
         let started = Instant::now();
         if !enabled {

@@ -2157,6 +2157,52 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
     );
     let _ = std::fs::remove_file(config_dir::plugins_dir(&cfg_def).join("disabled-tracker.yaml"));
 
+    // 7e. P1 Atomic PR Health-Test Target Capture: select a PR plugin target under `plugin_publish_lock`,
+    //     convert the profile from `pr_sensor` -> `tracker` & reload BEFORE executing the health check ->
+    //     the captured PR snapshot still executes cleanly without a second-lookup `Protocol`/500 error!
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_def).join("flip-kind.yaml"),
+        format!(
+            "id: flip-kind\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  GH_TOKEN: token_flip_kind_12345\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    state_def
+        .load_declarative_plugins_from_config_dir()
+        .unwrap();
+    let captured_pr_target = state_def
+        .select_plugin_health_target("flip-kind")
+        .expect("select PR target");
+    // Concurrently convert `flip-kind` from `pr_sensor` to `tracker` and reload!
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_def).join("flip-kind.yaml"),
+        format!(
+            "id: flip-kind\nkind: tracker\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  GH_TOKEN: token_flip_kind_12345\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    state_def
+        .load_declarative_plugins_from_config_dir()
+        .unwrap();
+    let flipped_health =
+        AppState::execute_plugin_health_target("flip-kind", captured_pr_target)
+            .await
+            .expect("captured PR snapshot must execute cleanly even after concurrent PR->tracker conversion");
+    assert!(
+        flipped_health.ok,
+        "unexpected health result: {flipped_health:?}"
+    );
+    assert!(
+        flipped_health
+            .identity
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("crud-acct:")
+    );
+    let _ = std::fs::remove_file(config_dir::plugins_dir(&cfg_def).join("flip-kind.yaml"));
+
     // 8. P1 #3 Pinned Directory Handle Identity THROUGH Registry Reload: swapping `<cfg>/plugins`
     //    pathname AFTER opening `PinnedPluginsDir` still reads, writes, AND publishes registry
     //    strictly from the originally pinned inode (never `attacker` from swapped path)!
