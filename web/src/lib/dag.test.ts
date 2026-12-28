@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { buildRunTaskDag, nextBulkLaneCollapseState } from './dag';
+import {
+	buildRunTaskDag,
+	computeNodeNeighborhood,
+	computeViewportForBounds,
+	hasActivePrSensorPlugin,
+	isRunWaitingWithoutPrSensor,
+	navigateDagNode,
+	nextBulkLaneCollapseState
+} from './dag';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 
 describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
@@ -335,5 +343,111 @@ describe('Interactive Task-History DAG engine (M1b PR 1)', () => {
 	it('returns null for an unknown runId', () => {
 		const snapshot = createStaticDemoSnapshot();
 		expect(buildRunTaskDag(snapshot, 'nonexistent-run')).toBeNull();
+	});
+
+	it('marks active harnesses, concurrent Changes, Rex handles, and factory-controller nodes (Phase D5 fb-f955bc6a)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const run = snapshot.runs.find((r) => r.id === 'run-atlas-stacked-v2')!;
+		const baseAtt = snapshot.stage_attempts.find((a) => a.run_id === run.id && a.change_id !== null)!;
+		// Add an actively running controller attempt and mark an existing Change attempt running with Rex handle
+		baseAtt.status = 'running';
+		baseAtt.harness_id = 'pi-plain';
+		baseAtt.mux_handle = {
+			node_id: 'local',
+			mux_kind: 'rex',
+			session_id: 'sess-1',
+			session_label: 'atlas-stacked',
+			window_id: 'win-1',
+			block_id: 'blk-live-1'
+		};
+		snapshot.stage_attempts.push({
+			...baseAtt,
+			id: 'att-ctrl-live-1',
+			change_id: null,
+			stage_id: '__factory_controller_recover__',
+			stage_label: 'Controller Recovery',
+			persona_id: 'factory-controller',
+			status: 'running',
+			started_at_ms: baseAtt.started_at_ms + 50_000,
+			ended_at_ms: null
+		});
+
+		const dag = buildRunTaskDag(snapshot, run.id)!;
+		expect(dag.stats.activeAgentCount).toBeGreaterThanOrEqual(2);
+
+		const liveNode = dag.nodes.find((n) => n.id === `att:${baseAtt.id}`)!;
+		expect(liveNode.isLive).toBe(true);
+		expect(liveNode.isActivelyExecuting).toBe(true);
+		expect(liveNode.isController).toBe(false);
+		expect(liveNode.activeHarnessId).toBe('pi-plain');
+		expect(liveNode.hasRexHandle).toBe(true);
+
+		const changeNode = dag.nodes.find((n) => n.id === `change:${baseAtt.change_id}`)!;
+		expect(changeNode.isLive).toBe(true);
+		expect(changeNode.isActivelyExecuting).toBe(true);
+
+		const ctrlNode = dag.nodes.find((n) => n.id === 'att:att-ctrl-live-1')!;
+		expect(ctrlNode.isController).toBe(true);
+		expect(ctrlNode.isActivelyExecuting).toBe(true);
+		expect(ctrlNode.activePersonaId).toBe('factory-controller');
+	});
+
+	it('computes 1-step / 2-step / full neighborhoods, centered viewport bounds, and keyboard cursor navigation (Phase D5 fb-e7666c2e)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const dag = buildRunTaskDag(snapshot, 'run-atlas-stacked-v2', { showSupersededPlans: true })!;
+		const planV2 = dag.nodes.find((n) => n.id === 'plan:plan-atlas-gw-v2')!;
+
+		const oneStep = computeNodeNeighborhood(dag, planV2.id, '1-step');
+		const twoStep = computeNodeNeighborhood(dag, planV2.id, '2-step');
+		const full = computeNodeNeighborhood(dag, planV2.id, 'full');
+
+		expect(oneStep.nodeIds.has(planV2.id)).toBe(true);
+		expect(oneStep.nodeIds.size).toBeGreaterThan(1);
+		expect(twoStep.nodeIds.size).toBeGreaterThanOrEqual(oneStep.nodeIds.size);
+		expect(full.nodeIds.size).toBe(dag.nodes.length);
+		expect(oneStep.bounds.width).toBeLessThanOrEqual(full.bounds.width);
+
+		const vp = computeViewportForBounds(oneStep.bounds, 640, 480);
+		expect(vp.scale).toBeGreaterThanOrEqual(0.2);
+		expect(vp.scale).toBeLessThanOrEqual(1.25);
+		expect(Number.isFinite(vp.panX) && Number.isFinite(vp.panY)).toBe(true);
+
+		// Keyboard navigation: right from root moves to child attempt, left returns to root, down moves to next lane
+		const rootId = 'req:run-atlas-stacked-v2';
+		const rightId = navigateDagNode(dag, rootId, 'right');
+		expect(rightId).not.toBeNull();
+		expect(navigateDagNode(dag, rightId!, 'left')).toBe(rootId);
+		const downId = navigateDagNode(dag, rootId, 'down');
+		expect(downId).not.toBeNull();
+		expect(dag.nodes.find((n) => n.id === downId)!.laneId).not.toBe(
+			dag.nodes.find((n) => n.id === rootId)!.laneId
+		);
+		expect(navigateDagNode(dag, downId!, 'up')).not.toBeNull();
+	});
+
+	it('detects waiting_for_external runs missing an active PR sensor plugin (Phase D5)', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const run = snapshot.runs[0]!;
+		run.status = 'waiting_for_external';
+
+		// No pr.poll plugin in demo plugins -> warning MUST be active
+		expect(hasActivePrSensorPlugin(snapshot)).toBe(false);
+		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(true);
+
+		// Terminal runs NEVER trigger the warning even without a plugin
+		expect(isRunWaitingWithoutPrSensor(snapshot, { ...run, status: 'completed' })).toBe(false);
+
+		// Adding an active pr.poll plugin clears the warning immediately
+		snapshot.plugins.push({
+			id: 'github',
+			name: 'External PR Sensor (github)',
+			version: 'json-rpc-2.0',
+			builtin: false,
+			capabilities: ['pr.poll', 'pr.merge'],
+			status: 'active',
+			message: null
+		});
+		expect(hasActivePrSensorPlugin(snapshot)).toBe(true);
+		expect(isRunWaitingWithoutPrSensor(snapshot, run)).toBe(false);
 	});
 });

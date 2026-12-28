@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack, type Snippet } from 'svelte';
+	import { computeViewportForBounds, type DagBoundingBox } from '$lib/dag';
 	import {
 		clampPanToViewport,
 		clampZoom,
@@ -15,6 +16,12 @@
 		contentWidth: number;
 		contentHeight: number;
 		compact?: boolean;
+		/** When true (e.g. inside the 40/60 Mindmap modal), stretch canvas to fill parent height. */
+		fillHeight?: boolean;
+		/** Optional bounding box to auto-zoom and center on (Phase D5 Mindmap popup). */
+		focusBounds?: DagBoundingBox | null;
+		/** Changing this key triggers a smooth re-focus onto `focusBounds`. */
+		focusKey?: string;
 		svgRole?: 'group' | 'img';
 		ariaLabel: string;
 		toolbarLeft?: Snippet;
@@ -28,6 +35,9 @@
 		contentWidth,
 		contentHeight,
 		compact = false,
+		fillHeight = false,
+		focusBounds = null,
+		focusKey = '',
 		svgRole = 'group',
 		ariaLabel,
 		toolbarLeft,
@@ -57,7 +67,9 @@
 	const zoomPct = $derived(Math.round(zoom * 100));
 	// Pass 5 P1 #2: Use the stable max canvas height budget in full mode so tall Run Details DAGs
 	// fit cleanly both horizontally and vertically without any feedback loop with zoom-derived height!
-	const fitHeightBudget = $derived(compact ? viewportHeight : MAX_FULL_CANVAS_HEIGHT);
+	const fitHeightBudget = $derived(
+		compact || fillHeight ? viewportHeight : MAX_FULL_CANVAS_HEIGHT
+	);
 	const currentFitScale = $derived(
 		viewportWidth > 0
 			? computeFitScale(
@@ -80,9 +92,23 @@
 				)
 	);
 
+	function applyFocusBounds(
+		bounds: DagBoundingBox,
+		width = viewportWidth,
+		height = viewportHeight
+	) {
+		if (width <= 0) return;
+		const hBudget = compact || fillHeight ? height : MAX_FULL_CANVAS_HEIGHT;
+		if (hBudget <= 0) return;
+		const next = computeViewportForBounds(bounds, width, hBudget, effectiveMinZoom, 1.25);
+		zoom = next.scale;
+		panX = next.panX;
+		panY = next.panY;
+	}
+
 	function fitToViewport(width = viewportWidth, height = viewportHeight) {
 		if (width <= 0) return;
-		const hBudget = compact ? height : MAX_FULL_CANVAS_HEIGHT;
+		const hBudget = compact || fillHeight ? height : MAX_FULL_CANVAS_HEIGHT;
 		const nextScale = computeFitScale(
 			contentWidth,
 			contentHeight,
@@ -228,8 +254,29 @@
 		const _rk = resetKey;
 		userAdjustedZoom = false;
 		untrack(() => {
-			if (viewportWidth > 0) fitToViewport(viewportWidth, viewportHeight);
+			if (viewportWidth > 0) {
+				if (focusBounds) {
+					applyFocusBounds(focusBounds, viewportWidth, viewportHeight);
+				} else {
+					fitToViewport(viewportWidth, viewportHeight);
+				}
+			}
 		});
+	});
+
+	// Re-focus smoothly whenever `focusKey` changes (e.g. selecting a new node or zoom preset in Mindmap)
+	let lastAppliedFocusKey = $state('');
+	$effect(() => {
+		const fk = focusKey;
+		const fb = focusBounds;
+		const vw = viewportWidth;
+		const vh = viewportHeight;
+		if (!fb || !fk || vw <= 0 || (fillHeight && vh <= 0)) return;
+		if (fk !== lastAppliedFocusKey) {
+			lastAppliedFocusKey = fk;
+			userAdjustedZoom = false;
+			untrack(() => applyFocusBounds(fb, vw, vh));
+		}
 	});
 
 	$effect(() => {
@@ -237,9 +284,16 @@
 		const h = contentHeight;
 		const vw = viewportWidth;
 		const vh = viewportHeight;
+		const fb = focusBounds;
 		if (vw <= 0) return;
 		if (!userAdjustedZoom) {
-			untrack(() => fitToViewport(vw, vh));
+			untrack(() => {
+				if (fb) {
+					applyFocusBounds(fb, vw, vh);
+				} else {
+					fitToViewport(vw, vh);
+				}
+			});
 		} else {
 			untrack(() => {
 				const clamped = clampPanToViewport(panX, panY, w, h, zoom, vw, vh);
@@ -263,7 +317,7 @@
 	});
 </script>
 
-<div class="space-y-2.5 min-w-0">
+<div class={fillHeight ? 'flex flex-col gap-2.5 min-w-0 h-full min-h-0' : 'space-y-2.5 min-w-0'}>
 	<!-- Shared Toolbar Row -->
 	<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
 		<div class="flex flex-wrap items-center gap-2 min-w-0">
@@ -335,10 +389,10 @@
 		onpointermove={handlePointerMove}
 		onpointerup={handlePointerUp}
 		onpointercancel={handlePointerUp}
-		style="height: {canvasHeightPx}px;"
-		class="relative overflow-hidden rounded-lg border border-ctp-surface0 bg-ctp-crust/55 touch-none select-none {isPanning
-			? 'cursor-grabbing'
-			: 'cursor-grab'}"
+		style={fillHeight ? undefined : `height: ${canvasHeightPx}px;`}
+		class="relative overflow-hidden rounded-lg border border-ctp-surface0 bg-ctp-crust/55 touch-none select-none {fillHeight
+			? 'flex-1 min-h-[260px]'
+			: ''} {isPanning ? 'cursor-grabbing' : 'cursor-grab'}"
 	>
 		<svg
 			width="100%"
@@ -352,7 +406,10 @@
 					{@render defs()}
 				</defs>
 			{/if}
-			<g transform="translate({panX}, {panY}) scale({zoom})">
+			<g
+				transform="translate({panX}, {panY}) scale({zoom})"
+				style={isPanning ? undefined : 'transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);'}
+			>
 				{@render children()}
 			</g>
 		</svg>
