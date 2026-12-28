@@ -370,24 +370,50 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
     Ok(Json(snapshot))
 }
 
+fn is_exact_application_json_content_type(raw: &str) -> bool {
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 fn is_trusted_loopback_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    let Some(rest) = trimmed
+    // Strictly parse an RFC 6454 origin: `<http|https>://<host>[:<port>]` with ZERO path, query,
+    // fragment, userinfo, or whitespace!
+    if origin.is_empty()
+        || origin != origin.trim()
+        || origin.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = origin
         .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("https://"))
     else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_lbrack) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_lbrack.split_once(']') else {
+            return false;
+        };
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            (ipv6, Some(port_str))
+        } else {
+            return false;
+        }
+    } else if let Some((h, port_str)) = rest.split_once(':') {
+        (h, Some(port_str))
     } else {
-        host_port.split(':').next().unwrap_or("")
+        (rest, None)
     };
+    if let Some(p) = port_opt
+        && (p.is_empty() || p.parse::<u16>().is_err())
+    {
+        return false;
+    }
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -397,28 +423,32 @@ async fn post_test_plugin(
     Path(plugin_id): Path<String>,
 ) -> ApiResult<Json<PluginHealthTestResponse>> {
     // Phase D6 P1 CSRF guard: because testing a plugin triggers fresh `!command` resolver
-    // execution, reject simple cross-site browser POSTs by requiring `application/json`
-    // (non-simple CORS preflighted content type) AND rejecting any non-loopback `Origin` header!
-    let content_type = headers
+    // execution, enforce EXACT `application/json` media type (allowing parameters like `; charset=utf-8`)
+    // AND reject any present `Origin` header that is undecodable or not a valid loopback origin!
+    let content_type_hdr = headers
         .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !content_type
-        .to_ascii_lowercase()
-        .starts_with("application/json")
-    {
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "POST /api/plugins/{id}/test requires `Content-Type: application/json`".into(),
+            )
+        })?;
+    let content_type = content_type_hdr
+        .to_str()
+        .map_err(|_| ApiError::BadRequest("invalid non-ASCII Content-Type header".into()))?;
+    if !is_exact_application_json_content_type(content_type) {
         return Err(ApiError::BadRequest(
-            "POST /api/plugins/{id}/test requires `Content-Type: application/json`".into(),
+            "POST /api/plugins/{id}/test requires exact `Content-Type: application/json`".into(),
         ));
     }
-    if let Some(origin) = headers
-        .get(axum::http::header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        && !is_trusted_loopback_origin(origin)
-    {
-        return Err(ApiError::Forbidden(format!(
-            "untrusted Origin `{origin}` rejected for plugin health check"
-        )));
+    if let Some(origin_hdr) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin_hdr.to_str().map_err(|_| {
+            ApiError::Forbidden("malformed undecodable Origin header rejected".into())
+        })?;
+        if !is_trusted_loopback_origin(origin) {
+            return Err(ApiError::Forbidden(format!(
+                "untrusted Origin `{origin}` rejected for plugin health check"
+            )));
+        }
     }
     validate_safe_id(&plugin_id, "plugin_id")?;
     if state.demo_mode {

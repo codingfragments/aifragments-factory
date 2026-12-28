@@ -319,30 +319,54 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
     use std::io::Read;
     const MAX_PLUGIN_YAML_BYTES: u64 = 64 * 1024;
     let dir = plugins_dir(config_dir);
-    let dir_meta = match fs::symlink_metadata(&dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
+
+    // Pin the inspected `plugins/` directory itself via an OS directory descriptor (`O_DIRECTORY | O_NOFOLLOW`)
+    // on Unix so every subsequent YAML file open uses `openat(dir_fd, name, O_NOFOLLOW | O_NONBLOCK)`
+    // — guaranteeing atomic directory-to-file identity across enumeration and read (Phase D6 P1 #8)!
+    #[cfg(unix)]
+    let pinned_dir_fd = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut dir_opts = OpenOptions::new();
+        dir_opts.read(true);
+        dir_opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        match dir_opts.open(&dir) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(format!(
+                    "refusing or unable to open plugin directory `{}` without following symlinks: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    {
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect plugin directory `{}`: {err}",
+                    dir.display()
+                ));
+            }
+        };
+        if dir_meta.file_type().is_symlink() {
             return Err(format!(
-                "failed to inspect plugin directory `{}`: {err}",
+                "refusing to load plugin profiles from symlinked directory `{}`",
                 dir.display()
             ));
         }
-    };
-    if dir_meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing to load plugin profiles from symlinked directory `{}`",
-            dir.display()
-        ));
-    }
-    if !dir_meta.is_dir() {
-        return Err(format!(
-            "plugin config path `{}` exists and is not a directory",
-            dir.display()
-        ));
+        if !dir_meta.is_dir() {
+            return Err(format!(
+                "plugin config path `{}` exists and is not a directory",
+                dir.display()
+            ));
+        }
     }
 
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut file_names: Vec<String> = Vec::new();
     let entries =
         fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -366,61 +390,108 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
         if !is_yaml {
             continue;
         }
-        paths.push(path);
+        let fname = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| format!("non-UTF-8 plugin filename in `{}`", dir.display()))?;
+        file_names.push(fname);
     }
-    paths.sort();
+    file_names.sort();
 
-    let mut out = Vec::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(file_names.len());
     let mut seen_ids = BTreeSet::new();
     let mut default_pr_id: Option<String> = None;
     let mut default_tracker_id: Option<String> = None;
 
-    for path in paths {
-        // TOCTOU-safe open (`O_NOFOLLOW | O_NONBLOCK`), descriptor-based regular-file verification,
-        // and strict bounded read (`MAX_PLUGIN_YAML_BYTES + 1` bytes) (Phase D6 P1)!
-        let mut opts = OpenOptions::new();
-        opts.read(true);
+    for fname in file_names {
+        let display_path = dir.join(&fname);
+        // Descriptor-relative openat (`O_NOFOLLOW | O_NONBLOCK`) on the pinned directory handle,
+        // descriptor-level `fstat` regular-file verification, and bounded `take(64 KiB + 1)` read!
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = opts.open(&path).map_err(|e| {
+        let file = {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let c_name = CString::new(fname.as_str()).map_err(|_| {
+                format!(
+                    "plugin filename `{}` contains NUL byte",
+                    display_path.display()
+                )
+            })?;
+            // SAFETY: `pinned_dir_fd` is a valid open directory fd and `c_name` is a NUL-terminated path component.
+            let raw_fd = unsafe {
+                libc::openat(
+                    pinned_dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "failed to open plugin profile `{}` via pinned directory handle: {err}",
+                    display_path.display()
+                ));
+            }
+            // SAFETY: `raw_fd` was just returned by `openat` and is exclusively owned here.
+            unsafe { File::from_raw_fd(raw_fd) }
+        };
+        #[cfg(not(unix))]
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&display_path)
+            .map_err(|e| {
+                format!(
+                    "failed to open plugin profile `{}`: {e}",
+                    display_path.display()
+                )
+            })?;
+
+        let fd_meta = file.metadata().map_err(|e| {
             format!(
-                "failed to open plugin profile `{}` without following symlinks: {e}",
-                path.display()
+                "failed to fstat plugin profile `{}`: {e}",
+                display_path.display()
             )
         })?;
-        let fd_meta = file
-            .metadata()
-            .map_err(|e| format!("failed to fstat plugin profile `{}`: {e}", path.display()))?;
         if !fd_meta.is_file() {
             return Err(format!(
                 "refusing non-regular plugin profile `{}`",
-                path.display()
+                display_path.display()
             ));
         }
         let mut bytes = Vec::new();
         file.take(MAX_PLUGIN_YAML_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| format!("failed to read plugin profile `{}`: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to read plugin profile `{}`: {e}",
+                    display_path.display()
+                )
+            })?;
         if (bytes.len() as u64) > MAX_PLUGIN_YAML_BYTES {
             return Err(format!(
                 "plugin profile `{}` exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
-                path.display()
+                display_path.display()
             ));
         }
-        let raw = String::from_utf8(bytes)
-            .map_err(|_| format!("plugin profile `{}` is not valid UTF-8", path.display()))?;
-        let cfg: PluginProfileConfig = serde_yaml::from_str(&raw)
-            .map_err(|e| format!("invalid YAML in plugin profile `{}`: {e}", path.display()))?;
+        let raw = String::from_utf8(bytes).map_err(|_| {
+            format!(
+                "plugin profile `{}` is not valid UTF-8",
+                display_path.display()
+            )
+        })?;
+        let cfg: PluginProfileConfig = serde_yaml::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid YAML in plugin profile `{}`: {e}",
+                display_path.display()
+            )
+        })?;
         validate_plugin_profile_config(&cfg)
-            .map_err(|e| format!("invalid plugin profile `{}`: {e}", path.display()))?;
+            .map_err(|e| format!("invalid plugin profile `{}`: {e}", display_path.display()))?;
         if !seen_ids.insert(cfg.id.clone()) {
             return Err(format!(
                 "duplicate plugin profile id `{}` in `{}`",
                 cfg.id,
-                path.display()
+                display_path.display()
             ));
         }
         if cfg.enabled && cfg.default {

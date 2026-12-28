@@ -19,6 +19,54 @@ struct CachedEnvValue {
     expires_at: Instant,
 }
 
+/// Cancellation-safe RAII guard ensuring BOTH the spawned process group AND the detached
+/// stderr reader task are terminated/aborted on timeout, overflow, error, OR future cancellation!
+struct ResolverProcessGuard {
+    pid: Option<u32>,
+    stderr_abort: Option<tokio::task::AbortHandle>,
+    disarmed: bool,
+}
+
+impl ResolverProcessGuard {
+    fn new(pid: Option<u32>, stderr_abort: tokio::task::AbortHandle) -> Self {
+        Self {
+            pid,
+            stderr_abort: Some(stderr_abort),
+            disarmed: false,
+        }
+    }
+
+    fn kill_group_and_abort(&mut self) {
+        if let Some(abort) = self.stderr_abort.take() {
+            abort.abort();
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take()
+            && pid > 0
+        {
+            // SAFETY: `pid` is the process-group leader created via `process_group(0)`.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        if let Some(abort) = self.stderr_abort.take() {
+            abort.abort();
+        }
+    }
+}
+
+impl Drop for ResolverProcessGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.kill_group_and_abort();
+        }
+    }
+}
+
 /// Lazy, TTL-cached, secret-safe resolver for local plugin profile `env:` maps (Phase D6).
 ///
 /// Supports:
@@ -212,21 +260,7 @@ impl PluginEnvResolver {
             }
             sink.len()
         });
-        let stderr_abort = stderr_task.abort_handle();
-
-        let kill_process_group = |pid_opt: Option<u32>| {
-            #[cfg(unix)]
-            if let Some(pid) = pid_opt
-                && pid > 0
-            {
-                // SAFETY: `pid` is the process-group leader created via `process_group(0)`.
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = pid_opt;
-        };
+        let mut proc_guard = ResolverProcessGuard::new(child_pid, stderr_task.abort_handle());
 
         let pid_owned = plugin_id.to_string();
         let key_owned = env_key.to_string();
@@ -255,10 +289,10 @@ impl PluginEnvResolver {
             }
 
             if overflowed {
-                kill_process_group(child_pid);
+                proc_guard.kill_group_and_abort();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stderr_abort.abort();
+                proc_guard.disarm();
                 return Err(PluginError::Protocol {
                     plugin_id: pid_owned,
                     reason: format!(
@@ -272,6 +306,7 @@ impl PluginEnvResolver {
                 reason: format!("`!command` wait failed for env `{key_owned}`: {e}"),
             })?;
             let _stderr_len = stderr_task.await.unwrap_or(0);
+            proc_guard.disarm();
 
             if !status.success() {
                 // Intentionally omit command text and stderr content so secrets/tokens are never echoed!
@@ -311,13 +346,10 @@ impl PluginEnvResolver {
         };
 
         match tokio::time::timeout(self.cmd_timeout, run_fut).await {
-            Ok(res) => {
-                stderr_abort.abort();
-                res
-            }
+            Ok(res) => res,
             Err(_) => {
-                stderr_abort.abort();
-                kill_process_group(child_pid);
+                // Dropping `run_fut` above ALREADY invoked `ResolverProcessGuard::drop` killing
+                // `-pgid` and aborting `stderr_task`; explicitly reap child here before returning!
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 Err(PluginError::Timeout {
@@ -331,6 +363,8 @@ impl PluginEnvResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[tokio::test]
@@ -411,7 +445,8 @@ mod tests {
             .to_string();
         assert!(big_err.contains("stdout cap"));
 
-        // 3. Timeout kills the entire subprocess group (shell + descendant `sleep`) cleanly!
+        // 3. Timeout kills the entire subprocess group (shell + descendant `sleep`) cleanly,
+        //    strictly requiring the PID file to exist and parse (never silently skipping)!
         #[cfg(unix)]
         {
             let pid_file = std::env::temp_dir().join(format!(
@@ -425,21 +460,69 @@ mod tests {
                 "GH_TOKEN".to_string(),
                 format!("!sleep 30 & echo $! > '{}'; wait", pid_file.display()),
             )]);
-            let slow_err = resolver
+            let slow_resolver =
+                PluginEnvResolver::new().with_cmd_timeout(Duration::from_millis(400));
+            let slow_err = slow_resolver
                 .resolve_all("p1", &slow_specs, false)
                 .await
                 .unwrap_err();
             assert!(matches!(slow_err, PluginError::Timeout { .. }));
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
-                && let Ok(desc_pid) = pid_str.trim().parse::<libc::pid_t>()
-            {
-                let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
-                assert!(
-                    !alive,
-                    "descendant process {desc_pid} must be terminated on resolver timeout!"
-                );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let pid_str = std::fs::read_to_string(&pid_file)
+                .expect("descendant PID file MUST exist to verify process-group cleanup");
+            let desc_pid: libc::pid_t = pid_str
+                .trim()
+                .parse()
+                .expect("descendant PID must parse as integer");
+            let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
+            assert!(
+                !alive,
+                "descendant process {desc_pid} must be terminated on resolver timeout!"
+            );
+            let _ = std::fs::remove_file(&pid_file);
+        }
+
+        // 4. Future cancellation (dropping an in-flight resolver future) ALSO kills the process group!
+        #[cfg(unix)]
+        {
+            let pid_file = std::env::temp_dir().join(format!(
+                "factory-env-cancel-{}.pid",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let cancel_specs = BTreeMap::from([(
+                "GH_TOKEN".to_string(),
+                format!("!sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            )]);
+            let cancel_resolver =
+                Arc::new(PluginEnvResolver::new().with_cmd_timeout(Duration::from_secs(10)));
+            let r_clone = Arc::clone(&cancel_resolver);
+            let handle = tokio::spawn(async move {
+                let _ = r_clone.resolve_all("p-cancel", &cancel_specs, false).await;
+            });
+            // Poll briefly until the shell writes its descendant PID, then cancel the task!
+            let mut desc_pid_opt = None;
+            for _ in 0..40 {
+                if let Ok(s) = std::fs::read_to_string(&pid_file)
+                    && let Ok(p) = s.trim().parse::<libc::pid_t>()
+                {
+                    desc_pid_opt = Some(p);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            let desc_pid =
+                desc_pid_opt.expect("descendant PID must be written before cancellation");
+            handle.abort();
+            let _ = handle.await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
+            assert!(
+                !alive,
+                "descendant process {desc_pid} must be terminated when resolver future is cancelled!"
+            );
             let _ = std::fs::remove_file(&pid_file);
         }
     }

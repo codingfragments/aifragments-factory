@@ -361,25 +361,52 @@ enabled: true
         "CSRF-rejected request must NOT execute `!command` resolver"
     );
 
-    //    - Foreign Origin -> 403 Forbidden, resolver NOT invoked!
-    let csrf_bad_origin = app
+    //    - Non-exact Content-Type prefix (`application/json-evil`) -> 400, resolver NOT invoked!
+    let csrf_bad_ct = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/plugins/github-work/test")
-                .header("content-type", "application/json")
-                .header("origin", "https://evil.example")
+                .header("content-type", "application/json-evil")
                 .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(csrf_bad_origin.status(), StatusCode::FORBIDDEN);
-    assert!(
-        !csrf_counter_file.exists(),
-        "foreign-origin request must NOT execute `!command` resolver"
-    );
+    assert_eq!(csrf_bad_ct.status(), StatusCode::BAD_REQUEST);
+    assert!(!csrf_counter_file.exists());
+
+    //    - Foreign Origin & malformed Origin with path/host spoofing -> 403, resolver NOT invoked!
+    for bad_origin in [
+        "https://evil.example",
+        "http://127.0.0.1.evil.example",
+        "http://127.0.0.1:4170/extra-path",
+        "http://user@127.0.0.1:4170",
+    ] {
+        let csrf_bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/plugins/github-work/test")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .header("origin", bad_origin)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            csrf_bad_origin.status(),
+            StatusCode::FORBIDDEN,
+            "origin `{bad_origin}` must be rejected"
+        );
+        assert!(
+            !csrf_counter_file.exists(),
+            "rejected origin `{bad_origin}` must NOT execute `!command` resolver"
+        );
+    }
 
     //    - Valid `application/json` + trusted loopback Origin -> 200 OK & SHA-256 fingerprint proves
     //      token reached the child process WITHOUT echoing raw credentials!
@@ -688,21 +715,291 @@ enabled: true
         other_deliv.reason
     );
 
-    // Portable export preserves logical `pr_plugin_id` bindings and contains ZERO `!command` secrets!
-    let bundle_json = {
+    // P0/P1 End-to-End Negative Persistence Proof: exercise BOTH leaky `pr.poll` branches
+    // (successful PR title echo AND JSON-RPC error echo) through the live daemon HTTP endpoint,
+    // then assert NONE of the resolved credentials appear in HTTP responses, SQLite, `/api/state`,
+    // OR portable `export_bundle`!
+    let leaky_ok_dir = tmp.join("repo-leaky-ok");
+    let leaky_err_dir = tmp.join("repo-leaky-err");
+    std::fs::create_dir_all(&leaky_ok_dir).unwrap();
+    std::fs::create_dir_all(&leaky_err_dir).unwrap();
+    let leaky_ws = RequirementWorkspace::new(
+        tmp.to_string_lossy().into_owned(),
+        vec![
+            RepoWorktree {
+                repo_id: "repo-leaky-ok".into(),
+                slug: "leaky-ok-repo".into(),
+                path: leaky_ok_dir.to_string_lossy().into_owned(),
+                branch: "factory/leak-test".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-leaky-err".into(),
+                slug: "leaky-err-repo".into(),
+                path: leaky_err_dir.to_string_lossy().into_owned(),
+                branch: "factory/leak-test".into(),
+                base_ref: "main".into(),
+            },
+        ],
+    )
+    .unwrap();
+    {
         let store = state.store.lock().unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-leaky-ok".into(),
+                project_id: "proj-auto".into(),
+                slug: "leaky-ok-repo".into(),
+                git_url: Some("https://github.com/test/leaky-ok.git".into()),
+                rel_path: None,
+                local_path: leaky_ok_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "app".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::RemotePr,
+                pr_plugin_id: Some("leaky-ok".into()),
+            })
+            .unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-leaky-err".into(),
+                project_id: "proj-auto".into(),
+                slug: "leaky-err-repo".into(),
+                git_url: Some("https://github.com/test/leaky-err.git".into()),
+                rel_path: None,
+                local_path: leaky_err_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "app".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::RemotePr,
+                pr_plugin_id: Some("leaky-err".into()),
+            })
+            .unwrap();
+        store
+            .upsert_requirement(&Requirement {
+                id: "req-leak".into(),
+                project_id: "proj-auto".into(),
+                slug: "leak-story".into(),
+                title: "Leak boundary check".into(),
+                description: "Verify pr.poll scrubbing".into(),
+                target_repo_ids: vec!["repo-leaky-ok".into(), "repo-leaky-err".into()],
+                workflow_family: "feature-sdlc".into(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                work_kind: RequirementWorkKind::Feature,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: Some("feature-sdlc-v2".into()),
+                preferred_workflow_params: BTreeMap::new(),
+                preferred_harness_id: None,
+                external_metadata_json: None,
+                created_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_run(&Run {
+                id: "run-leak".into(),
+                requirement_id: "req-leak".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+                workflow_params: BTreeMap::new(),
+                pinned_delivery_modes: BTreeMap::new(),
+                auto_merge_when_green: false,
+                harness_id: DEFAULT_HARNESS_ID.into(),
+                node_id: NodeId::local(),
+                node_group_id: None,
+                pinned_work_root: Some(work_root.to_string_lossy().into_owned()),
+                status: RunStatus::Running,
+                current_stage: "pr_review_wait".into(),
+                intervention_reason: None,
+                workspace: leaky_ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_plan(&Plan {
+                id: "plan-leak".into(),
+                run_id: "run-leak".into(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "Leak plan".into(),
+                plan_yaml: "plan_version: 1\nsummary: l\nchanges: []\n".into(),
+                delivery_override_json: None,
+                created_at_ms: now,
+                approved_at_ms: Some(now),
+            })
+            .unwrap();
+        store
+            .upsert_change(&Change {
+                id: "ch-leak".into(),
+                run_id: "run-leak".into(),
+                plan_id: "plan-leak".into(),
+                slug: "ch-leak".into(),
+                title: "Leak change".into(),
+                target_repos: vec!["repo-leaky-ok".into(), "repo-leaky-err".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: leaky_ws,
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::Running,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now,
+                updated_at_ms: now,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        for (pr_id, repo_id, slug, num) in [
+            ("pr-leaky-ok", "repo-leaky-ok", "leaky-ok-repo", 501),
+            ("pr-leaky-err", "repo-leaky-err", "leaky-err-repo", 502),
+        ] {
+            store
+                .upsert_change_repo_pr(&ChangeRepoPr {
+                    id: pr_id.into(),
+                    run_id: "run-leak".into(),
+                    plan_id: "plan-leak".into(),
+                    change_id: "ch-leak".into(),
+                    repo_id: repo_id.into(),
+                    repo_slug: slug.into(),
+                    delivery_mode: DeliveryMode::RemotePr,
+                    branch: "factory/leak-test".into(),
+                    base_branch: "main".into(),
+                    merge_order: 0,
+                    pr_number: Some(num),
+                    pr_url: Some(format!("https://github.com/test/{slug}/pull/{num}")),
+                    pr_title: None,
+                    checks_summary: None,
+                    last_polled_at_ms: None,
+                    last_poll_error: None,
+                    expected_head_sha: Some("abc1234567890".into()),
+                    remote_head_sha: None,
+                    pre_push_remote_sha: None,
+                    pending_push_head_sha: None,
+                    parent_change_id: None,
+                    branch_point_sha: None,
+                    restack_state: RestackState::default(),
+                    merge_commit_sha: None,
+                    state: ChangePrState::Open,
+                    cursor_json: "{}".into(),
+                    hidden_at_ms: None,
+                    updated_at_ms: now,
+                })
+                .unwrap();
+        }
+    }
+
+    // Poll BOTH leaky PRs via live HTTP endpoint `POST /api/prs/{id}/poll`!
+    let poll_ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/prs/pr-leaky-ok/poll")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_ok_resp.status(), StatusCode::OK);
+    let poll_ok_body = String::from_utf8(
+        axum::body::to_bytes(poll_ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        poll_ok_body.contains("[REDACTED_SECRET]")
+            && !poll_ok_body.contains("SECRET_LEAKY_OK_9999"),
+        "leaky pr.poll success MUST be scrubbed in HTTP response:\n{poll_ok_body}"
+    );
+
+    let poll_err_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/prs/pr-leaky-err/poll")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(poll_err_resp.status(), StatusCode::OK);
+    let poll_err_body = String::from_utf8(
+        axum::body::to_bytes(poll_err_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !poll_err_body.contains("SECRET_LEAKY_ERR_8888"),
+        "leaky pr.poll JSON-RPC error MUST be scrubbed in HTTP response:\n{poll_err_body}"
+    );
+
+    // Inspect persisted SQLite PR rows, fresh `GET /api/state`, AND `export_bundle` AFTER polling!
+    let post_state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let post_state_text = String::from_utf8(
+        axum::body::to_bytes(post_state_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let (stored_ok_title, stored_err_msg, bundle_json) = {
+        let store = state.store.lock().unwrap();
+        let ok_pr = store.get_change_repo_pr("pr-leaky-ok").unwrap().unwrap();
+        let err_pr = store.get_change_repo_pr("pr-leaky-err").unwrap().unwrap();
         let bundle = store
             .export_bundle(&factory_store::portability::ExportBundleOptions::default())
             .unwrap();
-        serde_json::to_string(&bundle).unwrap()
+        (
+            ok_pr.pr_title.unwrap_or_default(),
+            err_pr.last_poll_error.unwrap_or_default(),
+            serde_json::to_string(&bundle).unwrap(),
+        )
     };
+    assert!(stored_ok_title.contains("[REDACTED_SECRET]"));
+    assert!(stored_err_msg.contains("[REDACTED_SECRET]"));
     assert!(bundle_json.contains("\"pr_plugin_id\":\"github-work\""));
     assert!(bundle_json.contains("\"pr_plugin_id\":\"github-personal\""));
-    assert!(
-        !bundle_json.contains("SECRET_PERSONAL_TOKEN_XYZ")
-            && !bundle_json.contains("SECRET_WORK_EMU_TOKEN_ABC")
-            && !bundle_json.contains("printf")
-    );
+    for secret in [
+        "SECRET_PERSONAL_TOKEN_XYZ",
+        "SECRET_WORK_EMU_TOKEN_ABC",
+        "SECRET_LEAKY_OK_9999",
+        "SECRET_LEAKY_ERR_8888",
+        "printf",
+    ] {
+        assert!(!stored_ok_title.contains(secret));
+        assert!(!stored_err_msg.contains(secret));
+        assert!(
+            !post_state_text.contains(secret),
+            "post-poll /api/state leaked `{secret}`"
+        );
+        assert!(
+            !bundle_json.contains(secret),
+            "post-poll export_bundle leaked `{secret}`"
+        );
+    }
 
     // 6. P1 CLI/YAML Collision Precedence: CLI profile `personal` shadowed by YAML default `personal`
     //    MUST preserve CLI's default status even when another YAML profile `work` is present!
