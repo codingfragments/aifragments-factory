@@ -196,6 +196,7 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -213,6 +214,7 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                pr_plugin_id: None,
             })
             .unwrap();
         store

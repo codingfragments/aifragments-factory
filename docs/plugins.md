@@ -1,95 +1,203 @@
-# Plugin Architecture
+# Plugin Architecture & Configuration Guide
 
-**aifragments-factory** keeps its core **100% vendor-neutral**. Organization-specific infrastructure, internal CLIs, issue trackers, cloud workspaces, and observability platforms attach strictly through the public **Plugin SDK**.
-
----
-
-## 1. Design Principles
-
-1. **Zero Internal Coupling in Core:** No proprietary workspace provider, internal CLI wrapper, or single vendor's telemetry backend ships inside the core orchestrator.
-2. **Language-Agnostic Out-of-Process Plugins:** Plugins run as isolated child processes speaking **JSON-RPC 2.0 over stdio** (similar to MCP / HashiCorp `go-plugin`). Teams can author plugins in TypeScript, Rust, Go, or Python without recompiling the coordinator.
-3. **Capability-Scoped Permissions:** Each plugin declares the exact hooks it implements and the resources/env vars it requires in a `plugin.toml` / `plugin.json` manifest.
-4. **Dogfooded Through the Public API:** Any internal enterprise integrations (for example, Datadog Workspaces, `pup` CLI, or Datadog LLM Observability & Cost Tracking) are built strictly as optional external plugins, continuously validating the public SDK.
+**aifragments-factory** keeps its core **100% vendor-neutral**. Organization-specific infrastructure, GitHub/GitLab PR operations, issue trackers (GitHub Issues, Linear, future Jira), cloud workspaces, and observability platforms attach strictly through out-of-process **JSON-RPC 2.0 over stdio** plugins hosted by `crates/factory-plugins`.
 
 ---
 
-## 2. Plugin Extension Points
+## 1. Mental Model: Factory Plugins vs. Harness Skills, Extensions & MCP Tools
 
-| Interface | Responsibility | Core Built-Ins | Example External / Optional Plugins |
-|---|---|---|---|
-| **`ComputePlugin`** | Provision, discover, start/stop, and resolve SSH endpoints for worker nodes | `local`, `generic-ssh` | Datadog Workspaces, AWS EC2/SSM, GCP, DevPod, Tailscale SSH |
-| **`VcsAndTrackerPlugin`** | Poll PR review/CI/merge state (`pr.poll`), retarget stacked PR bases (`pr.retarget_base`), execute ordered merges (`pr.merge`), and sync trackers (`tracker.poll_issues`, `tracker.comment_pr_link`) | `git-local` (core) | **`plugins/factory-plugin-github/`** & **`plugins/factory-plugin-linear/`** *(shipped external JSON-RPC plugins)*, Jira, GitLab, Bitbucket, Buildkite |
-| **`CliToolPlugin`** | Inject curated CLI tools, credentials hints, and tool schemas into stage bundles | — | `pup` CLI, internal deploy/migration CLIs, cloud CLIs |
-| **`TelemetryAndCostPlugin`** | Consume normalized run/stage/token/cost events for dashboards, alerts, and budgets | `sqlite-ledger` | OpenTelemetry (OTLP), Datadog LLM Observability & Cost Tracking, Prometheus |
-| **`HarnessPlugin`** | Drive additional coding-agent runtimes behind `HarnessAdapter` | `pi.dev`, `generic-pty` | Claude Code, OpenAI Codex CLI, OpenCode, Aider |
+Factory runs two strictly separated planes — the **Coordinator** (`factoryd`) and the **Worker Coding Agent** (`pi.dev`, Claude Code, Codex, etc. inside a Rex pane):
+
+| Dimension | **Factory Plugins** (`~/.aifragments-factory/plugins/*.yaml`) | **Harness Skills** (`SKILL.md`) | **Harness Extensions** (`factory-bridge.ts`) | **Harness MCP Tools** (3-layer allowlist) |
+|---|---|---|---|---|
+| **Where it runs** | **Coordinator** (`factoryd`), out-of-process stdio child | **Worker** (injected into agent prompt/context) | **Worker** (inside coding agent runtime) | **Worker** (inside coding agent session) |
+| **Who invokes it** | Coordinator engine, background watcher, HTTP API, CLI | LLM coding persona follows instructions | LLM calls lifecycle/context tools (`factory_ask`, `factory_emit_artifact`, `factory_get_run_context`) | LLM calls interactive domain tools |
+| **Handles secrets?** | **Yes** — `!command` & `env:VAR` injected strictly into child process env; scrubbed at RPC boundary | **No** — plain Markdown instructions | **No** — zero-inbound read-only bundle files | Explicit 3-layer opt-in allowlist (Global → Project → Persona; `--no-mcp` by default) |
+| **Purpose** | Connect the **orchestrator** to external platforms (PR sensors, merges, issue trackers, telemetry) | Teach an **AI persona** engineering playbooks (`living-docs`, `architecture-check`) | Wire the **AI agent** to Factory gates, artifacts, takeover lease & run context | Give the **AI agent** live interactive tools while coding |
+
+### Plugin Binary vs. Configured Profile (Instance)
+- A **plugin binary/script** (for example `plugins/factory-plugin-github/factory-plugin-github.mjs` or `plugins/factory-plugin-linear/factory-plugin-linear.mjs`) is the reusable executable code.
+- A **plugin profile** (`~/.aifragments-factory/plugins/<id>.yaml`) is a **named configured instance** of that binary with its own `id`, `kind`, `env` secret resolvers, and routing rules (`match_repos`, `default`).
+- One binary can back **as many profiles as you need simultaneously** — e.g. `github-personal`, `github-work`, and `github-client-acme`, or `linear-personal` and `linear-work` — on a single Coordinator without `gh auth switch` or daemon flag restarts.
 
 ---
 
-## 3. Shipped JSON-RPC 2.0 Stdio Host & Reference Plugin
+## 2. Shipped Plugins & Extension Points
 
-The vendor-neutral plugin host lives in **`crates/factory-plugins`** (`JsonRpcStdioPrPlugin` & `JsonRpcStdioTrackerPlugin`), enforcing:
-- **Unified Post-Spawn Deadline:** Bounded timeout covering stdin request delivery, stdout/stderr draining, and child exit wait after spawning the plugin process.
-- **Bounded Output & Overflow Termination:** Enforces a strict stdout byte cap (1 MiB), immediately killing and reaping any child process that overflows the buffer.
-- **Zero Vendor Code in Core:** `crates/factory-*` has zero `gh` / GitHub / Linear / Datadog dependencies.
+| Kind (`kind:`) | Trait / Role | JSON-RPC 2.0 Methods | Shipped Reference Plugins | Planned / Custom Examples |
+|---|---|---|---|---|
+| **`pr_sensor`** | **Delivery & PR loop** (`PrSensorPlugin`): watch open PRs, trigger review-fix cycles, retarget stacked PR bases, run head-SHA-pinned Active Merge, post bot replies | `pr.poll`, `pr.retarget_base`, `pr.merge`, `pr.comment`, `plugin.health` | **`plugins/factory-plugin-github/factory-plugin-github.mjs`** | GitLab, Bitbucket, Gitea |
+| **`tracker`** | **Intake & issue sync** (`TrackerPlugin`): pull external issues into the `Queued` backlog and post idempotent PR links back | `tracker.poll_issues`, `tracker.comment_pr_link`, `plugin.health` | **`plugins/factory-plugin-github/factory-plugin-github.mjs`** *(GitHub Issues)* & **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** *(Linear)* | **Jira**, Shortcut, Azure Boards |
+| *(Future M2/M3)* | `ComputePlugin`, `TelemetryAndCostPlugin`, `ChatIntakePlugin`, `HarnessPlugin` | — | Core built-ins (`local`, `rex`, `pi.dev`, `sqlite-ledger`) | Cloud workspaces, OTel / vendor cost suites, Slack intake |
 
-The first external reference plugin ships at **`plugins/factory-plugin-github/factory-plugin-github.mjs`** (requires an installed, authenticated `gh` CLI) and implements:
-- **PR Sensor & Operations (`PrSensorPlugin`):**
-  - `pr.poll` — Inspects PR state, review comments, strict check conclusions, `approved_and_green_for_head_and_base`, and external merge event detection, returning bounded cursor metadata (head SHA and timestamp).
-  - `pr.retarget_base` — Updates a stacked child PR's base branch after its parent squash-merges.
-  - `pr.merge` — Executes ordered squash/merge/rebase with `mergeCommit.oid` confirmation and head-matched `already_merged_externally` handling.
-- **External Issue Tracker (`TrackerPlugin`, RFC-006 Phase 4):**
-  - `tracker.poll_issues` — Paginates GitHub Issues ascending by `updated_at` (`sort=updated&direction=asc` + `since` + `page`) via `gh api`, filtered by `config.repo` (`owner/repo`), `config.labels` (e.g. `["factory-intake"]`), `config.milestone`, `config.assignee`, and `config.state`, mapping priority labels (`priority:urgent`/`p0`, `priority:high`/`p1`, `priority:low`/`p3`) and returning case-normalized `external_id` (`github:issue:<lowercase-owner/repo>#N`), display `external_key` (`owner/repo#N`), and resumable `next_cursor_json`.
-  - `tracker.comment_pr_link` — Checks the complete paginated comment history (`gh api --paginate --slurp`) for an embedded HTML marker (`<!-- aifragments-factory:pr-link:<url> -->`), validates a credential-free HTTPS URL without query/fragment, and posts once via `gh issue comment --body-file -` on stdin.
+*(Note: `factory-plugin-github.mjs` implements **both** PR sensor and GitHub Issues tracker methods, so it can back `kind: pr_sensor` profiles, `kind: tracker` profiles, or both.)*
 
-### Discovering & Running External Tracker Plugins
+---
 
-The coordinator discovers installed tracker plugins strictly on the local host (rejecting symlinked plugin folders/executables escaping the trusted plugin directory; HTTP callers select only pre-registered `plugin_id` slugs and both `/api/requirements/sync-tracker` and `/api/requirements/{id}/comment-pr-link` are loopback-only, never callable by scoped `intake:write` tokens):
-1. Explicit env override: `FACTORY_TRACKER_PLUGIN_ID` + `FACTORY_TRACKER_PLUGIN_CMD` (+ optional `FACTORY_TRACKER_PLUGIN_ARGS`)
-2. `FACTORY_PLUGINS_DIR/factory-plugin-<id>/factory-plugin-<id>.mjs`
-3. `<config_dir>/plugins/factory-plugin-<id>/factory-plugin-<id>.mjs`
-4. `./plugins/factory-plugin-<id>/factory-plugin-<id>.mjs`
+## 3. Declarative Plugin Registry (`~/.aifragments-factory/plugins/*.yaml`)
 
-Example usage with the shipped GitHub Issues plugin (fish shell):
+`factoryd` automatically loads all `*.yaml` / `*.yml` profiles inside `<config_dir>/plugins/` (default `~/.aifragments-factory/plugins/`) on startup and reloads them live whenever you create, edit, or delete a profile from **Hub → Nodes & Plugins**.
+
+### Profile Schema
+
+```yaml
+id: github-personal           # Canonical lowercase ASCII slug (1..=64 chars, a-z/0-9/-/_; must not start with '-')
+name: GitHub Personal (leika) # Human-friendly display name shown in Hub & dropdowns
+kind: pr_sensor               # "pr_sensor" | "tracker"
+program: node                 # Executable name on PATH or absolute/relative path
+args:                         # CLI arguments (NEVER place secrets here!)
+  - /path/to/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs
+enabled: true                 # Set false to keep config on disk without activating
+default: true                 # Explicit global default for this `kind` (at most one enabled per kind)
+timeout_ms: 30000             # Optional per-request deadline (1000..=120000 ms; default 30000)
+match_repos:                  # Case-insensitive globs matched against repo remote URL & slug
+  - "github.com/codingfragments/*"
+env:                          # Injected STRICTLY into the child process environment:
+  GH_TOKEN: "!gh auth token --user leika"  # !command  -> lazy shell resolver (60s TTL cache)
+  GH_HOST: "github.com"                    # literal   -> plain non-secret value
+  # ALT_TOKEN: "env:HOST_GH_TOKEN"         # env:VAR   -> passthrough from factoryd env
+```
+
+### Multi-Account Examples
+
+#### A. GitHub Personal + GitHub Work EMU + GitHub Enterprise (All Active Simultaneously)
+
+```yaml
+# ~/.aifragments-factory/plugins/github-personal.yaml
+id: github-personal
+name: GitHub Personal (leika)
+kind: pr_sensor
+program: node
+args:
+  - /Users/you/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs
+enabled: true
+default: true
+match_repos:
+  - "github.com/codingfragments/*"
+env:
+  GH_TOKEN: "!gh auth token --user leika"
+```
+
+```yaml
+# ~/.aifragments-factory/plugins/github-work.yaml
+id: github-work
+name: GitHub Work EMU
+kind: pr_sensor
+program: node
+args:
+  - /Users/you/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs
+enabled: true
+default: false
+match_repos:
+  - "github.com/my-work-org/*"
+env:
+  GH_TOKEN: "!gh auth token --user my-work-handle"
+```
+
+```yaml
+# ~/.aifragments-factory/plugins/github-acme.yaml
+id: github-acme
+name: GitHub Enterprise (Acme)
+kind: pr_sensor
+program: node
+args:
+  - /Users/you/aifragments-factory/plugins/factory-plugin-github/factory-plugin-github.mjs
+enabled: true
+match_repos:
+  - "github.acme.internal/*"
+env:
+  GH_HOST: "github.acme.internal"
+  GH_TOKEN: "!op read op://Work/AcmeGH/token"
+```
+
+#### B. Linear Issue Tracker (and Future Jira Tracker)
+
+```yaml
+# ~/.aifragments-factory/plugins/linear-main.yaml
+id: linear-main
+name: Linear (Codigfragments)
+kind: tracker
+program: node
+args:
+  - /Users/you/aifragments-factory/plugins/factory-plugin-linear/factory-plugin-linear.mjs
+enabled: true
+env:
+  LINEAR_API_KEY: "!op read op://Personal/Linear/api_key"
+```
+
+A future **Jira** plugin (`plugins/factory-plugin-jira/`) attaches with the exact same `kind: tracker` YAML schema implementing `tracker.poll_issues`, `tracker.comment_pr_link`, and `plugin.health`:
+
+```yaml
+# ~/.aifragments-factory/plugins/jira-work.yaml (future Jira plugin example)
+id: jira-work
+name: Jira Cloud (Work)
+kind: tracker
+program: node
+args:
+  - /Users/you/aifragments-factory/plugins/factory-plugin-jira/factory-plugin-jira.mjs
+enabled: true
+env:
+  JIRA_BASE_URL: "https://my-org.atlassian.net"
+  JIRA_EMAIL: "you@company.com"
+  JIRA_API_TOKEN: "!op read op://Work/Jira/api_token"
+```
+
+---
+
+## 4. How the Coordinator Picks a PR Plugin (4-Tier Binding Precedence)
+
+For every repository PR operation (`pr.poll`, `pr.merge`, `pr.retarget_base`, `pr.comment`, stacked restack, and `auto` delivery-mode detection), `PrPluginRegistry` resolves the plugin in strict order:
+
+1. **Repository Override (`Repository.pr_plugin_id`)** — Configured in **Hub → Projects → Edit Repository → PR Plugin Profile Override**. Highest precedence; ideal when one multi-repo Project spans multiple GitHub accounts.
+2. **Project Default (`Project.pr_plugin_id`)** — Configured in **Hub → Projects → Default PR Plugin Profile**.
+3. **Automatic `match_repos` Glob Rules** — Checked across enabled profiles in deterministic alphabetical order by `id` against normalized repo remote URLs (`git_url` or transport-probed `git remote get-url origin`) and repo slug (e.g. `github.com/codingfragments/todoapp`, `codingfragments/todoapp`, `todoapp`).
+4. **Global Default Fallback** — Uses the single enabled profile marked `default: true`, or the sole enabled profile if only one exists.
+
+> **Fail-Closed Guarantee:** If a Repository or Project explicitly binds a plugin ID that is missing or disabled, the Coordinator **fails closed with an explicit error** rather than silently routing PR operations to another account or converting delivery to `local_branch`.
+
+*(Scope note: Coordinator-owned PR operations always use the resolved profile's `GH_TOKEN`. Inside a worker's `push_pr` stage, `git push` itself relies on the repo's Git remote / `~/.ssh/config` host setup because worker Execution Bundles are strictly secret-free.)*
+
+---
+
+## 5. Managing Profiles in the Web UI & CLI
+
+### Web Hub (**Hub → Nodes & Plugins**)
+- **Create:** Click **+ New Plugin Profile** to open the profile editor with 1-click quick-start templates (**GitHub PR Sensor**, **GitHub Issues Tracker**, **Linear Tracker**, **Custom JSON-RPC**).
+- **Edit Without Exposing Secrets:** Existing environment variables display as `Kept on disk (!command (redacted))` — saving changes to `match_repos`, `enabled`, or `default` preserves existing on-disk secrets verbatim (`keep_existing: true`) without ever sending raw tokens or `!command` strings to the browser. Click **Replace** on any row only when you want to change its value.
+- **Live Test (`Test` button):** Forces fresh `!command` resolution and invokes `plugin.health`, displaying live latency and authenticated account identity (e.g. `Authenticated with GitHub as @leika` or `Authenticated with Linear as Stefan Marx`).
+- **Delete:** Removes the YAML file and reloads live; blocked (`409 Conflict`) while any Project or Repository explicitly binds that profile.
+- **Per-Project / Per-Repo Binding:** Assign overrides in **Hub → Projects** (**Default PR Plugin Profile** and **Edit Repository → PR Plugin Profile Override**).
+
+### CLI (`fish` shell)
 
 ```fish
-# Preview labeled GitHub Issues without mutating SQLite or advancing cursor
-factory req sync --project atlas --plugin github --repo acme/api --label factory-intake --dry-run
+# List built-in adapters + configured external plugin profiles (secrets redacted)
+factory plugin list
 
-# Import idempotently into the Queued backlog (0 worktrees, 0 tokens, org/repo#N badge)
-factory req sync --project atlas --plugin github --repo acme/api --label factory-intake --target-repo api
+# Test a PR sensor or tracker profile (forces fresh !command evaluation)
+factory plugin test github-personal
+factory plugin test linear-main
 
-# Optionally post an idempotent PR link comment back to the upstream issue
+# Sync issues from a configured tracker profile into the Queued backlog
+factory req sync --project atlas --plugin github-issues --repo acme/api --label factory-intake --dry-run
+factory req sync --project aifactory --plugin linear-main --config-json '{"team":"COD","states":["Backlog","Todo"]}' --target-repo aifragments-factory
+
+# Post an idempotent PR link comment back to the upstream issue
 factory req comment-pr req-1234abcd --pr-url https://github.com/acme/api/pull/99 --pr-number 99
 ```
 
-The second shipped external tracker plugin lives at **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** (RFC-006 Phase 5 — zero Linear code inside `crates/factory-*`). It authenticates strictly via the coordinator environment variable `LINEAR_API_KEY` (never in CLI argv or `config` JSON), maps Linear's immutable issue UUID to `linear:issue:<uuid>` and `LIN-NNN` to `external_key`, maps Linear priorities `1/2/3/4` to `urgent/high/normal/low`, safely truncates titles (`> 300` UTF-8 bytes) and descriptions (`> 65,536` UTF-8 bytes) on Unicode code-point boundaries and normalizes/deduplicates labels (`<= 32` labels, `<= 64` UTF-8 bytes each, control characters stripped) to match coordinator intake bounds (`metadata_json.title_truncated` / `description_truncated` / `labels_truncated`), bounds aggregate responses below the coordinator's 1 MiB JSON-RPC cap, and implements bounded descending-window GraphQL pagination plus idempotent PR-link comments:
-
-```fish
-# Set Linear API key in the coordinator environment (never in config JSON or argv)
-set -x LINEAR_API_KEY lin_api_...
-
-# Preview labeled Linear issues for team ENG without mutating SQLite
-factory req sync --project atlas --plugin linear --config-json '{"team":"ENG","states":["Todo","Backlog"],"labels":["factory-intake"]}' --target-repo api --dry-run
-
-# Import idempotently into the Queued backlog with LIN-NNN badges
-factory req sync --project atlas --plugin linear --config-json '{"team":"ENG","states":["Todo","Backlog"],"labels":["factory-intake"]}' --target-repo api
-
-# Post an idempotent PR link comment back to the Linear issue
-factory req comment-pr req-5678efgh --pr-url https://github.com/acme/api/pull/99 --pr-number 99
-```
-
-Wire PR sensors into `factoryd` at the composition root via `FACTORY_PR_PLUGIN_CMD` and `FACTORY_PR_PLUGIN_ARGS` (see [Quickstart](quickstart.md)).
+### Legacy CLI / Environment Overrides (Still Supported)
+- `--pr-plugin <cmd> --pr-plugin-arg <arg> --pr-plugin-id <id>` (source `cli_flag`, takes priority over a same-ID YAML profile).
+- `FACTORY_PR_PLUGIN_CMD` / `FACTORY_PR_PLUGIN_ARGS` (source `env_var`).
+- Legacy tracker auto-discovery (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/factory-plugin-<id>/`, `./plugins/factory-plugin-<id>/`).
 
 ---
 
-## 4. Lifecycle & Protocol Contract (High-Level)
+## 6. Security Invariants
 
-```text
-Coordinator Daemon <--(JSON-RPC 2.0 over stdio)--> Plugin Process
-  1. initialize(config, capabilities) -> manifest + supported hooks
-  2. hook invocation (e.g. compute.resolve_ssh, telemetry.emit_batch, vcs.open_pr)
-  3. healthcheck() / shutdown()
-```
-
-- **Crash Isolation:** A failing telemetry or tracker plugin never crashes the coordinator or kills active agent runs; failures surface visibly in the UI plugin status bar and logs.
-- **Registry Visibility:** Every installed plugin (including built-in core adapters) appears in the Browser UI **Plugins** view with its version, declared capabilities, health state, and configuration status.
+1. **Local Operator-Owned Config Only:** `plugins/*.yaml` files are read strictly from `<config_dir>/plugins/` using a kernel-pinned directory handle (`O_DIRECTORY | O_NOFOLLOW` + `openat(..., O_NOFOLLOW | O_NONBLOCK)` + `fstat` regular-file check + 64 KiB cap) and written with mode `0600`.
+2. **Zero Secret Persistence or Leakage:** Resolved `!command` and `env:VAR` secrets live only in a 60-second volatile in-memory TTL cache, are injected strictly into child process `env` (never CLI argv), are **never** stored in SQLite, **never** returned in `/api/state`, and **never** included in `factory export` bundles (exports preserve only logical non-secret `pr_plugin_id` bindings).
+3. **Secret-Safe RPC Response Boundary:** `JsonRpcStdioPrPlugin` & `JsonRpcStdioTrackerPlugin` suppress raw stderr for credential-bearing plugins and recursively scrub any accidentally echoed resolved credentials across JSON values **and** object keys (failing closed on key collisions) before data enters HTTP responses or SQLite.
+4. **Forbidden Loader Variables:** Validation rejects `LD_*`, `DYLD_*`, `NODE_OPTIONS`, `IFS`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `PYTHONSTARTUP`, `PYTHONPATH`, `PERL5OPT`, `RUBYOPT`, and `GCONV_PATH` case-insensitively.
+5. **Cancellation-Safe Subprocess Cleanup:** `!command` resolvers execute in an isolated process group (`process_group(0)`) guarded by an RAII `Drop` handler that terminates the entire process group (`-pgid`) and aborts stderr readers on 5s timeout, 8 KiB stdout overflow, non-zero exit, validation error, or future cancellation.
+6. **Loopback & CSRF Protection:** All `/api/plugins/*` mutation & test endpoints reject scoped bearer tokens (loopback operator only), enforce exact `Content-Type: application/json` (on POST/PUT), and validate strict RFC 6454 loopback `Origin` headers.

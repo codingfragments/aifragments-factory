@@ -42,6 +42,7 @@
 		workflow_id: 'feature-sdlc-v2',
 		memory_root: '',
 		default_harness_id: '',
+		pr_plugin_id: '',
 		trust_project_pi: false,
 		trust_project_workflows: false,
 		strict_arch_blocking: false,
@@ -77,12 +78,17 @@
 			p.workflow_id,
 			p.memory_root,
 			p.default_harness_id ?? null,
+			p.pr_plugin_id ?? null,
 			p.trust_project_pi,
 			p.trust_project_workflows,
 			p.strict_arch_blocking,
 			p.pr_auto_reply ?? true
 		]);
 	}
+
+	const prPluginProfiles = $derived(
+		(missionStore.snapshot.plugin_profiles ?? []).filter((p) => p.kind === 'pr_sensor')
+	);
 
 	function loadDraftFromProject(p: Project) {
 		const next = draftFromProject(p);
@@ -270,6 +276,7 @@
 	let repoMemoryPathsText = $state('');
 	let repoApprovalPolicyDraft = $state<RepoApprovalPolicy>('allow_green_without_review_rule');
 	let repoDeliveryModeDraft = $state<RepositoryDeliveryMode>('auto');
+	let repoPrPluginIdDraft = $state('');
 	let savingRepo = $state(false);
 	let repoError = $state<string | null>(null);
 	let deleteConfirmSlug = $state('');
@@ -320,7 +327,8 @@
 					arch_role: repoRoleDraft,
 					in_repo_memory_paths: parseMemoryPaths(repoMemoryPathsText),
 					approval_policy: repoApprovalPolicyDraft,
-					delivery_mode: repoDeliveryModeDraft
+					delivery_mode: repoDeliveryModeDraft,
+					pr_plugin_id: repoPrPluginIdDraft
 				})
 			: {}
 	);
@@ -335,6 +343,7 @@
 		repoMemoryPathsText = (repo.in_repo_memory_paths ?? []).join('\n');
 		repoApprovalPolicyDraft = repo.approval_policy ?? 'allow_green_without_review_rule';
 		repoDeliveryModeDraft = repo.delivery_mode ?? 'auto';
+		repoPrPluginIdDraft = repo.pr_plugin_id ?? '';
 		repoError = null;
 		savingRepo = false;
 		repoDialogEl?.showModal();
@@ -570,6 +579,27 @@
 											{hp.name} ({hp.id}){isWorkflowExecutableHarness(hp) ? '' : ' — Rex test only'}
 										</option>
 									{/each}
+								</select>
+							</label>
+
+							<label class="space-y-1 block sm:col-span-3">
+								<span class="text-[11px] font-medium text-ctp-subtext1">
+									Default PR Plugin Profile (Phase D6 — multi-account routing)
+								</span>
+								<select
+									bind:value={draft.pr_plugin_id}
+									onchange={() => markLocalEdit('pr_plugin_id')}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+								>
+									<option value="">Auto-match (`match_repos` rules → global default)</option>
+									{#each prPluginProfiles as prof (prof.id)}
+										<option value={prof.id}>
+											{prof.name} ({prof.id}){prof.enabled ? '' : ' — disabled'}{prof.is_default ? ' [default]' : ''}
+										</option>
+									{/each}
+									{#if draft.pr_plugin_id && !prPluginProfiles.some((p) => p.id === draft.pr_plugin_id)}
+										<option value={draft.pr_plugin_id}>{draft.pr_plugin_id} (unloaded)</option>
+									{/if}
 								</select>
 							</label>
 						</div>
@@ -870,6 +900,23 @@
 					</select>
 				</label>
 			</div>
+			<label class="space-y-1 block">
+				<span class="text-ctp-subtext1">PR Plugin Profile Override (highest precedence)</span>
+				<select
+					bind:value={repoPrPluginIdDraft}
+					class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
+				>
+					<option value="">Inherit Project / `match_repos` / Global Default</option>
+					{#each prPluginProfiles as prof (prof.id)}
+						<option value={prof.id}>
+							{prof.name} ({prof.id}){prof.enabled ? '' : ' — disabled'}{prof.is_default ? ' [default]' : ''}
+						</option>
+					{/each}
+					{#if repoPrPluginIdDraft && !prPluginProfiles.some((p) => p.id === repoPrPluginIdDraft)}
+						<option value={repoPrPluginIdDraft}>{repoPrPluginIdDraft} (unloaded)</option>
+					{/if}
+				</select>
+			</label>
 			<label class="space-y-1 block">
 				<span class="text-ctp-subtext1">In-Repo Memory Paths (read-only relative paths, one per line)</span>
 				<textarea

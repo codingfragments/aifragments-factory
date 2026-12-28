@@ -15,6 +15,7 @@ import type { MemoryProposal } from "./MemoryProposal";
 import type { Node } from "./Node";
 import type { NodeGroup } from "./NodeGroup";
 import type { Plan } from "./Plan";
+import type { PluginProfileSummary } from "./PluginProfileSummary";
 import type { PluginRecord } from "./PluginRecord";
 import type { Project } from "./Project";
 import type { Repository } from "./Repository";
@@ -56,7 +57,11 @@ harness_profiles: Array<HarnessProfile>,
 /**
  * Ordered declarative Persona -> Harness fallback rules evaluated before `HarnessSelection` gates (Phase C).
  */
-harness_fallback_rules: Array<HarnessFallbackRule>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, feedback_items: Array<FeedbackItem>, 
+harness_fallback_rules: Array<HarnessFallbackRule>, memory_docs: Array<MemoryDoc>, memory_proposals: Array<MemoryProposal>, memory_awareness_events: Array<MemoryAwarenessEvent>, plugins: Array<PluginRecord>, 
+/**
+ * Secret-free summaries of loaded declarative/CLI plugin profiles (Phase D6).
+ */
+plugin_profiles: Array<PluginProfileSummary>, feedback_items: Array<FeedbackItem>, 
 /**
  * Operator comments attached to Runs (rendered on the Run detail view and injected into
  * later stage prompts — feedback `fb-37dc8f1d`).

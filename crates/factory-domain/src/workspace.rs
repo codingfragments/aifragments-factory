@@ -252,6 +252,10 @@ pub struct Project {
     /// falling back to Persona preferences when `None`).
     #[serde(default)]
     pub default_harness_id: Option<String>,
+    /// Optional project-level PR sensor/operations plugin profile ID (Phase D6; overridden by
+    /// `Repository.pr_plugin_id`, falling back to `match_repos` rules / global default when `None`).
+    #[serde(default)]
+    pub pr_plugin_id: Option<String>,
     /// Optional project-level default Workflow v2 parameter values (merged over workflow defaults,
     /// overridden by Requirement/Run parameters — Track 2B / `fb-0960371b`).
     #[serde(default)]
@@ -305,6 +309,10 @@ pub struct Repository {
     /// Per-repository delivery mode (`auto` | `remote_pr` | `local_merge` | `local_branch` — Track 2B / `fb-1bbd62e1`).
     #[serde(default)]
     pub delivery_mode: RepositoryDeliveryMode,
+    /// Optional repository-level PR sensor/operations plugin profile ID override (Phase D6;
+    /// takes highest precedence over Project binding, `match_repos`, and global default).
+    #[serde(default)]
+    pub pr_plugin_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

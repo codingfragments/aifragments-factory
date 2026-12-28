@@ -12,6 +12,7 @@ export interface ProjectSettingsDraft {
 	workflow_id: string;
 	memory_root: string;
 	default_harness_id: string;
+	pr_plugin_id: string;
 	trust_project_pi: boolean;
 	trust_project_workflows: boolean;
 	strict_arch_blocking: boolean;
@@ -26,6 +27,7 @@ export interface RepoSettingsDraft {
 	in_repo_memory_paths: string[];
 	approval_policy: RepoApprovalPolicy;
 	delivery_mode: RepositoryDeliveryMode;
+	pr_plugin_id: string;
 }
 
 const ALL_FIELDS: ProjectDraftField[] = [
@@ -33,6 +35,7 @@ const ALL_FIELDS: ProjectDraftField[] = [
 	'workflow_id',
 	'memory_root',
 	'default_harness_id',
+	'pr_plugin_id',
 	'trust_project_pi',
 	'trust_project_workflows',
 	'strict_arch_blocking',
@@ -45,6 +48,7 @@ export function draftFromProject(p: Project): ProjectSettingsDraft {
 		workflow_id: p.workflow_id,
 		memory_root: p.memory_root,
 		default_harness_id: p.default_harness_id ?? '',
+		pr_plugin_id: p.pr_plugin_id ?? '',
 		trust_project_pi: p.trust_project_pi,
 		trust_project_workflows: p.trust_project_workflows,
 		strict_arch_blocking: p.strict_arch_blocking,
@@ -195,6 +199,10 @@ export function buildDirtyProjectPatch(
 		const trimmed = draft.default_harness_id.trim();
 		patch.default_harness_id = trimmed ? trimmed : null;
 	}
+	if (isFieldDirty(baseline, draft, 'pr_plugin_id')) {
+		const trimmed = draft.pr_plugin_id.trim();
+		patch.pr_plugin_id = trimmed ? trimmed : null;
+	}
 	if (isFieldDirty(baseline, draft, 'trust_project_pi')) {
 		patch.trust_project_pi = draft.trust_project_pi;
 	}
@@ -240,6 +248,11 @@ export function buildDirtyRepoPatch(
 	}
 	if (draft.delivery_mode !== (repo.delivery_mode ?? 'auto')) {
 		patch.delivery_mode = draft.delivery_mode;
+	}
+	const nextPrPlugin = draft.pr_plugin_id.trim();
+	const prevPrPlugin = (repo.pr_plugin_id ?? '').trim();
+	if (nextPrPlugin !== prevPrPlugin) {
+		patch.pr_plugin_id = nextPrPlugin ? nextPrPlugin : null;
 	}
 	return patch;
 }

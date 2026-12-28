@@ -212,6 +212,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -228,6 +229,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
                     delivery_mode: Default::default(),
+                    pr_plugin_id: None,
                 },
                 Repository {
                     id: "repo-web".into(),
@@ -241,6 +243,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                     in_repo_memory_paths: vec![],
                     approval_policy: Default::default(),
                     delivery_mode: Default::default(),
+                    pr_plugin_id: None,
                 },
             ],
         )
@@ -621,6 +624,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
             None,
         )
@@ -646,6 +650,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
             None,
         )

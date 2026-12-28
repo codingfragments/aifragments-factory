@@ -22,6 +22,7 @@ fn sample_repos() -> Vec<Repository> {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
         Repository {
             id: "repo-web".into(),
@@ -35,6 +36,7 @@ fn sample_repos() -> Vec<Repository> {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
     ]
 }
@@ -326,6 +328,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -1306,6 +1309,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -1321,6 +1325,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();
@@ -2146,6 +2151,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -2161,6 +2167,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();
@@ -2756,6 +2763,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -2771,6 +2779,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();
@@ -3103,6 +3112,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -3118,6 +3128,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();
@@ -3394,6 +3405,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -3409,6 +3421,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();

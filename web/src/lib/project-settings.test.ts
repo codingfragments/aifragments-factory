@@ -23,6 +23,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 		pr_auto_reply: true,
 		workflow_param_defaults: {},
 		default_harness_id: 'pi-plain',
+		pr_plugin_id: null,
 		created_at_ms: 1000,
 		...overrides
 	};
@@ -41,6 +42,7 @@ function makeRepo(overrides: Partial<Repository> = {}): Repository {
 		in_repo_memory_paths: ['AGENTS.md'],
 		approval_policy: 'allow_green_without_review_rule',
 		delivery_mode: 'auto',
+		pr_plugin_id: null,
 		...overrides
 	};
 }
@@ -196,7 +198,8 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 				arch_role: 'service',
 				in_repo_memory_paths: ['AGENTS.md'],
 				approval_policy: 'allow_green_without_review_rule',
-				delivery_mode: 'auto'
+				delivery_mode: 'auto',
+				pr_plugin_id: ''
 			})
 		).toEqual({});
 
@@ -205,7 +208,8 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			arch_role: 'service',
 			in_repo_memory_paths: ['AGENTS.md'],
 			approval_policy: 'allow_green_without_review_rule',
-			delivery_mode: 'auto'
+			delivery_mode: 'auto',
+			pr_plugin_id: ''
 		});
 		expect(branchOnlyPatch).toEqual({ default_branch: 'develop' });
 		expect('arch_role' in branchOnlyPatch).toBe(false);
@@ -217,8 +221,31 @@ describe('project-settings draft reconciliation (Phase D)', () => {
 			arch_role: 'service',
 			in_repo_memory_paths: ['AGENTS.md'],
 			approval_policy: 'require_approved',
-			delivery_mode: 'auto'
+			delivery_mode: 'auto',
+			pr_plugin_id: ''
 		});
 		expect(policyOnlyPatch).toEqual({ approval_policy: 'require_approved' });
+
+		// Phase D6: Explicit PR plugin binding & clearing back to null
+		const pluginPatch = buildDirtyRepoPatch(repo, {
+			default_branch: 'main',
+			arch_role: 'service',
+			in_repo_memory_paths: ['AGENTS.md'],
+			approval_policy: 'allow_green_without_review_rule',
+			delivery_mode: 'auto',
+			pr_plugin_id: 'github-work'
+		});
+		expect(pluginPatch).toEqual({ pr_plugin_id: 'github-work' });
+
+		const boundRepo = makeRepo({ pr_plugin_id: 'github-work' });
+		const clearPluginPatch = buildDirtyRepoPatch(boundRepo, {
+			default_branch: 'main',
+			arch_role: 'service',
+			in_repo_memory_paths: ['AGENTS.md'],
+			approval_policy: 'allow_green_without_review_rule',
+			delivery_mode: 'auto',
+			pr_plugin_id: ''
+		});
+		expect(clearPluginPatch).toEqual({ pr_plugin_id: null });
 	});
 });

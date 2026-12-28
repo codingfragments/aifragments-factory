@@ -5,8 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use factory_domain::{
-    HarnessProfile, HarnessTypeConfig, ResolvedPersona, WorkflowSpecV2,
-    validate_and_normalize_harness_profile, validate_and_normalize_harness_type_config,
+    HarnessProfile, HarnessTypeConfig, PluginKind, PluginProfileConfig, ResolvedPersona,
+    WorkflowSpecV2, validate_and_normalize_harness_profile,
+    validate_and_normalize_harness_type_config, validate_plugin_profile_config,
 };
 use factory_engine::{BUILTIN_WORKFLOW_YAMLS, load_workflows_from_dir, load_workflows_with_paths};
 use factory_store::FactoryStore;
@@ -23,6 +24,7 @@ pub const WORKFLOWS_SUBDIR: &str = "workflows";
 pub const PERSONAS_SUBDIR: &str = "personas";
 pub const HARNESSES_SUBDIR: &str = "harnesses";
 pub const HARNESS_TYPES_SUBDIR: &str = "harness-types";
+pub const PLUGINS_SUBDIR: &str = "plugins";
 pub const DEFAULT_DB_FILENAME: &str = "state.db";
 pub const DEFAULT_WORK_SUBDIR: &str = "work";
 
@@ -299,6 +301,609 @@ pub fn harnesses_dir(config_dir: &Path) -> PathBuf {
 
 pub fn harness_types_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(HARNESS_TYPES_SUBDIR)
+}
+
+pub fn plugins_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(PLUGINS_SUBDIR)
+}
+
+/// Load and validate all declarative `*.yaml`/`*.yml` plugin profile files inside
+/// `<config_dir>/plugins/` (Phase D6).
+///
+/// Security invariants:
+/// - Rejects symlinked `plugins/` directory or symlinked YAML files (`symlink_metadata`).
+/// - Bounds each file to 64 KiB before parsing.
+/// - Validates IDs, env variable names (forbidding `LD_PRELOAD`/`DYLD_*`/`NODE_OPTIONS`/etc.),
+///   and rejects duplicate IDs or multiple `default: true` profiles of the same `PluginKind`.
+pub const MAX_PLUGIN_YAML_BYTES: u64 = 64 * 1024;
+
+/// A validated plugin profile loaded from `<config_dir>/plugins/` together with its verified
+/// filename and EXACT verbatim on-disk bytes (so rollback restores comments & formatting intact!).
+#[derive(Debug, Clone)]
+pub struct LoadedPluginFile {
+    pub config: PluginProfileConfig,
+    pub filename: String,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Kernel-pinned handle to `<config_dir>/plugins/` retained across the ENTIRE inspection,
+#[cfg(unix)]
+fn clear_posix_errno() -> bool {
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    {
+        unsafe {
+            *libc::__error() = 0;
+        }
+        true
+    }
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        true
+    }
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    {
+        unsafe {
+            *libc::__errno() = 0;
+        }
+        true
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        false
+    }
+}
+
+/// publication, deletion, and rollback lifecycle of a CRUD transaction (Phase D6 P1 #3 & #4)!
+pub struct PinnedPluginsDir {
+    dir_path: PathBuf,
+    #[cfg(unix)]
+    fd: File,
+}
+
+impl PinnedPluginsDir {
+    /// Open an existing `<config_dir>/plugins/` directory pinned via `O_DIRECTORY | O_NOFOLLOW`
+    /// (`Ok(None)` strictly on `NotFound`).
+    pub fn open_existing(config_dir: &Path) -> Result<Option<Self>, String> {
+        let dir = plugins_dir(config_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            match opts.open(&dir) {
+                Ok(fd) => Ok(Some(Self { dir_path: dir, fd })),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(format!(
+                    "refusing or unable to open plugin directory `{}` without following symlinks: {err}",
+                    dir.display()
+                )),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let dir_meta = match fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(format!(
+                        "failed to inspect plugin directory `{}`: {err}",
+                        dir.display()
+                    ));
+                }
+            };
+            if dir_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to load plugin profiles from symlinked directory `{}`",
+                    dir.display()
+                ));
+            }
+            if !dir_meta.is_dir() {
+                return Err(format!(
+                    "plugin config path `{}` exists and is not a directory",
+                    dir.display()
+                ));
+            }
+            Ok(Some(Self { dir_path: dir }))
+        }
+    }
+
+    /// Open (creating if absent) `<config_dir>/plugins/` pinned via `O_DIRECTORY | O_NOFOLLOW`.
+    pub fn open_or_create(config_dir: &Path) -> Result<Self, String> {
+        let dir = plugins_dir(config_dir);
+        if !dir.exists() {
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to create plugins dir `{}`: {e}", dir.display()))?;
+        }
+        Self::open_existing(config_dir)?.ok_or_else(|| {
+            format!(
+                "plugins directory `{}` disappeared immediately after creation",
+                dir.display()
+            )
+        })
+    }
+
+    /// Enumerate YAML entries directly from the pinned directory descriptor (using `fdopendir(dup(fd))`
+    /// and `fstatat(self.fd, ..., AT_SYMLINK_NOFOLLOW)` on Unix so enumeration and `openat` always
+    /// refer to the EXACT same kernel directory inode!).
+    fn list_yaml_filenames(&self) -> Result<Vec<String>, String> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CStr;
+            use std::os::unix::io::AsRawFd;
+
+            let dup_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
+            if dup_fd < 0 {
+                return Err(format!(
+                    "dup() failed on pinned plugins dir `{}`: {}",
+                    self.dir_path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            unsafe {
+                libc::lseek(dup_fd, 0, libc::SEEK_SET);
+            }
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(format!(
+                    "fdopendir() failed on `{}`: {err}",
+                    self.dir_path.display()
+                ));
+            }
+
+            let mut file_names = Vec::new();
+            let mut scan_err: Option<String> = None;
+            loop {
+                // POSIX requires resetting errno to 0 before calling `readdir()` to distinguish
+                // clean EOF (`NULL` with errno == 0) from a directory read error (Phase D6 P2).
+                // On any unlisted Unix target where errno wasn't reset, treat NULL as EOF rather
+                // than failing on stale errno.
+                let errno_cleared = clear_posix_errno();
+                let ent = unsafe { libc::readdir(dirp) };
+                if ent.is_null() {
+                    if errno_cleared {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error().unwrap_or(0) != 0 {
+                            scan_err = Some(format!(
+                                "readdir() failed on `{}`: {err}",
+                                self.dir_path.display()
+                            ));
+                        }
+                    }
+                    break;
+                }
+                let c_name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+                let Ok(name_str) = c_name.to_str() else {
+                    scan_err = Some(format!(
+                        "non-UTF-8 plugin filename in `{}`",
+                        self.dir_path.display()
+                    ));
+                    break;
+                };
+                if name_str == "." || name_str == ".." {
+                    continue;
+                }
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(
+                        self.fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    scan_err = Some(format!(
+                        "fstatat failed on `{}`: {}",
+                        self.dir_path.join(name_str).display(),
+                        std::io::Error::last_os_error()
+                    ));
+                    break;
+                }
+                let ftype = st.st_mode & libc::S_IFMT;
+                if ftype == libc::S_IFLNK {
+                    scan_err = Some(format!(
+                        "refusing to load symlinked plugin config `{}`",
+                        self.dir_path.join(name_str).display()
+                    ));
+                    break;
+                }
+                if ftype != libc::S_IFREG {
+                    continue;
+                }
+                let is_yaml = Path::new(name_str)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                    });
+                if is_yaml {
+                    file_names.push(name_str.to_string());
+                }
+            }
+            unsafe {
+                libc::closedir(dirp);
+            }
+            if let Some(err) = scan_err {
+                return Err(err);
+            }
+            file_names.sort();
+            Ok(file_names)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file_names = Vec::new();
+            let entries = fs::read_dir(&self.dir_path)
+                .map_err(|e| format!("failed to read {}: {e}", self.dir_path.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!("failed to read entry in {}: {e}", self.dir_path.display())
+                })?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to load symlinked plugin config `{}`",
+                        path.display()
+                    ));
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let is_yaml = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                });
+                if is_yaml {
+                    let fname = entry.file_name().into_string().map_err(|_| {
+                        format!("non-UTF-8 plugin filename in `{}`", self.dir_path.display())
+                    })?;
+                    file_names.push(fname);
+                }
+            }
+            file_names.sort();
+            Ok(file_names)
+        }
+    }
+
+    /// Load and validate all YAML profiles via THIS pinned directory handle, retaining each
+    /// file's exact verbatim raw bytes for lossless rollback!
+    pub fn load_profiles(&self) -> Result<Vec<LoadedPluginFile>, String> {
+        use std::io::Read;
+        let file_names = self.list_yaml_filenames()?;
+        let mut out = Vec::with_capacity(file_names.len());
+        let mut seen_ids = BTreeSet::new();
+        let mut default_pr_id: Option<String> = None;
+        let mut default_tracker_id: Option<String> = None;
+
+        for fname in file_names {
+            let display_path = self.dir_path.join(&fname);
+            #[cfg(unix)]
+            let file = {
+                use std::ffi::CString;
+                use std::os::unix::io::{AsRawFd, FromRawFd};
+                let c_name = CString::new(fname.as_str()).map_err(|_| {
+                    format!(
+                        "plugin filename `{}` contains NUL byte",
+                        display_path.display()
+                    )
+                })?;
+                let raw_fd = unsafe {
+                    libc::openat(
+                        self.fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                    )
+                };
+                if raw_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "failed to open plugin profile `{}` via pinned directory handle: {err}",
+                        display_path.display()
+                    ));
+                }
+                unsafe { File::from_raw_fd(raw_fd) }
+            };
+            #[cfg(not(unix))]
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&display_path)
+                .map_err(|e| {
+                    format!(
+                        "failed to open plugin profile `{}`: {e}",
+                        display_path.display()
+                    )
+                })?;
+
+            let fd_meta = file.metadata().map_err(|e| {
+                format!(
+                    "failed to fstat plugin profile `{}`: {e}",
+                    display_path.display()
+                )
+            })?;
+            if !fd_meta.is_file() {
+                return Err(format!(
+                    "refusing non-regular plugin profile `{}`",
+                    display_path.display()
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_PLUGIN_YAML_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    format!(
+                        "failed to read plugin profile `{}`: {e}",
+                        display_path.display()
+                    )
+                })?;
+            if (bytes.len() as u64) > MAX_PLUGIN_YAML_BYTES {
+                return Err(format!(
+                    "plugin profile `{}` exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
+                    display_path.display()
+                ));
+            }
+            let raw = String::from_utf8(bytes.clone()).map_err(|_| {
+                format!(
+                    "plugin profile `{}` is not valid UTF-8",
+                    display_path.display()
+                )
+            })?;
+            let cfg: PluginProfileConfig = serde_yaml::from_str(&raw).map_err(|e| {
+                format!(
+                    "invalid YAML in plugin profile `{}`: {e}",
+                    display_path.display()
+                )
+            })?;
+            validate_plugin_profile_config(&cfg)
+                .map_err(|e| format!("invalid plugin profile `{}`: {e}", display_path.display()))?;
+            if !seen_ids.insert(cfg.id.clone()) {
+                return Err(format!(
+                    "duplicate plugin profile id `{}` in `{}`",
+                    cfg.id,
+                    display_path.display()
+                ));
+            }
+            if cfg.enabled && cfg.default {
+                match cfg.kind {
+                    PluginKind::PrSensor => {
+                        if let Some(ref prev) = default_pr_id {
+                            return Err(format!(
+                                "multiple enabled default pr_sensor plugin profiles (`{prev}` and `{}`)",
+                                cfg.id
+                            ));
+                        }
+                        default_pr_id = Some(cfg.id.clone());
+                    }
+                    PluginKind::Tracker => {
+                        if let Some(ref prev) = default_tracker_id {
+                            return Err(format!(
+                                "multiple enabled default tracker plugin profiles (`{prev}` and `{}`)",
+                                cfg.id
+                            ));
+                        }
+                        default_tracker_id = Some(cfg.id.clone());
+                    }
+                }
+            }
+            out.push(LoadedPluginFile {
+                config: cfg,
+                filename: fname,
+                raw_bytes: bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically write mode-0600 YAML strictly via THIS pinned directory descriptor!
+    pub fn write_file_atomic_0600(
+        &self,
+        filename: &str,
+        yaml_bytes: &[u8],
+        create_exclusive: bool,
+    ) -> Result<(), String> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains('\0')
+            || filename == "."
+            || filename == ".."
+        {
+            return Err(format!("invalid plugin filename `{filename}`"));
+        }
+        if (yaml_bytes.len() as u64) > MAX_PLUGIN_YAML_BYTES {
+            return Err(format!(
+                "plugin profile `{filename}` ({} bytes) exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
+                yaml_bytes.len()
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let tmp_name = format!(".plugin-{}.tmp", Uuid::new_v4().simple());
+            let c_tmp = CString::new(tmp_name.as_str()).map_err(|e| e.to_string())?;
+            let c_dest = CString::new(filename).map_err(|e| e.to_string())?;
+
+            let tmp_fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if tmp_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "failed to create mode-0600 plugin temp file: {err}"
+                ));
+            }
+            let mut tmp_file = unsafe { File::from_raw_fd(tmp_fd) };
+            let write_res = (|| -> Result<(), String> {
+                if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+                    return Err(format!(
+                        "fchmod(0600) failed on plugin temp file: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                tmp_file
+                    .write_all(yaml_bytes)
+                    .map_err(|e| format!("failed writing plugin YAML temp file: {e}"))?;
+                tmp_file
+                    .sync_all()
+                    .map_err(|e| format!("failed syncing plugin YAML temp file: {e}"))?;
+                Ok(())
+            })();
+            drop(tmp_file);
+
+            if let Err(err) = write_res {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                return Err(err);
+            }
+
+            if create_exclusive {
+                let link_rc = unsafe {
+                    libc::linkat(
+                        self.fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_dest.as_ptr(),
+                        0,
+                    )
+                };
+                let link_err = if link_rc != 0 {
+                    Some(std::io::Error::last_os_error())
+                } else {
+                    None
+                };
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+                if let Some(err) = link_err {
+                    return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "plugin file `{filename}` already exists in `{}` — refusing to overwrite another profile",
+                            self.dir_path.display()
+                        )
+                    } else {
+                        format!("failed to publish new plugin profile `{filename}`: {err}")
+                    });
+                }
+            } else {
+                let ren_rc = unsafe {
+                    libc::renameat(
+                        self.fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_dest.as_ptr(),
+                    )
+                };
+                if ren_rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        libc::unlinkat(self.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                    }
+                    return Err(format!(
+                        "failed to replace plugin profile `{filename}`: {err}"
+                    ));
+                }
+            }
+            let _ = self.fd.sync_all();
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            let dest = self.dir_path.join(filename);
+            if create_exclusive && dest.exists() {
+                return Err(format!(
+                    "plugin file `{filename}` already exists in `{}`",
+                    self.dir_path.display()
+                ));
+            }
+            write_file_atomic(&dest, yaml_bytes)
+        }
+    }
+
+    /// Unlink a YAML file strictly via THIS pinned directory descriptor (`unlinkat` on Unix)!
+    pub fn remove_file(&self, filename: &str) -> Result<(), String> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains('\0')
+            || filename == "."
+            || filename == ".."
+        {
+            return Err(format!("invalid plugin filename `{filename}`"));
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+            let c_dest = CString::new(filename).map_err(|e| e.to_string())?;
+            let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), c_dest.as_ptr(), 0) };
+            if rc != 0 {
+                return Err(format!(
+                    "failed to unlink plugin profile `{filename}`: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _ = self.fd.sync_all();
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::remove_file(self.dir_path.join(filename))
+                .map_err(|e| format!("failed to remove plugin profile `{filename}`: {e}"))
+        }
+    }
+}
+
+pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfileConfig>, String> {
+    let Some(pinned) = PinnedPluginsDir::open_existing(config_dir)? else {
+        return Ok(Vec::new());
+    };
+    Ok(pinned
+        .load_profiles()?
+        .into_iter()
+        .map(|f| f.config)
+        .collect())
+}
+
+/// Serialize a validated `PluginProfileConfig` and enforce the `64 KiB` loader cap BEFORE any
+/// filesystem mutation occurs (Phase D6 P1 #4).
+pub fn serialize_plugin_profile_yaml_bounded(cfg: &PluginProfileConfig) -> Result<Vec<u8>, String> {
+    validate_plugin_profile_config(cfg)?;
+    let yaml = serde_yaml::to_string(cfg)
+        .map_err(|e| format!("failed to serialize plugin profile `{}`: {e}", cfg.id))?;
+    let bytes = yaml.into_bytes();
+    if (bytes.len() as u64) > MAX_PLUGIN_YAML_BYTES {
+        return Err(format!(
+            "serialized plugin profile `{}` ({} bytes) exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
+            cfg.id,
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Load and validate all `*.yaml`/`*.yml` HarnessTypeConfig files inside `<config_dir>/harness-types/`.
@@ -983,6 +1588,8 @@ pub fn init_config_dir(
         .map_err(|e| format!("failed to create workflows dir: {e}"))?;
     fs::create_dir_all(personas_dir(config_dir))
         .map_err(|e| format!("failed to create personas dir: {e}"))?;
+    fs::create_dir_all(plugins_dir(config_dir))
+        .map_err(|e| format!("failed to create plugins dir: {e}"))?;
     fs::create_dir_all(config_dir.join(DEFAULT_WORK_SUBDIR))
         .map_err(|e| format!("failed to create work dir: {e}"))?;
 

@@ -389,6 +389,7 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -406,6 +407,7 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                pr_plugin_id: None,
             })
             .unwrap();
         store
@@ -814,6 +816,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -831,6 +834,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                pr_plugin_id: None,
             })
             .unwrap();
         store

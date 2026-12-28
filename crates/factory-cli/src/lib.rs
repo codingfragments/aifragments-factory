@@ -660,8 +660,13 @@ pub enum NodeCommand {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum PluginCommand {
-    /// List registered built-in and external plugins.
+    /// List registered built-in plugins and declarative external plugin profiles.
     List,
+    /// Run a read-only health & authentication test for a configured external plugin profile (Phase D6).
+    Test {
+        /// Plugin profile ID (from `~/.aifragments-factory/plugins/*.yaml` or `--pr-plugin-id`).
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -3293,7 +3298,10 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                 PluginCommand::List => {
                     let snap = client.state().await?;
                     if json {
-                        print_json(&snap.plugins)?;
+                        print_json(&serde_json::json!({
+                            "plugins": snap.plugins,
+                            "plugin_profiles": snap.plugin_profiles,
+                        }))?;
                     } else {
                         for p in &snap.plugins {
                             println!(
@@ -3304,6 +3312,54 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
                                 p.capabilities.join(", ")
                             );
                         }
+                        if !snap.plugin_profiles.is_empty() {
+                            println!("\nConfigured External Plugin Profiles:");
+                            for prof in &snap.plugin_profiles {
+                                let def_tag = if prof.is_default { " [default]" } else { "" };
+                                let match_str = if prof.match_repos.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    prof.match_repos.join(", ")
+                                };
+                                let env_str = if prof.env_keys.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    prof.env_keys
+                                        .iter()
+                                        .map(|e| format!("{}={}", e.key, e.display))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                println!(
+                                    "  {:<22} {:?} ({:?}){} match=[{}] env=[{}]",
+                                    prof.id, prof.status, prof.source, def_tag, match_str, env_str
+                                );
+                            }
+                        }
+                    }
+                }
+                PluginCommand::Test { id } => {
+                    let resp = client.test_plugin(&id).await?;
+                    if json {
+                        print_json(&resp)?;
+                    } else {
+                        let id_str = resp
+                            .identity
+                            .as_deref()
+                            .map(|i| format!(" (identity: {i})"))
+                            .unwrap_or_default();
+                        println!(
+                            "Plugin `{}`: {} ({:?}, {}ms){} — {}",
+                            resp.plugin_id,
+                            if resp.ok { "OK" } else { "FAILED" },
+                            resp.status,
+                            resp.latency_ms,
+                            id_str,
+                            resp.message
+                        );
+                    }
+                    if !resp.ok {
+                        return Ok(1);
                     }
                 }
             }

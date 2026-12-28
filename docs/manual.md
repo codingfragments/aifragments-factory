@@ -487,6 +487,20 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 - **Missing PR Sensor Warning (`waiting_for_external`):**
   - Whenever a non-terminal Run or Change enters `waiting_for_external` (or holds a pending `ExternalWait`) while `factoryd` has no active `pr.poll` sensor plugin attached, an explicit amber warning appears on `/runs/[id]`, `TaskSideDrawer`, the Mindmap inspector, and Board cards (`⚠ No PR sensor`).
 
+### 3.19 Declarative Multi-Account Plugin Registry & Per-Repo Binding (Phase D6)
+- **Declarative `~/.aifragments-factory/plugins/*.yaml` Auto-Loading:**
+  - Place one YAML profile per account/org under `~/.aifragments-factory/plugins/` (auto-loaded by `factoryd run` with no `--pr-plugin` flags required; `--pr-plugin` remains supported as a backward-compatible override).
+  - Supports **Pi-style `!command` secret resolvers** (e.g. `GH_TOKEN: "!gh auth token --user leika"` or `"!op read ..."`), `env:VAR` host passthrough, and plain literals — lazily evaluated per plugin spawn with a 60s volatile in-memory TTL cache, 5s timeout, and 8 KiB stdout cap.
+  - Resolved secrets are injected **strictly** into the plugin child process environment (never CLI argv, never persisted in SQLite, never returned in `/api/state`, and excluded from portable `factory export`).
+- **3-Layer Per-Repository Binding Precedence (Fail-Closed):**
+  1. `Repository.pr_plugin_id` (Hub → Projects → Edit Repository)
+  2. `Project.pr_plugin_id` (Hub → Projects → Default PR Plugin Profile)
+  3. First enabled profile (sorted by `id`) whose `match_repos` glob matches the repository's remote URL or slug (e.g. `github.com/codingfragments/*`)
+  4. Explicit global `default: true` profile (or the sole enabled profile)
+  - Explicitly binding a missing or disabled profile fails closed rather than silently routing PRs to the wrong account.
+- **Health & Auth Testing (Web Hub & CLI):**
+  - Click **Test Plugin** in **Hub → Nodes & Plugins** or run `factory plugin list` / `factory plugin test <id>` (`POST /api/plugins/{id}/test`) to force-refresh `!command` env resolution and verify live authentication (e.g., `Authenticated with GitHub as @leika`).
+
 ---
 
 ## 4. Regenerating Documentation Screenshots (Contributors)

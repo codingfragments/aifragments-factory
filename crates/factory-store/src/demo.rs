@@ -434,6 +434,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: BASE_TS,
         workflow_param_defaults: Default::default(),
     })?;
@@ -449,6 +450,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: BASE_TS + 1_000,
         workflow_param_defaults: Default::default(),
     })?;
@@ -466,6 +468,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             in_repo_memory_paths: vec!["AGENTS.md".into()],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
         Repository {
             id: "repo-atlas-api".into(),
@@ -479,6 +482,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
         Repository {
             id: "repo-atlas-sdk".into(),
@@ -492,6 +496,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
         Repository {
             id: "repo-atlas-web".into(),
@@ -505,6 +510,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         },
     ];
 

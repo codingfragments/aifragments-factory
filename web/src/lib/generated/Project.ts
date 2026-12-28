@@ -13,6 +13,11 @@ pr_auto_reply: boolean,
  */
 default_harness_id: string | null, 
 /**
+ * Optional project-level PR sensor/operations plugin profile ID (Phase D6; overridden by
+ * `Repository.pr_plugin_id`, falling back to `match_repos` rules / global default when `None`).
+ */
+pr_plugin_id: string | null, 
+/**
  * Optional project-level default Workflow v2 parameter values (merged over workflow defaults,
  * overridden by Requirement/Run parameters — Track 2B / `fb-0960371b`).
  */

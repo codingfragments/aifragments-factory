@@ -26,6 +26,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				strict_arch_blocking: false,
 				pr_auto_reply: true,
 				default_harness_id: null,
+				pr_plugin_id: null,
 				workflow_param_defaults: {},
 				created_at_ms: BASE
 			},
@@ -40,6 +41,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				strict_arch_blocking: false,
 				pr_auto_reply: true,
 				default_harness_id: null,
+				pr_plugin_id: null,
 				workflow_param_defaults: {},
 				created_at_ms: BASE + 1_000
 			}
@@ -56,7 +58,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				arch_role: 'monorepo-core',
 				in_repo_memory_paths: [],
 				approval_policy: 'allow_green_without_review_rule',
-				delivery_mode: 'auto'
+				delivery_mode: 'auto',
+				pr_plugin_id: null
 			},
 			{
 				id: 'repo-atlas-api',
@@ -69,7 +72,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				arch_role: 'backend-api',
 				in_repo_memory_paths: [],
 				approval_policy: 'allow_green_without_review_rule',
-				delivery_mode: 'auto'
+				delivery_mode: 'auto',
+				pr_plugin_id: null
 			},
 			{
 				id: 'repo-atlas-sdk',
@@ -82,7 +86,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				arch_role: 'client-sdk',
 				in_repo_memory_paths: [],
 				approval_policy: 'allow_green_without_review_rule',
-				delivery_mode: 'auto'
+				delivery_mode: 'auto',
+				pr_plugin_id: null
 			},
 			{
 				id: 'repo-atlas-web',
@@ -95,7 +100,8 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				arch_role: 'frontend-web',
 				in_repo_memory_paths: [],
 				approval_policy: 'allow_green_without_review_rule',
-				delivery_mode: 'auto'
+				delivery_mode: 'auto',
+				pr_plugin_id: null
 			}
 		],
 		nodes: [
@@ -2017,6 +2023,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				message: 'Records retroactive token, failover, and gate timing metrics'
 			}
 		],
+		plugin_profiles: [],
 		feedback_items: [
 			{
 				id: 'fb-demo-1',

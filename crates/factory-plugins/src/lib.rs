@@ -4,19 +4,28 @@
 //! External PR sensors and PR operations (`pr.poll`, `pr.retarget_base`, `pr.merge`) attach cleanly
 //! behind `PrSensorPlugin` via `JsonRpcStdioPrPlugin`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use factory_domain::{
-    ChangePrState, ExternalEvent, MergeMode, PrChecksSummary, PrReviewStatus, RequirementPriority,
+    ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrReviewStatus,
+    RequirementPriority, classify_plugin_env_value, is_sensitive_env_key,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+pub mod env_resolver;
+pub mod registry;
+
+pub use env_resolver::PluginEnvResolver;
+pub use registry::{PrPluginRegistry, RegisteredPrPlugin};
 
 /// Maximum JSON-RPC stdout response payload accepted from an external plugin (1 MiB).
 pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -155,6 +164,17 @@ pub struct PrMergeResponse {
     pub head_sha: Option<String>,
 }
 
+/// Result of a read-only `plugin.health` / authentication probe (Phase D6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHealthCheck {
+    pub ok: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    pub message: String,
+}
+
 /// Vendor-neutral external PR sensor & operations contract (RFC-004 §6.1).
 #[async_trait]
 pub trait PrSensorPlugin: Send + Sync {
@@ -177,6 +197,21 @@ pub trait PrSensorPlugin: Send + Sync {
         Ok(PrCommentResponse {
             commented: false,
             comment_url: None,
+        })
+    }
+
+    /// Optional read-only `plugin.health` check verifying credentials & binary reachability (Phase D6).
+    async fn health_check(&self, _force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        Ok(PluginHealthCheck {
+            ok: true,
+            capabilities: vec![
+                "pr.poll".into(),
+                "pr.retarget_base".into(),
+                "pr.merge".into(),
+                "pr.comment".into(),
+            ],
+            identity: None,
+            message: format!("Plugin `{}` is registered and active.", self.plugin_id()),
         })
     }
 }
@@ -204,12 +239,15 @@ struct JsonRpcErrorObj {
 }
 
 /// Out-of-process JSON-RPC 2.0 stdio plugin client with a unified deadline covering
-/// stdin delivery, concurrent stdout/stderr draining, immediate overflow kill, and exit wait (P1 #10).
+/// stdin delivery, concurrent stdout/stderr draining, immediate overflow kill, and exit wait (P1 #10),
+/// plus lazy secret-safe child-process environment resolution (`!command` / `env:VAR` — Phase D6).
 #[derive(Debug)]
 pub struct JsonRpcStdioPrPlugin {
     plugin_id: String,
     program: PathBuf,
     args: Vec<String>,
+    env_specs: BTreeMap<String, String>,
+    env_resolver: Arc<PluginEnvResolver>,
     timeout: Duration,
     next_id: AtomicU64,
 }
@@ -224,9 +262,21 @@ impl JsonRpcStdioPrPlugin {
             plugin_id: plugin_id.into(),
             program: program.into(),
             args,
+            env_specs: BTreeMap::new(),
+            env_resolver: Arc::new(PluginEnvResolver::new()),
             timeout: DEFAULT_PLUGIN_TIMEOUT,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_env_specs(
+        mut self,
+        env_specs: BTreeMap<String, String>,
+        env_resolver: Arc<PluginEnvResolver>,
+    ) -> Self {
+        self.env_specs = env_specs;
+        self.env_resolver = env_resolver;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -243,6 +293,23 @@ impl JsonRpcStdioPrPlugin {
         method: &str,
         params: &P,
     ) -> PluginResult<R> {
+        self.call_with_refresh(method, params, false).await
+    }
+
+    async fn call_with_refresh<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: &P,
+        force_refresh_env: bool,
+    ) -> PluginResult<R> {
+        let resolved_env = if self.env_specs.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.env_resolver
+                .resolve_all(&self.plugin_id, &self.env_specs, force_refresh_env)
+                .await?
+        };
+
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut payload = serde_json::to_vec(&JsonRpcRequest {
             jsonrpc: "2.0",
@@ -256,13 +323,17 @@ impl JsonRpcStdioPrPlugin {
         })?;
         payload.push(b'\n');
 
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Inject resolved `!command` / `env:VAR` secrets STRICTLY into child process env (never argv)!
+        if !resolved_env.is_empty() {
+            cmd.envs(&resolved_env);
+        }
+        let mut child = cmd.spawn()?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
@@ -346,25 +417,57 @@ impl JsonRpcStdioPrPlugin {
             }
         };
 
+        // Collect ALL non-empty resolved secret values (`!command`, `env:VAR`, or sensitive keys)
+        // with NO minimum length threshold, and track `has_secret_env` independently so stderr is
+        // always suppressed for credential-bearing plugins (Phase D6 P0)!
+        let mut has_secret_env = false;
+        let mut secret_values: Vec<String> = Vec::new();
+        for (k, v) in &resolved_env {
+            let raw_spec = self.env_specs.get(k).map(String::as_str).unwrap_or("");
+            let is_secret = matches!(
+                classify_plugin_env_value(raw_spec),
+                PluginEnvValueKind::Command | PluginEnvValueKind::EnvPassthrough
+            ) || is_sensitive_env_key(k);
+            if is_secret {
+                has_secret_env = true;
+                if !v.is_empty() {
+                    secret_values.push(v.clone());
+                }
+            }
+        }
+        // Sort longest secrets first so overlapping substrings scrub deterministically!
+        secret_values.sort_by_key(|s| std::cmp::Reverse(s.len()));
+
         if !status.success() {
+            let raw_stderr = String::from_utf8_lossy(&err_buf).trim().to_string();
+            let safe_stderr = if has_secret_env {
+                // Never propagate raw stderr from credential-bearing plugin runs!
+                "(stderr redacted for credential-bearing plugin)".to_string()
+            } else {
+                scrub_secrets_from_str(&raw_stderr, &secret_values)
+            };
             return Err(PluginError::ProcessFailed {
                 plugin_id: self.plugin_id.clone(),
                 code: status.code(),
-                stderr: String::from_utf8_lossy(&err_buf).trim().to_string(),
+                stderr: safe_stderr,
             });
         }
 
         let rpc: JsonRpcResponse =
             serde_json::from_slice(&out_buf).map_err(|e| PluginError::Protocol {
                 plugin_id: self.plugin_id.clone(),
-                reason: format!("malformed JSON-RPC response: {e}"),
+                reason: scrub_secrets_from_str(
+                    &format!("malformed JSON-RPC response: {e}"),
+                    &secret_values,
+                ),
             })?;
         if rpc.jsonrpc != "2.0" || rpc.id != Some(req_id) {
             return Err(PluginError::Protocol {
                 plugin_id: self.plugin_id.clone(),
                 reason: format!(
                     "mismatched JSON-RPC envelope (jsonrpc={}, id={:?}, expected={req_id})",
-                    rpc.jsonrpc, rpc.id
+                    scrub_secrets_from_str(&rpc.jsonrpc, &secret_values),
+                    rpc.id
                 ),
             });
         }
@@ -379,18 +482,75 @@ impl JsonRpcStdioPrPlugin {
             return Err(PluginError::RpcError {
                 plugin_id: self.plugin_id.clone(),
                 code: err.code,
-                message: err.message,
+                message: scrub_secrets_from_str(&err.message, &secret_values),
             });
         }
-        let result_val = rpc.result.ok_or_else(|| PluginError::Protocol {
+        let mut result_val = rpc.result.ok_or_else(|| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
             reason: "JSON-RPC response missing both result and error".into(),
         })?;
+        // Recursively scrub BOTH JSON values AND object keys before deserializing (failing closed
+        // if scrubbing an object key would create a colliding/ambiguous key)!
+        if !secret_values.is_empty() {
+            scrub_secrets_in_json(&mut result_val, &secret_values).map_err(|reason| {
+                PluginError::Protocol {
+                    plugin_id: self.plugin_id.clone(),
+                    reason,
+                }
+            })?;
+        }
         serde_json::from_value(result_val).map_err(|e| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
-            reason: format!("failed decoding method `{method}` result: {e}"),
+            reason: scrub_secrets_from_str(
+                &format!("failed decoding method `{method}` result: {e}"),
+                &secret_values,
+            ),
         })
     }
+}
+
+fn scrub_secrets_from_str(input: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for secret in secrets {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED_SECRET]");
+        }
+    }
+    out
+}
+
+fn scrub_secrets_in_json(value: &mut serde_json::Value, secrets: &[String]) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = scrub_secrets_from_str(s, secrets);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_secrets_in_json(item, secrets)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            let mut clean = serde_json::Map::with_capacity(old.len());
+            for (k, mut val) in old {
+                let clean_k = scrub_secrets_from_str(&k, secrets);
+                scrub_secrets_in_json(&mut val, secrets)?;
+                if clean.contains_key(&clean_k) {
+                    return Err(
+                        "plugin response JSON object key contained resolved secret causing key collision"
+                            .to_string(),
+                    );
+                }
+                clean.insert(clean_k, val);
+            }
+            *map = clean;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -429,6 +589,28 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
             Err(PluginError::RpcError { code: -32601, .. }) => Ok(PrCommentResponse {
                 commented: false,
                 comment_url: None,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn health_check(&self, force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        let empty = serde_json::json!({});
+        match self
+            .call_with_refresh::<_, PluginHealthCheck>("plugin.health", &empty, force_refresh_env)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(PluginHealthCheck {
+                ok: true,
+                capabilities: vec![
+                    "pr.poll".into(),
+                    "pr.retarget_base".into(),
+                    "pr.merge".into(),
+                    "pr.comment".into(),
+                ],
+                identity: None,
+                message: "Plugin binary reachable and env resolved (legacy protocol without plugin.health)".into(),
             }),
             Err(err) => Err(err),
         }
@@ -518,6 +700,19 @@ pub trait TrackerPlugin: Send + Sync {
         &self,
         req: &TrackerCommentPrLinkRequest,
     ) -> PluginResult<TrackerCommentPrLinkResponse>;
+
+    /// Optional read-only `plugin.health` check verifying tracker credentials & reachability (Phase D6).
+    async fn health_check(&self, _force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        Ok(PluginHealthCheck {
+            ok: true,
+            capabilities: vec![
+                "tracker.poll_issues".into(),
+                "tracker.comment_pr_link".into(),
+            ],
+            identity: None,
+            message: format!("Tracker plugin `{}` is registered.", self.plugin_id()),
+        })
+    }
 }
 
 /// Out-of-process JSON-RPC 2.0 stdio tracker plugin client reusing the bounded stdio transport.
@@ -535,6 +730,15 @@ impl JsonRpcStdioTrackerPlugin {
         Self {
             inner: JsonRpcStdioPrPlugin::new(plugin_id, program, args),
         }
+    }
+
+    pub fn with_env_specs(
+        mut self,
+        env_specs: BTreeMap<String, String>,
+        env_resolver: Arc<PluginEnvResolver>,
+    ) -> Self {
+        self.inner = self.inner.with_env_specs(env_specs, env_resolver);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -565,6 +769,29 @@ impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
         req: &TrackerCommentPrLinkRequest,
     ) -> PluginResult<TrackerCommentPrLinkResponse> {
         self.inner.call("tracker.comment_pr_link", req).await
+    }
+
+    async fn health_check(&self, force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        let empty = serde_json::json!({});
+        match self
+            .inner
+            .call_with_refresh::<_, PluginHealthCheck>("plugin.health", &empty, force_refresh_env)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(PluginHealthCheck {
+                ok: true,
+                capabilities: vec![
+                    "tracker.poll_issues".into(),
+                    "tracker.comment_pr_link".into(),
+                ],
+                identity: None,
+                message:
+                    "Tracker plugin binary reachable and env resolved (legacy protocol without plugin.health)"
+                        .into(),
+            }),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -1072,6 +1299,161 @@ if (req.method === 'tracker.poll_issues') {{
             .unwrap();
         assert!(!c2.commented);
         assert!(c2.already_linked);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn scrubs_short_credentials_and_json_object_keys_across_success_and_error_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "factory-short-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mock = tmp.join("short-sec.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+req = json.loads(sys.stdin.read().strip())
+tok = os.environ.get("GH_TOKEN", "")
+mode = os.environ.get("TEST_MODE", "ok")
+if mode == "stderr":
+    sys.stderr.write(f"short stderr leak {tok}\n")
+    sys.exit(2)
+elif mode == "rpc_err":
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": {"code": -32000, "message": f"rpc leak {tok}"}
+    }) + "\n")
+elif mode == "key_leak":
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "issues": [{
+                "external_id": "i-1",
+                "external_key": "K-1",
+                "external_url": "https://example.test/1",
+                "title": "t",
+                "description": "d",
+                "priority": "normal",
+                "labels": [],
+                "target_repo_slugs": [],
+                "metadata_json": { f"key_{tok}": f"val_{tok}" }
+            }],
+            "next_cursor_json": "{}"
+        }
+    }) + "\n")
+elif mode == "key_collision":
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "issues": [{
+                "external_id": "i-1",
+                "external_key": "K-1",
+                "external_url": "https://example.test/1",
+                "title": "t",
+                "description": "d",
+                "priority": "normal",
+                "labels": [],
+                "target_repo_slugs": [],
+                "metadata_json": { f"k_{tok}": "a", "k_[REDACTED_SECRET]": "b" }
+            }],
+            "next_cursor_json": "{}"
+        }
+    }) + "\n")
+else:
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {"ok": True, "capabilities": ["pr.poll"], "identity": f"u:{tok}", "message": f"m:{tok}"}
+    }) + "\n")
+"#;
+        fs::write(&mock, script).unwrap();
+        let resolver = Arc::new(PluginEnvResolver::new());
+
+        // 1. Short 2-byte secret ("qZ") scrubbed from successful health response!
+        let p_ok =
+            JsonRpcStdioPrPlugin::new("short-ok", "python3", vec![mock.display().to_string()])
+                .with_env_specs(
+                    BTreeMap::from([("GH_TOKEN".into(), "!printf 'qZ'".into())]),
+                    Arc::clone(&resolver),
+                );
+        let h = p_ok.health_check(true).await.unwrap();
+        assert!(!h.message.contains("qZ") && h.message.contains("[REDACTED_SECRET]"));
+        assert!(!h.identity.as_deref().unwrap_or("").contains("qZ"));
+
+        // 2. Short 2-byte secret suppressed from stderr on process failure!
+        let p_stderr =
+            JsonRpcStdioPrPlugin::new("short-err", "python3", vec![mock.display().to_string()])
+                .with_env_specs(
+                    BTreeMap::from([
+                        ("GH_TOKEN".into(), "!printf 'qZ'".into()),
+                        ("TEST_MODE".into(), "stderr".into()),
+                    ]),
+                    Arc::clone(&resolver),
+                );
+        let err_s = p_stderr.health_check(true).await.unwrap_err().to_string();
+        assert!(!err_s.contains("qZ") && err_s.contains("redacted"));
+
+        // 3. Short 2-byte secret scrubbed from JSON-RPC error message!
+        let p_rpc =
+            JsonRpcStdioPrPlugin::new("short-rpc", "python3", vec![mock.display().to_string()])
+                .with_env_specs(
+                    BTreeMap::from([
+                        ("GH_TOKEN".into(), "!printf 'qZ'".into()),
+                        ("TEST_MODE".into(), "rpc_err".into()),
+                    ]),
+                    Arc::clone(&resolver),
+                );
+        let rpc_s = p_rpc.health_check(true).await.unwrap_err().to_string();
+        assert!(!rpc_s.contains("qZ") && rpc_s.contains("[REDACTED_SECRET]"));
+
+        // 4. Nested JSON object keys in tracker metadata scrubbed cleanly!
+        let t_key =
+            JsonRpcStdioTrackerPlugin::new("t-key", "python3", vec![mock.display().to_string()])
+                .with_env_specs(
+                    BTreeMap::from([
+                        ("GH_TOKEN".into(), "!printf 'TOK_KEY_77'".into()),
+                        ("TEST_MODE".into(), "key_leak".into()),
+                    ]),
+                    Arc::clone(&resolver),
+                );
+        let polled = t_key
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: "{}".into(),
+                limit: None,
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        let meta_s = serde_json::to_string(&polled.issues[0].metadata_json).unwrap();
+        assert!(!meta_s.contains("TOK_KEY_77") && meta_s.contains("key_[REDACTED_SECRET]"));
+
+        // 5. Key collision after scrubbing fails closed!
+        let t_coll =
+            JsonRpcStdioTrackerPlugin::new("t-coll", "python3", vec![mock.display().to_string()])
+                .with_env_specs(
+                    BTreeMap::from([
+                        ("GH_TOKEN".into(), "!printf 'TOK_KEY_77'".into()),
+                        ("TEST_MODE".into(), "key_collision".into()),
+                    ]),
+                    Arc::clone(&resolver),
+                );
+        let coll_err = t_coll
+            .poll_issues(&TrackerPollIssuesRequest {
+                cursor_json: "{}".into(),
+                limit: None,
+                config: serde_json::json!({}),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(coll_err.contains("key collision"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

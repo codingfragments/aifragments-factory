@@ -6,13 +6,52 @@
 //! - Respects stage-declared transitions (skips `approved_and_green` on workflows like `doc-sync-v2`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use factory_domain::*;
 use factory_memory::sha256_hex;
-use factory_plugins::{PrPollRequest, PrPollResponse, PrSensorPlugin};
+use factory_plugins::{PrPluginRegistry, PrPollRequest, PrPollResponse, PrSensorPlugin};
 use factory_store::FactoryStore;
+use factory_transport::NodeTransport;
 use uuid::Uuid;
+
+/// Transport-neutral, non-blocking origin URL probe (Phase D6 P1):
+/// executes `git remote get-url origin` strictly through `NodeTransport::exec` against the
+/// authoritative resolved repo path (never coordinator-local `Path::exists()` or blocking `Command`)
+/// and ONLY runs when `PrPluginRegistry::needs_remote_probe` says an origin probe is actually needed!
+pub(crate) async fn resolve_pr_plugin_for_repo_via_transport(
+    transport: &dyn NodeTransport,
+    registry: &PrPluginRegistry,
+    project: Option<&Project>,
+    repo: Option<&Repository>,
+    resolved_git_dir: Option<&str>,
+) -> EngineResult<Option<Arc<dyn PrSensorPlugin>>> {
+    let probed_remote = if registry.needs_remote_probe(project, repo)
+        && let Some(dir) = resolved_git_dir.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let argv = [
+            "git".to_string(),
+            "remote".to_string(),
+            "get-url".to_string(),
+            "origin".to_string(),
+        ];
+        match transport
+            .exec(&argv, Some(Path::new(dir)), Duration::from_secs(5))
+            .await
+        {
+            Ok(out) if out.exit_code == 0 => {
+                let u = out.stdout.trim().to_string();
+                if u.is_empty() { None } else { Some(u) }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(registry.resolve_for_repo(project, repo, probed_remote.as_deref())?)
+}
 
 use crate::error::{EngineError, EngineResult};
 use crate::v2_runtime::{
@@ -84,7 +123,61 @@ pub async fn poll_and_evaluate_external_wait_on_node(
     target_node_id: &NodeId,
     now_ms: i64,
 ) -> EngineResult<SensorEvaluationOutcome> {
-    let (wait, attempt, change, repo_prs, repos_by_id, is_local_node) = {
+    poll_and_evaluate_external_wait_inner(
+        store,
+        None,
+        None,
+        Some(plugin),
+        run_id,
+        wait_id,
+        declared_transitions,
+        target_node_id,
+        now_ms,
+    )
+    .await
+}
+
+/// Multi-profile registry variant of [`poll_and_evaluate_external_wait_on_node`] (Phase D6):
+/// resolves the PR plugin independently per Repository (`Repository` -> `Project` -> `match_repos` -> default)
+/// over `NodeTransport` and records/replays each PR's ledger events under THAT repository's provider ID!
+#[allow(clippy::too_many_arguments)]
+pub async fn poll_and_evaluate_external_wait_with_registry(
+    store: &Mutex<FactoryStore>,
+    transport: &dyn NodeTransport,
+    registry: &PrPluginRegistry,
+    run_id: &str,
+    wait_id: &str,
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    poll_and_evaluate_external_wait_inner(
+        store,
+        Some(transport),
+        Some(registry),
+        None,
+        run_id,
+        wait_id,
+        declared_transitions,
+        target_node_id,
+        now_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_and_evaluate_external_wait_inner(
+    store: &Mutex<FactoryStore>,
+    transport: Option<&dyn NodeTransport>,
+    registry: Option<&PrPluginRegistry>,
+    single_plugin: Option<&dyn PrSensorPlugin>,
+    run_id: &str,
+    wait_id: &str,
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    let (wait, attempt, change, project, repo_prs, repos_by_id, is_local_node) = {
         let s = store
             .lock()
             .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
@@ -165,6 +258,30 @@ pub async fn poll_and_evaluate_external_wait_on_node(
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
+        let run = s
+            .list_runs()?
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "run",
+                id: run_id.to_string(),
+            })?;
+        let req = s
+            .list_requirements()?
+            .into_iter()
+            .find(|req| req.id == run.requirement_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "requirement",
+                id: run.requirement_id.clone(),
+            })?;
+        let project = s
+            .list_projects()?
+            .into_iter()
+            .find(|p| p.id == req.project_id)
+            .ok_or_else(|| EngineError::NotFound {
+                entity: "project",
+                id: req.project_id.clone(),
+            })?;
         // P1 #3: Determine locality strictly from the authoritative Node record's `transport_kind`
         // (supporting custom-ID local transports AND refusing local fallback for non-local nodes!).
         let is_local_node = s
@@ -173,7 +290,15 @@ pub async fn poll_and_evaluate_external_wait_on_node(
             .find(|n| &n.id == target_node_id)
             .map(|n| n.transport_kind == TransportKind::Local)
             .unwrap_or_else(|| target_node_id == &NodeId::local());
-        (wait, attempt, change, repo_prs, repos_by_id, is_local_node)
+        (
+            wait,
+            attempt,
+            change,
+            Some(project),
+            repo_prs,
+            repos_by_id,
+            is_local_node,
+        )
     };
 
     if repo_prs.is_empty() {
@@ -187,8 +312,48 @@ pub async fn poll_and_evaluate_external_wait_on_node(
     let sensor_cfg: serde_json::Value =
         serde_json::from_str(&wait.sensor_config_json).unwrap_or_else(|_| serde_json::json!({}));
 
+    let mut resolved_plugins_by_repo: BTreeMap<String, Arc<dyn PrSensorPlugin>> = BTreeMap::new();
+    let mut providers_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
+    let fallback_provider: String = single_plugin
+        .map(|p| p.plugin_id().to_string())
+        .unwrap_or_else(|| wait.plugin_id.clone());
+
     let mut poll_results: Vec<(String, PrPollResponse)> = Vec::new();
     for pr in &repo_prs {
+        let repo_opt = repos_by_id.get(&pr.repo_id);
+        let repo_path_opt = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &pr.repo_id,
+            repo_opt,
+            is_local_node,
+        )
+        .ok();
+
+        // Always resolve the provider ID for EVERY PR (even already-merged PRs) so deferred
+        // ledger replay on remaining PRs NEVER shifts provider identity (Phase D6 P1)!
+        let resolved_for_pr: Option<Arc<dyn PrSensorPlugin>> = if let Some(reg) = registry {
+            let p = if let Some(tr) = transport {
+                resolve_pr_plugin_for_repo_via_transport(
+                    tr,
+                    reg,
+                    project.as_ref(),
+                    repo_opt,
+                    repo_path_opt.as_deref(),
+                )
+                .await?
+            } else {
+                reg.resolve_for_repo(project.as_ref(), repo_opt, None)?
+            };
+            if let Some(ref arc_p) = p {
+                providers_by_pr_id.insert(pr.id.clone(), arc_p.plugin_id().to_string());
+                resolved_plugins_by_repo.insert(pr.repo_id.clone(), Arc::clone(arc_p));
+            }
+            p
+        } else {
+            providers_by_pr_id.insert(pr.id.clone(), fallback_provider.clone());
+            None
+        };
+
         if pr.state == ChangePrState::Merged {
             continue;
         }
@@ -198,21 +363,36 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
             &change,
             &pr.repo_id,
-            repos_by_id.get(&pr.repo_id),
+            repo_opt,
             is_local_node,
         )?;
 
-        let resp = match plugin
-            .poll_pr(&PrPollRequest {
-                change_id: change.id.clone(),
-                repo_id: pr.repo_id.clone(),
-                repo_path,
-                pr_number,
-                cursor_json: pr.cursor_json.clone(),
-                config: sensor_cfg.clone(),
-            })
-            .await
-        {
+        let poll_req = PrPollRequest {
+            change_id: change.id.clone(),
+            repo_id: pr.repo_id.clone(),
+            repo_path,
+            pr_number,
+            cursor_json: pr.cursor_json.clone(),
+            config: sensor_cfg.clone(),
+        };
+
+        let resp_res = if registry.is_some() {
+            let resolved = resolved_for_pr.ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "no PR sensor plugin matched repository `{}` (bind a plugin in Project/Repo settings or configure a default in plugins/*.yaml)",
+                    pr.repo_slug
+                ))
+            })?;
+            resolved.poll_pr(&poll_req).await
+        } else if let Some(p) = single_plugin {
+            p.poll_pr(&poll_req).await
+        } else {
+            return Err(EngineError::InvalidState(
+                "no PR sensor plugin available".into(),
+            ));
+        };
+
+        let resp = match resp_res {
             Ok(resp) => resp,
             Err(err) => {
                 // Record durable poll failure metadata on the PR row without masking the error!
@@ -230,9 +410,10 @@ pub async fn poll_and_evaluate_external_wait_on_node(
         poll_results.push((pr.id.clone(), resp));
     }
 
-    let outcome = evaluate_poll_batch_in_store_on_node(
+    let outcome = evaluate_poll_batch_in_store_with_providers_on_node(
         store,
-        plugin.plugin_id(),
+        &fallback_provider,
+        &providers_by_pr_id,
         run_id,
         &wait.id,
         &attempt.id,
@@ -244,10 +425,6 @@ pub async fn poll_and_evaluate_external_wait_on_node(
     )?;
 
     // Phase D2 #11: Vendor-neutral `pr.comment` auto-reply Ack on pickup!
-    // Uses ONLY the exact deduplicated, validated `feedback_targets` that actually triggered this
-    // committed wait transition (including deferred ledger events replayed after handback, never
-    // re-acking historical comments on sibling repos; pending reply obligations were already
-    // persisted atomically inside `commit_external_wait_evaluation_with_extras_atomic`!).
     if let SensorEvaluationOutcome::TransitionTriggered {
         ref feedback_targets,
         ..
@@ -269,14 +446,29 @@ pub async fn poll_and_evaluate_external_wait_on_node(
                 let body = format!(
                     "Factory picked up PR review feedback from {who} and started remediation (run `{run_id}`).\n\n<!-- factory:bot-reply -->"
                 );
-                let _ = plugin
-                    .post_pr_comment(&factory_plugins::PrCommentRequest {
-                        repo_path,
-                        pr_number: target.pr_number,
-                        body,
-                        config: sensor_cfg.clone(),
-                    })
-                    .await;
+                let comment_req = factory_plugins::PrCommentRequest {
+                    repo_path: repo_path.clone(),
+                    pr_number: target.pr_number,
+                    body,
+                    config: sensor_cfg.clone(),
+                };
+                if let Some(p) = resolved_plugins_by_repo.get(&target.repo_id) {
+                    let _ = p.post_pr_comment(&comment_req).await;
+                } else if let (Some(reg), Some(tr)) = (registry, transport) {
+                    if let Ok(Some(p)) = resolve_pr_plugin_for_repo_via_transport(
+                        tr,
+                        reg,
+                        project.as_ref(),
+                        repos_by_id.get(&target.repo_id),
+                        Some(repo_path.as_str()),
+                    )
+                    .await
+                    {
+                        let _ = p.post_pr_comment(&comment_req).await;
+                    }
+                } else if let Some(p) = single_plugin {
+                    let _ = p.post_pr_comment(&comment_req).await;
+                }
             }
         }
     }
@@ -317,6 +509,36 @@ pub fn evaluate_poll_batch_in_store(
 pub fn evaluate_poll_batch_in_store_on_node(
     store: &Mutex<FactoryStore>,
     provider: &str,
+    run_id: &str,
+    wait_id: &str,
+    attempt_id: &str,
+    change_id: &str,
+    poll_results: &[(String, PrPollResponse)],
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    let empty_map = BTreeMap::new();
+    evaluate_poll_batch_in_store_with_providers_on_node(
+        store,
+        provider,
+        &empty_map,
+        run_id,
+        wait_id,
+        attempt_id,
+        change_id,
+        poll_results,
+        declared_transitions,
+        target_node_id,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_poll_batch_in_store_with_providers_on_node(
+    store: &Mutex<FactoryStore>,
+    fallback_provider: &str,
+    providers_by_pr_id: &BTreeMap<String, String>,
     run_id: &str,
     wait_id: &str,
     attempt_id: &str,
@@ -416,8 +638,12 @@ pub fn evaluate_poll_batch_in_store_on_node(
     let mut seen_event_keys: BTreeSet<(String, u32, String)> = BTreeSet::new();
     for pr in &change_prs {
         if let Some(pr_num) = pr.pr_number {
+            let pr_provider = providers_by_pr_id
+                .get(&pr.id)
+                .map(String::as_str)
+                .unwrap_or(fallback_provider);
             for deferred in
-                s.list_unconsumed_external_events_for_pr(provider, &pr.repo_id, pr_num)?
+                s.list_unconsumed_external_events_for_pr(pr_provider, &pr.repo_id, pr_num)?
             {
                 if let Ok(ev) = serde_json::from_str::<ExternalEvent>(&deferred.payload_json) {
                     // P1 #7: Revalidate embedded Change/Repo/PR ownership on replay!
@@ -512,6 +738,10 @@ pub fn evaluate_poll_batch_in_store_on_node(
 
         let expected_repo_id = pr_row.repo_id.clone();
         let expected_pr_num = pr_row.pr_number;
+        let pr_provider = providers_by_pr_id
+            .get(&pr_row.id)
+            .map(String::as_str)
+            .unwrap_or(fallback_provider);
 
         for ev in &resp.events {
             // Verify strict event ownership: `(change_id, repo_id, pr_number)` MUST match!
@@ -533,7 +763,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             let lid = format!("eel-{}", Uuid::new_v4().simple());
             let entry = ExternalEventLedgerEntry {
                 id: lid.clone(),
-                provider: provider.to_string(),
+                provider: pr_provider.to_string(),
                 repo_id: ev.repo_id().to_string(),
                 pr_number: ev.pr_number(),
                 external_event_id: ev.external_event_id().to_string(),
@@ -548,7 +778,7 @@ pub fn evaluate_poll_batch_in_store_on_node(
             // was ALREADY recorded in ANY prior poll or wait generation; actual INSERT happens strictly
             // inside `commit_external_wait_evaluation_atomic`!
             if !s.has_external_event(
-                provider,
+                pr_provider,
                 ev.repo_id(),
                 ev.pr_number(),
                 ev.external_event_id(),

@@ -365,6 +365,7 @@ fn seed_stacked_fixture(
             strict_arch_blocking: false,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: now,
             workflow_param_defaults: BTreeMap::new(),
         })
@@ -382,6 +383,7 @@ fn seed_stacked_fixture(
             in_repo_memory_paths: vec![],
             approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
             delivery_mode: RepositoryDeliveryMode::Auto,
+            pr_plugin_id: None,
         })
         .unwrap();
     store
@@ -1333,6 +1335,7 @@ async fn track2c_auto_merge_never_skips_blocked_queue_head_on_multirepo_change()
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::Auto,
+                pr_plugin_id: None,
             })
             .unwrap();
         let mut pr1 = store.get_change_repo_pr("pr-1").unwrap().unwrap();
@@ -2207,6 +2210,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::Auto,
+                pr_plugin_id: None,
             })
             .unwrap();
             s.upsert_change_repo_pr(&ChangeRepoPr {
@@ -2314,6 +2318,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::Auto,
+                pr_plugin_id: None,
             })
             .unwrap();
         let mut ch1 = store

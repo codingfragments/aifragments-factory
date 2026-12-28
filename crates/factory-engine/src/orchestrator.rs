@@ -8,7 +8,7 @@ use factory_memory::{
     SlicedDocProvenance, TopologyConfig, compile_memory_slice, compile_memory_slice_v2, sha256_hex,
 };
 use factory_mux::MultiplexerAdapter;
-use factory_plugins::{PrMergeRequest, PrPollRequest, PrSensorPlugin};
+use factory_plugins::{PrMergeRequest, PrPluginRegistry, PrPollRequest, PrSensorPlugin};
 use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use uuid::Uuid;
@@ -35,7 +35,10 @@ use crate::restack::{
     conflict_repo_id_from_attempt_chain, materialize_resolved_diff_pinned, restack_change_repo_pr,
     verify_required_artifact_inputs, write_verified_artifact_inputs,
 };
-use crate::sensor::{SensorEvaluationOutcome, poll_and_evaluate_external_wait_on_node};
+use crate::sensor::{
+    SensorEvaluationOutcome, poll_and_evaluate_external_wait_with_registry,
+    resolve_pr_plugin_for_repo_via_transport,
+};
 use crate::v2_runtime::{
     V2TransitionTarget, build_human_stage_and_gate, build_wait_stage_and_external_wait,
     find_stage_v2, resolve_attempt_v2_transition_target, resolve_transition_target_from_key,
@@ -105,7 +108,7 @@ pub struct FactoryEngine {
     /// paths resolve identically across daemon catalog endpoints and engine stage launches.
     config_dir: Mutex<Option<PathBuf>>,
     local_registry_root: Option<PathBuf>,
-    pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
+    pr_plugins: std::sync::RwLock<PrPluginRegistry>,
     /// Per-`ExternalWait` last poll timestamp (ms) enforcing configured `poll_interval_secs` (P1 #1).
     wait_last_polled_ms: Mutex<std::collections::BTreeMap<String, i64>>,
 }
@@ -135,32 +138,127 @@ impl FactoryEngine {
             work_root,
             config_dir: Mutex::new(None),
             local_registry_root,
-            pr_plugin: None,
+            pr_plugins: std::sync::RwLock::new(PrPluginRegistry::new()),
             wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
-    /// Return live plugin metadata for the attached external PR sensor/ops plugin (`--pr-plugin` /
-    /// `FACTORY_PR_PLUGIN_CMD`) so Hub → Plugins accurately displays active stdio RPC plugins.
+    pub fn pr_plugin_registry_snapshot(&self) -> PrPluginRegistry {
+        self.pr_plugins
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn replace_config_dir_pr_plugins(&self, entries: Vec<factory_plugins::RegisteredPrPlugin>) {
+        if let Ok(mut guard) = self.pr_plugins.write() {
+            guard.replace_config_dir_profiles(entries);
+        }
+    }
+
+    /// Return the first active external PR sensor plugin record (legacy single-plugin helper).
     pub fn pr_plugin_info(&self) -> Option<PluginRecord> {
-        let plugin = self.pr_plugin.as_ref()?;
-        let pid = plugin.plugin_id().to_string();
-        let msg = match plugin.program_display() {
-            Some(cmd) => format!("Active external JSON-RPC stdio PR plugin (`{cmd}`)"),
-            None => "Active external JSON-RPC stdio PR plugin".into(),
-        };
-        Some(PluginRecord {
-            id: pid.clone(),
-            name: format!("External PR Sensor ({pid})"),
-            version: "json-rpc-2.0".into(),
-            builtin: false,
-            capabilities: vec![
-                "pr.poll".into(),
-                "pr.retarget_base".into(),
-                "pr.merge".into(),
-            ],
-            status: PluginStatus::Active,
-            message: Some(msg),
+        let records = self.pr_plugin_registry_snapshot().list_plugin_records();
+        records
+            .iter()
+            .find(|r| r.status == PluginStatus::Active)
+            .cloned()
+            .or_else(|| records.into_iter().next())
+    }
+
+    /// Return ALL registered PR plugin records (both active and disabled) for Hub → Plugins (Phase D6).
+    pub fn pr_plugin_records(&self) -> Vec<PluginRecord> {
+        self.pr_plugin_registry_snapshot().list_plugin_records()
+    }
+
+    /// Return secret-free summaries of all loaded PR plugin profiles (Phase D6).
+    pub fn pr_plugin_profile_summaries(&self) -> Vec<PluginProfileSummary> {
+        self.pr_plugin_registry_snapshot().list_profile_summaries()
+    }
+
+    /// Run an on-demand read-only health/auth test for registered PR plugin profile `id` (Phase D6).
+    pub async fn test_pr_plugin(&self, id: &str) -> EngineResult<PluginHealthTestResponse> {
+        let reg = self.pr_plugin_registry_snapshot();
+        Ok(reg.test_plugin(id).await?)
+    }
+
+    /// True if at least one PR sensor/operations plugin profile is enabled.
+    pub fn has_any_pr_plugin(&self) -> bool {
+        self.pr_plugin_registry_snapshot().has_any_enabled()
+    }
+
+    /// Resolve the PR plugin for `(project, repo)` via 3-layer fail-closed precedence (`Repository` ->
+    /// `Project` -> `match_repos` -> global default) over `NodeTransport` (never coordinator-local fs/git!).
+    pub async fn resolve_pr_plugin_for_repo_id(
+        &self,
+        store: &Mutex<FactoryStore>,
+        repo_id: &str,
+    ) -> EngineResult<Option<Arc<dyn PrSensorPlugin>>> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let node_ctx = self.resolve_executing_node_and_mappings(store, now_ms).ok();
+        let (project, repo) = with_store(store, |s| {
+            let repo = s
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == repo_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "repository",
+                    id: repo_id.to_string(),
+                })?;
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == repo.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: repo.project_id.clone(),
+                })?;
+            Ok((project, repo))
+        })?;
+        let resolved_dir = node_ctx
+            .as_ref()
+            .and_then(|(node_rec, proj_roots, repo_overrides)| {
+                crate::repo_resolver::NodeRepoResolver::resolve(
+                    node_rec,
+                    &project,
+                    &repo,
+                    proj_roots,
+                    repo_overrides,
+                )
+                .ok()
+            })
+            .map(|r| r.git_dir);
+        let reg = self.pr_plugin_registry_snapshot();
+        resolve_pr_plugin_for_repo_via_transport(
+            self.transport.as_ref(),
+            &reg,
+            Some(&project),
+            Some(&repo),
+            resolved_dir.as_deref(),
+        )
+        .await
+    }
+
+    async fn require_pr_plugin_for_repo(
+        &self,
+        project: Option<&Project>,
+        repo: Option<&Repository>,
+        resolved_git_dir: Option<&str>,
+        label: &str,
+    ) -> EngineResult<Arc<dyn PrSensorPlugin>> {
+        let reg = self.pr_plugin_registry_snapshot();
+        resolve_pr_plugin_for_repo_via_transport(
+            self.transport.as_ref(),
+            &reg,
+            project,
+            repo,
+            resolved_git_dir,
+        )
+        .await?
+        .ok_or_else(|| {
+            EngineError::InvalidState(format!(
+                "no PR sensor plugin configured for {label} (configure ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)"
+            ))
         })
     }
 
@@ -329,8 +427,25 @@ impl FactoryEngine {
             })
     }
 
-    pub fn with_pr_plugin(mut self, plugin: Arc<dyn PrSensorPlugin>) -> Self {
-        self.pr_plugin = Some(plugin);
+    pub fn with_pr_plugin(self, plugin: Arc<dyn PrSensorPlugin>) -> Self {
+        self.with_pr_plugin_with_source(plugin, PluginProfileSource::CliFlag)
+    }
+
+    pub fn with_pr_plugin_with_source(
+        self,
+        plugin: Arc<dyn PrSensorPlugin>,
+        source: PluginProfileSource,
+    ) -> Self {
+        if let Ok(mut guard) = self.pr_plugins.write() {
+            guard.register_single_default(plugin, source);
+        }
+        self
+    }
+
+    pub fn with_pr_plugin_registry(self, registry: PrPluginRegistry) -> Self {
+        if let Ok(mut guard) = self.pr_plugins.write() {
+            *guard = registry;
+        }
         self
     }
 
@@ -2562,7 +2677,7 @@ impl FactoryEngine {
             std::collections::BTreeMap::new();
         {
             let node_ctx = self.resolve_executing_node_and_mappings(store, now_ms).ok();
-            let pr_plugin_active = self.pr_plugin.is_some();
+            let reg = self.pr_plugin_registry_snapshot();
             for repo in &target_repos {
                 let resolved_dir = node_ctx
                     .as_ref()
@@ -2577,6 +2692,17 @@ impl FactoryEngine {
                         .ok()
                     })
                     .map(|r| r.git_dir);
+                // Fail-closed (Phase D6 P1): propagate explicit missing/disabled PR plugin binding
+                // errors instead of silently converting them into `LocalBranch`!
+                let pr_plugin_active = resolve_pr_plugin_for_repo_via_transport(
+                    self.transport.as_ref(),
+                    &reg,
+                    Some(&project),
+                    Some(repo),
+                    resolved_dir.as_deref(),
+                )
+                .await?
+                .is_some();
                 let probe = probe_repo_git_remote(
                     self.transport.as_ref(),
                     resolved_dir.as_deref(),
@@ -4836,7 +4962,7 @@ impl FactoryEngine {
                     let mut updated_pinned_modes: std::collections::BTreeMap<String, DeliveryMode> =
                         std::collections::BTreeMap::new();
                     let node_ctx_enq = self.resolve_executing_node_and_mappings(store, now_ms).ok();
-                    let pr_plugin_active_enq = self.pr_plugin.is_some();
+                    let reg_enq = self.pr_plugin_registry_snapshot();
                     let delivery_changed = edited_delivery_override.is_some();
                     for repo in &resolved_repos {
                         if !delivery_changed
@@ -4853,6 +4979,15 @@ impl FactoryEngine {
                                     .ok()
                                 })
                                 .map(|r| r.git_dir);
+                            let pr_plugin_active_enq = resolve_pr_plugin_for_repo_via_transport(
+                                self.transport.as_ref(),
+                                &reg_enq,
+                                Some(&project),
+                                Some(repo),
+                                resolved_dir.as_deref(),
+                            )
+                            .await?
+                            .is_some();
                             let probe = probe_repo_git_remote(
                                 self.transport.as_ref(),
                                 resolved_dir.as_deref(),
@@ -5506,12 +5641,12 @@ impl FactoryEngine {
         change_id: &str,
         now_ms: i64,
     ) -> EngineResult<bool> {
-        let Some(ref plugin) = self.pr_plugin else {
+        if !self.has_any_pr_plugin() {
             return Err(EngineError::InvalidState(
                 "no PrSensorPlugin attached to FactoryEngine".into(),
             ));
-        };
-        let (change, all_plan_prs, change_prs, repos_by_id) = with_store(store, |s| {
+        }
+        let (change, project, all_plan_prs, change_prs, repos_by_id) = with_store(store, |s| {
             let change = s
                 .list_changes(Some(run_id), None)?
                 .into_iter()
@@ -5519,6 +5654,30 @@ impl FactoryEngine {
                 .ok_or_else(|| EngineError::NotFound {
                     entity: "change",
                     id: change_id.to_string(),
+                })?;
+            let run = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: run_id.to_string(),
+                })?;
+            let req = s
+                .list_requirements()?
+                .into_iter()
+                .find(|req| req.id == run.requirement_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "requirement",
+                    id: run.requirement_id.clone(),
+                })?;
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == req.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: req.project_id.clone(),
                 })?;
             let all_prs = s.list_change_repo_prs(None)?;
             let mut ch_prs: Vec<ChangeRepoPr> = all_prs
@@ -5532,7 +5691,7 @@ impl FactoryEngine {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
-            Ok((change, all_prs, ch_prs, repos_map))
+            Ok((change, project, all_prs, ch_prs, repos_map))
         })?;
 
         // Track 2C Pass 2 P0 #1: Never allow `execute_ordered_change_merge` to bypass an
@@ -5586,6 +5745,14 @@ impl FactoryEngine {
                 repo,
                 is_local_node,
             )?;
+            let plugin = self
+                .require_pr_plugin_for_repo(
+                    Some(&project),
+                    repo,
+                    Some(repo_path.as_str()),
+                    &format!("repository `{}`", pr.repo_slug),
+                )
+                .await?;
 
             // P0 #5: Fresh LIVE eligibility check right before mutating!
             let live = plugin
@@ -5738,9 +5905,10 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<(usize, bool)> {
-        let Some(ref plugin) = self.pr_plugin else {
+        let reg = self.pr_plugin_registry_snapshot();
+        if !reg.has_any_enabled() {
             return Ok((0, false));
-        };
+        }
         if !with_store(store, |s| Ok(s.is_run_advanceable(run_id)?))? {
             return Ok((0, false));
         }
@@ -5789,9 +5957,10 @@ impl FactoryEngine {
                 guard.insert(w.id.clone(), now_ms);
             }
 
-            match poll_and_evaluate_external_wait_on_node(
+            match poll_and_evaluate_external_wait_with_registry(
                 store,
-                plugin.as_ref(),
+                self.transport.as_ref(),
+                &reg,
                 &w.run_id,
                 &w.id,
                 declared_transitions.as_ref(),
@@ -5845,11 +6014,12 @@ impl FactoryEngine {
         wait_id: &str,
         now_ms: i64,
     ) -> EngineResult<SensorEvaluationOutcome> {
-        let Some(ref plugin) = self.pr_plugin else {
+        let reg = self.pr_plugin_registry_snapshot();
+        if !reg.has_any_enabled() {
             return Err(EngineError::InvalidState(
-                "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+                "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
             ));
-        };
+        }
         let (declared_transitions, run_pinned_node, before_queued_ids, before_control_keys) =
             with_store(store, |s| {
                 let run = s
@@ -5908,9 +6078,10 @@ impl FactoryEngine {
             guard.insert(wait_id.to_string(), now_ms);
         }
 
-        let outcome = poll_and_evaluate_external_wait_on_node(
+        let outcome = poll_and_evaluate_external_wait_with_registry(
             store,
-            plugin.as_ref(),
+            self.transport.as_ref(),
+            &reg,
             run_id,
             wait_id,
             declared_transitions.as_ref(),
@@ -6146,97 +6317,118 @@ impl FactoryEngine {
         pr_id: &str,
         now_ms: i64,
     ) -> EngineResult<(ChangeRepoPr, bool)> {
-        let Some(ref plugin) = self.pr_plugin else {
+        if !self.has_any_pr_plugin() {
             return Err(EngineError::InvalidState(
-                "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+                "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
             ));
-        };
+        }
 
-        let (pr, change, repo, active_wait_id, parent_pr_state, is_local_node, is_superseded_plan) =
-            with_store(store, |s| {
-                let pr = s
-                    .get_change_repo_pr(pr_id)?
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "change_repo_pr",
-                        id: pr_id.to_string(),
-                    })?;
-                let run = s
-                    .list_runs()?
+        let (
+            pr,
+            change,
+            project,
+            repo,
+            active_wait_id,
+            parent_pr_state,
+            is_local_node,
+            is_superseded_plan,
+        ) = with_store(store, |s| {
+            let pr = s
+                .get_change_repo_pr(pr_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })?;
+            let run = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == pr.run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: pr.run_id.clone(),
+                })?;
+            if &run.node_id != self.transport.node_id() {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{}` is pinned to node `{}` (this coordinator engine serves `{}`)",
+                    run.id,
+                    run.node_id.as_str(),
+                    self.transport.node_id().as_str()
+                )));
+            }
+            let change = s
+                .list_changes(Some(&pr.run_id), None)?
+                .into_iter()
+                .find(|c| c.id == pr.change_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change",
+                    id: pr.change_id.clone(),
+                })?;
+            let repo = s
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == pr.repo_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "repository",
+                    id: pr.repo_id.clone(),
+                })?;
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == repo.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: repo.project_id.clone(),
+                })?;
+            let active_plan_id = s.get_active_plan(&pr.run_id)?.map(|p| p.id);
+            let is_active_plan = active_plan_id.as_deref() == Some(pr.plan_id.as_str());
+            let is_superseded_plan = s
+                .list_plans(Some(&pr.run_id))?
+                .iter()
+                .any(|p| p.id == pr.plan_id && p.status == PlanStatus::Superseded);
+            let is_local = s
+                .list_nodes()?
+                .into_iter()
+                .find(|n| n.id == run.node_id)
+                .map(|n| n.transport_kind == TransportKind::Local)
+                .unwrap_or_else(|| run.node_id == NodeId::local());
+            let advanceable = s.is_run_advanceable(&pr.run_id)?;
+            let pending_waits = s.list_external_waits(Some(&pr.run_id), true)?;
+            let attempts = s.list_stage_attempts(Some(&pr.run_id))?;
+            let active_wait_id = if is_active_plan && advanceable {
+                pending_waits
                     .into_iter()
-                    .find(|r| r.id == pr.run_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "run",
-                        id: pr.run_id.clone(),
-                    })?;
-                if &run.node_id != self.transport.node_id() {
-                    return Err(EngineError::InvalidState(format!(
-                        "run `{}` is pinned to node `{}` (this coordinator engine serves `{}`)",
-                        run.id,
-                        run.node_id.as_str(),
-                        self.transport.node_id().as_str()
-                    )));
-                }
-                let change = s
-                    .list_changes(Some(&pr.run_id), None)?
+                    .find(|w| {
+                        w.status == ExternalWaitStatus::Pending
+                            && w.consumed_at_ms.is_none()
+                            && attempts.iter().any(|a| {
+                                a.id == w.attempt_id
+                                    && a.stage_kind == StageKind::Wait
+                                    && a.status == StageAttemptStatus::WaitingForExternal
+                                    && a.change_id.as_deref() == Some(pr.change_id.as_str())
+                            })
+                    })
+                    .map(|w| w.id)
+            } else {
+                None
+            };
+            let parent_pr_state = pr.parent_change_id.as_deref().and_then(|pid| {
+                s.list_change_repo_prs(Some(pid))
+                    .ok()?
                     .into_iter()
-                    .find(|c| c.id == pr.change_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "change",
-                        id: pr.change_id.clone(),
-                    })?;
-                let repo = s
-                    .list_repositories()?
-                    .into_iter()
-                    .find(|r| r.id == pr.repo_id);
-                let active_plan_id = s.get_active_plan(&pr.run_id)?.map(|p| p.id);
-                let is_active_plan = active_plan_id.as_deref() == Some(pr.plan_id.as_str());
-                let is_superseded_plan = s
-                    .list_plans(Some(&pr.run_id))?
-                    .iter()
-                    .any(|p| p.id == pr.plan_id && p.status == PlanStatus::Superseded);
-                let is_local = s
-                    .list_nodes()?
-                    .into_iter()
-                    .find(|n| n.id == run.node_id)
-                    .map(|n| n.transport_kind == TransportKind::Local)
-                    .unwrap_or_else(|| run.node_id == NodeId::local());
-                let advanceable = s.is_run_advanceable(&pr.run_id)?;
-                let pending_waits = s.list_external_waits(Some(&pr.run_id), true)?;
-                let attempts = s.list_stage_attempts(Some(&pr.run_id))?;
-                let active_wait_id = if is_active_plan && advanceable {
-                    pending_waits
-                        .into_iter()
-                        .find(|w| {
-                            w.status == ExternalWaitStatus::Pending
-                                && w.consumed_at_ms.is_none()
-                                && attempts.iter().any(|a| {
-                                    a.id == w.attempt_id
-                                        && a.stage_kind == StageKind::Wait
-                                        && a.status == StageAttemptStatus::WaitingForExternal
-                                        && a.change_id.as_deref() == Some(pr.change_id.as_str())
-                                })
-                        })
-                        .map(|w| w.id)
-                } else {
-                    None
-                };
-                let parent_pr_state = pr.parent_change_id.as_deref().and_then(|pid| {
-                    s.list_change_repo_prs(Some(pid))
-                        .ok()?
-                        .into_iter()
-                        .find(|p| p.plan_id == pr.plan_id && p.repo_id == pr.repo_id)
-                        .map(|p| p.state)
-                });
-                Ok((
-                    pr,
-                    change,
-                    repo,
-                    active_wait_id,
-                    parent_pr_state,
-                    is_local,
-                    is_superseded_plan,
-                ))
-            })?;
+                    .find(|p| p.plan_id == pr.plan_id && p.repo_id == pr.repo_id)
+                    .map(|p| p.state)
+            });
+            Ok((
+                pr,
+                change,
+                project,
+                repo,
+                active_wait_id,
+                parent_pr_state,
+                is_local,
+                is_superseded_plan,
+            ))
+        })?;
 
         let Some(pr_number) = pr.pr_number else {
             return Err(EngineError::InvalidState(format!(
@@ -6268,9 +6460,17 @@ impl FactoryEngine {
         let repo_path = crate::repo_resolver::resolve_change_pr_repo_path(
             &change,
             &pr.repo_id,
-            repo.as_ref(),
+            Some(&repo),
             is_local_node,
         )?;
+        let plugin = self
+            .require_pr_plugin_for_repo(
+                Some(&project),
+                Some(&repo),
+                Some(repo_path.as_str()),
+                &format!("repository `{}`", pr.repo_slug),
+            )
+            .await?;
         let resp = match plugin
             .poll_pr(&PrPollRequest {
                 change_id: change.id.clone(),
@@ -6297,7 +6497,7 @@ impl FactoryEngine {
         };
 
         let validated_merge_sha = if resp.live_state == Some(ChangePrState::Merged) {
-            repo.as_ref().and_then(|r| {
+            Some(&repo).and_then(|r| {
                 // Locally superseded PRs were marked `ClosedWithoutMerge` locally without provider
                 // confirmation; validate a live external merge against an `Open` state copy while
                 // keeping ALL SHA, base-branch, approval, parent, and restack invariants strict!
@@ -6393,11 +6593,11 @@ impl FactoryEngine {
         commit_message: Option<&str>,
         now_ms: i64,
     ) -> EngineResult<MergePrResponse> {
-        let Some(ref plugin) = self.pr_plugin else {
+        if !self.has_any_pr_plugin() {
             return Err(EngineError::InvalidState(
-                "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+                "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
             ));
-        };
+        }
         let expected_sha = expected_head_sha.trim();
         if expected_sha.is_empty() {
             return Err(EngineError::InvalidState(
@@ -6405,119 +6605,126 @@ impl FactoryEngine {
             ));
         }
 
-        let (pr, run, change, repo, parent_pr, active_wait_id, effective_merge_mode, is_local_node) =
-            with_store(store, |s| {
-                let pr = s
-                    .get_change_repo_pr(pr_id)?
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "change_repo_pr",
-                        id: pr_id.to_string(),
-                    })?;
-                let run = s
-                    .list_runs()?
-                    .into_iter()
-                    .find(|r| r.id == pr.run_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "run",
-                        id: pr.run_id.clone(),
-                    })?;
-                if &run.node_id != self.transport.node_id() {
-                    return Err(EngineError::InvalidState(format!(
-                        "run `{}` is pinned to node `{}` (this coordinator engine serves `{}`)",
-                        run.id,
-                        run.node_id.as_str(),
-                        self.transport.node_id().as_str()
-                    )));
-                }
-                if !s.is_run_advanceable(&run.id)?
-                    || run.status == RunStatus::NeedsIntervention
-                    || run.status == RunStatus::Paused
-                {
-                    return Err(EngineError::InvalidState(format!(
-                        "run `{}` is in status `{:?}` and cannot execute Active Merge",
-                        run.id, run.status
-                    )));
-                }
-                let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
-                if active_plan_id.as_deref() != Some(pr.plan_id.as_str()) {
-                    return Err(EngineError::InvalidState(format!(
-                        "PR `{pr_id}` belongs to superseded plan `{}` (active plan is `{:?}`)",
-                        pr.plan_id, active_plan_id
-                    )));
-                }
-                let change = s
-                    .list_changes(Some(&run.id), None)?
-                    .into_iter()
-                    .find(|c| c.id == pr.change_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "change",
-                        id: pr.change_id.clone(),
-                    })?;
+        let (
+            pr,
+            run,
+            change,
+            project,
+            repo,
+            parent_pr,
+            active_wait_id,
+            effective_merge_mode,
+            is_local_node,
+        ) = with_store(store, |s| {
+            let pr = s
+                .get_change_repo_pr(pr_id)?
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change_repo_pr",
+                    id: pr_id.to_string(),
+                })?;
+            let run = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == pr.run_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "run",
+                    id: pr.run_id.clone(),
+                })?;
+            if &run.node_id != self.transport.node_id() {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{}` is pinned to node `{}` (this coordinator engine serves `{}`)",
+                    run.id,
+                    run.node_id.as_str(),
+                    self.transport.node_id().as_str()
+                )));
+            }
+            if !s.is_run_advanceable(&run.id)?
+                || run.status == RunStatus::NeedsIntervention
+                || run.status == RunStatus::Paused
+            {
+                return Err(EngineError::InvalidState(format!(
+                    "run `{}` is in status `{:?}` and cannot execute Active Merge",
+                    run.id, run.status
+                )));
+            }
+            let active_plan_id = s.get_active_plan(&run.id)?.map(|p| p.id);
+            if active_plan_id.as_deref() != Some(pr.plan_id.as_str()) {
+                return Err(EngineError::InvalidState(format!(
+                    "PR `{pr_id}` belongs to superseded plan `{}` (active plan is `{:?}`)",
+                    pr.plan_id, active_plan_id
+                )));
+            }
+            let change = s
+                .list_changes(Some(&run.id), None)?
+                .into_iter()
+                .find(|c| c.id == pr.change_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "change",
+                    id: pr.change_id.clone(),
+                })?;
 
-                let attempts = s.list_stage_attempts(Some(&run.id))?;
-                let any_att_paused = attempts.iter().any(|a| {
-                    a.status == StageAttemptStatus::PausedForTakeover
-                        && (a.change_id.is_none()
-                            || a.change_id.as_deref() == Some(change.id.as_str()))
-                });
-                if run.status == RunStatus::PausedForTakeover
-                    || change.status == ChangeStatus::PausedForTakeover
-                    || any_att_paused
-                {
-                    return Err(EngineError::InvalidState(
+            let attempts = s.list_stage_attempts(Some(&run.id))?;
+            let any_att_paused = attempts.iter().any(|a| {
+                a.status == StageAttemptStatus::PausedForTakeover
+                    && (a.change_id.is_none() || a.change_id.as_deref() == Some(change.id.as_str()))
+            });
+            if run.status == RunStatus::PausedForTakeover
+                || change.status == ChangeStatus::PausedForTakeover
+                || any_att_paused
+            {
+                return Err(EngineError::InvalidState(
                     "Active Merge is blocked while Human Takeover (PausedForTakeover) is active — hand back to Factory first".into(),
                 ));
-                }
+            }
 
-                if change.status != ChangeStatus::WaitingForExternal {
-                    return Err(EngineError::InvalidState(format!(
-                        "change `{}` is currently `{:?}` (Active Merge requires the Change to be parked in PR review wait)",
-                        change.id, change.status
-                    )));
-                }
-                let pending_gates = s
-                    .list_gates(true)?
-                    .into_iter()
-                    .filter(|g| g.run_id == run.id && g.status == GateStatus::Pending)
-                    .collect::<Vec<_>>();
-                let has_blocking_gate = pending_gates.iter().any(|g| {
-                    attempts
-                        .iter()
-                        .find(|a| a.id == g.attempt_id)
-                        .is_none_or(|a| {
-                            a.change_id.is_none()
-                                || a.change_id.as_deref() == Some(change.id.as_str())
-                        })
-                });
-                if has_blocking_gate {
-                    return Err(EngineError::InvalidState(
-                        "Active Merge is blocked while a human gate is pending on this Run/Change"
-                            .into(),
-                    ));
-                }
-                // P1 #4: Ignore historical consumed attempts (e.g. a previously recovered
-                // `NeedsIntervention` attempt retired via retry)!
-                let has_active_non_wait_attempt = attempts.iter().any(|a| {
-                    a.change_id.as_deref() == Some(change.id.as_str())
-                        && a.stage_kind != StageKind::Wait
-                        && matches!(
-                            a.status,
-                            StageAttemptStatus::Queued
-                                | StageAttemptStatus::Running
-                                | StageAttemptStatus::WaitingForHuman
-                                | StageAttemptStatus::NeedsIntervention
-                                | StageAttemptStatus::PausedForTakeover
-                        )
-                        && s.is_attempt_current_and_unconsumed(&run.id, &a.id)
-                            .unwrap_or(false)
-                });
-                if has_active_non_wait_attempt {
-                    return Err(EngineError::InvalidState(
+            if change.status != ChangeStatus::WaitingForExternal {
+                return Err(EngineError::InvalidState(format!(
+                    "change `{}` is currently `{:?}` (Active Merge requires the Change to be parked in PR review wait)",
+                    change.id, change.status
+                )));
+            }
+            let pending_gates = s
+                .list_gates(true)?
+                .into_iter()
+                .filter(|g| g.run_id == run.id && g.status == GateStatus::Pending)
+                .collect::<Vec<_>>();
+            let has_blocking_gate = pending_gates.iter().any(|g| {
+                attempts
+                    .iter()
+                    .find(|a| a.id == g.attempt_id)
+                    .is_none_or(|a| {
+                        a.change_id.is_none() || a.change_id.as_deref() == Some(change.id.as_str())
+                    })
+            });
+            if has_blocking_gate {
+                return Err(EngineError::InvalidState(
+                    "Active Merge is blocked while a human gate is pending on this Run/Change"
+                        .into(),
+                ));
+            }
+            // P1 #4: Ignore historical consumed attempts (e.g. a previously recovered
+            // `NeedsIntervention` attempt retired via retry)!
+            let has_active_non_wait_attempt = attempts.iter().any(|a| {
+                a.change_id.as_deref() == Some(change.id.as_str())
+                    && a.stage_kind != StageKind::Wait
+                    && matches!(
+                        a.status,
+                        StageAttemptStatus::Queued
+                            | StageAttemptStatus::Running
+                            | StageAttemptStatus::WaitingForHuman
+                            | StageAttemptStatus::NeedsIntervention
+                            | StageAttemptStatus::PausedForTakeover
+                    )
+                    && s.is_attempt_current_and_unconsumed(&run.id, &a.id)
+                        .unwrap_or(false)
+            });
+            if has_active_non_wait_attempt {
+                return Err(EngineError::InvalidState(
                     "Active Merge is blocked while an active stage attempt is still in flight for this Change".into(),
                 ));
-                }
-                // P0 #3: Require BOTH `ExternalWait.consumed_at_ms.is_none()` AND unconsumed wait attempt!
-                let active_wait_id = s
+            }
+            // P0 #3: Require BOTH `ExternalWait.consumed_at_ms.is_none()` AND unconsumed wait attempt!
+            let active_wait_id = s
                 .list_external_waits(Some(&run.id), true)?
                 .into_iter()
                 .find(|w| {
@@ -6540,47 +6747,72 @@ impl FactoryEngine {
                     ))
                 })?;
 
-                let repo = s
-                    .list_repositories()?
+            let repo = s
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == pr.repo_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "repository",
+                    id: pr.repo_id.clone(),
+                })?;
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == repo.project_id)
+                .ok_or_else(|| EngineError::NotFound {
+                    entity: "project",
+                    id: repo.project_id.clone(),
+                })?;
+
+            let parent_pr = if let Some(ref parent_cid) = pr.parent_change_id {
+                s.list_change_repo_prs(Some(parent_cid))?
                     .into_iter()
-                    .find(|r| r.id == pr.repo_id)
-                    .ok_or_else(|| EngineError::NotFound {
-                        entity: "repository",
-                        id: pr.repo_id.clone(),
-                    })?;
+                    .find(|p| p.repo_id == pr.repo_id && p.plan_id == pr.plan_id)
+            } else {
+                None
+            };
 
-                let parent_pr = if let Some(ref parent_cid) = pr.parent_change_id {
-                    s.list_change_repo_prs(Some(parent_cid))?
-                        .into_iter()
-                        .find(|p| p.repo_id == pr.repo_id && p.plan_id == pr.plan_id)
-                } else {
-                    None
-                };
+            let wf_merge_mode = parse_and_validate_workflow_v2(&run.workflow_yaml)
+                .ok()
+                .map(|wf| wf.delivery.merge_mode)
+                .unwrap_or(MergeMode::Squash);
+            let effective_mode = merge_mode_override.unwrap_or(wf_merge_mode);
 
-                let wf_merge_mode = parse_and_validate_workflow_v2(&run.workflow_yaml)
-                    .ok()
-                    .map(|wf| wf.delivery.merge_mode)
-                    .unwrap_or(MergeMode::Squash);
-                let effective_mode = merge_mode_override.unwrap_or(wf_merge_mode);
+            let is_local = s
+                .list_nodes()?
+                .into_iter()
+                .find(|n| n.id == run.node_id)
+                .map(|n| n.transport_kind == TransportKind::Local)
+                .unwrap_or_else(|| run.node_id == NodeId::local());
 
-                let is_local = s
-                    .list_nodes()?
-                    .into_iter()
-                    .find(|n| n.id == run.node_id)
-                    .map(|n| n.transport_kind == TransportKind::Local)
-                    .unwrap_or_else(|| run.node_id == NodeId::local());
+            Ok((
+                pr,
+                run,
+                change,
+                project,
+                repo,
+                parent_pr,
+                active_wait_id,
+                effective_mode,
+                is_local,
+            ))
+        })?;
 
-                Ok((
-                    pr,
-                    run,
-                    change,
-                    repo,
-                    parent_pr,
-                    active_wait_id,
-                    effective_mode,
-                    is_local,
-                ))
-            })?;
+        let repo_path_for_plugin = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &pr.repo_id,
+            Some(&repo),
+            is_local_node,
+        )
+        .ok();
+        let plugin = self
+            .require_pr_plugin_for_repo(
+                Some(&project),
+                Some(&repo),
+                repo_path_for_plugin.as_deref(),
+                &format!("repository `{}`", repo.slug),
+            )
+            .await?;
 
         let Some(pr_number) = pr.pr_number else {
             return Err(EngineError::InvalidState(format!(
@@ -7135,7 +7367,7 @@ impl FactoryEngine {
                     }
                 }
                 "execute_merge" => {
-                    if !cid.is_empty() && self.pr_plugin.is_some() {
+                    if !cid.is_empty() && self.has_any_pr_plugin() {
                         let req_confirm = workflow
                             .stages
                             .iter()
@@ -7350,9 +7582,9 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
-        let Some(ref plugin) = self.pr_plugin else {
+        if !self.has_any_pr_plugin() {
             return Ok(0);
-        };
+        }
         // Fail-closed: a closed Run or a Run pinned to another Node never dispatches Git/PR restack work here.
         let run_eligible = with_store(store, |s| {
             if !s.is_run_advanceable(run_id)? {
@@ -7423,6 +7655,12 @@ impl FactoryEngine {
                     "conflict-{}-{}-{}",
                     pr.change_id, pr.repo_slug, now_ms
                 ));
+            let Some(plugin) = self
+                .resolve_pr_plugin_for_repo_id(store, &pr.repo_id)
+                .await?
+            else {
+                continue;
+            };
             match restack_change_repo_pr(
                 store,
                 self.transport.as_ref(),
@@ -7552,12 +7790,18 @@ impl FactoryEngine {
             Ok(out)
         })?;
 
-        let Some(ref plugin) = self.pr_plugin else {
+        if !self.has_any_pr_plugin() {
             return Ok(0);
-        };
+        }
 
         let mut restacked = 0usize;
         for (child_pr, default_branch) in direct_children {
+            let Some(plugin) = self
+                .resolve_pr_plugin_for_repo_id(store, &child_pr.repo_id)
+                .await?
+            else {
+                continue;
+            };
             let new_base_ref = format!("origin/{default_branch}");
             let conflict_dir = self
                 .work_root_for_run_id(store, run_id)
@@ -7841,7 +8085,7 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<bool> {
-        if self.pr_plugin.is_none() {
+        if !self.has_any_pr_plugin() {
             return Ok(false);
         }
 
@@ -8105,7 +8349,7 @@ impl FactoryEngine {
         initial_parent_new_head: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
-        let Some(ref plugin) = self.pr_plugin else {
+        let Some(plugin) = self.resolve_pr_plugin_for_repo_id(store, repo_id).await? else {
             return Ok(0);
         };
         let mut queue = std::collections::VecDeque::new();
@@ -8327,7 +8571,8 @@ impl FactoryEngine {
         })?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let node_ctx = self.resolve_executing_node_and_mappings(store, now_ms).ok();
-        let pr_plugin_active = self.pr_plugin.is_some();
+        let reg = self.pr_plugin_registry_snapshot();
+        let any_pr_plugin_active = reg.has_any_enabled();
         let mut out = Vec::with_capacity(repos.len());
         for repo in repos {
             let resolved_dir = node_ctx
@@ -8350,25 +8595,44 @@ impl FactoryEngine {
             )
             .await;
             let has_git_remote = matches!(probe, RemoteProbeResult::HasRemote);
-            let (resolved_mode, reason) = resolve_effective_repo_delivery_mode(
-                &repo,
-                workflow_override,
-                &probe,
-                pr_plugin_active,
-            );
+            let plugin_res = resolve_pr_plugin_for_repo_via_transport(
+                self.transport.as_ref(),
+                &reg,
+                Some(&project),
+                Some(&repo),
+                resolved_dir.as_deref(),
+            )
+            .await;
+            let (repo_pr_plugin_active, resolved_mode, reason) = match plugin_res {
+                Ok(opt_p) => {
+                    let active = opt_p.is_some();
+                    let (mode, rsn) = resolve_effective_repo_delivery_mode(
+                        &repo,
+                        workflow_override,
+                        &probe,
+                        active,
+                    );
+                    (active, mode, rsn)
+                }
+                Err(err) => (
+                    false,
+                    DeliveryMode::RemotePr,
+                    format!("Invalid PR plugin binding (fail-closed): {err}"),
+                ),
+            };
             out.push(EffectiveRepoDeliveryInfo {
                 repo_id: repo.id,
                 repo_slug: repo.slug,
                 configured_mode: repo.delivery_mode,
                 resolved_mode,
                 has_git_remote,
-                pr_plugin_active,
+                pr_plugin_active: repo_pr_plugin_active,
                 reason,
             });
         }
         Ok(ResolveEffectiveDeliveryResponse {
             project_id: project_id.to_string(),
-            pr_plugin_active,
+            pr_plugin_active: any_pr_plugin_active,
             repositories: out,
         })
     }
@@ -8495,7 +8759,7 @@ impl FactoryEngine {
 
         let (node_rec, proj_roots, repo_overrides, pinned_wr) =
             self.resolve_run_node_and_mappings(store, &run.id, now_ms)?;
-        let pr_plugin_active = self.pr_plugin.is_some();
+        let reg = self.pr_plugin_registry_snapshot();
 
         let mut local_targets: Vec<(Repository, String, DeliveryMode, Option<String>, u32)> =
             Vec::new();
@@ -8529,6 +8793,15 @@ impl FactoryEngine {
             } else if let Some(&pinned_mode) = pinned_modes.get(&repo.id) {
                 (pinned_mode, None)
             } else {
+                let pr_plugin_active = resolve_pr_plugin_for_repo_via_transport(
+                    self.transport.as_ref(),
+                    &reg,
+                    Some(project),
+                    Some(&repo),
+                    Some(resolved_node_repo.git_dir.as_str()),
+                )
+                .await?
+                .is_some();
                 let probe = probe_repo_git_remote(
                     self.transport.as_ref(),
                     Some(resolved_node_repo.git_dir.as_str()),
@@ -11355,7 +11628,7 @@ impl FactoryEngine {
             });
         }
 
-        if self.pr_plugin.is_some() {
+        if self.has_any_pr_plugin() {
             if self
                 .execute_ordered_change_merge(store, run_id, change_id, now_ms)
                 .await?
@@ -12135,72 +12408,85 @@ impl FactoryEngine {
             // Strictly scoped to PRs actually published in THIS `pr-result.json` whose PR number
             // matches the durable pending obligation AND whose new `head_sha` advanced past the
             // feedback's `trigger_head_sha`; clears the pending key ONLY on `Ok(_)` delivery!
-            if project.pr_auto_reply
-                && !published_pr_entries.is_empty()
-                && let Some(ref plugin) = self.pr_plugin
+            if project.pr_auto_reply && !published_pr_entries.is_empty() && self.has_any_pr_plugin()
             {
-                let reply_targets: Vec<(String, String, u32, String)> = with_store(store, |s| {
-                    let change_now = s
-                        .list_changes(Some(&run.id), None)?
-                        .into_iter()
-                        .find(|c| c.id == *cid);
-                    let Some(change_now) = change_now else {
-                        return Ok(Vec::new());
+                let reply_targets: Vec<(String, String, String, u32, String)> = with_store(
+                    store,
+                    |s| {
+                        let change_now = s
+                            .list_changes(Some(&run.id), None)?
+                            .into_iter()
+                            .find(|c| c.id == *cid);
+                        let Some(change_now) = change_now else {
+                            return Ok(Vec::new());
+                        };
+                        let repos_now = s.list_repositories()?;
+                        let is_local = s
+                            .list_nodes()?
+                            .into_iter()
+                            .find(|n| n.id == run.node_id)
+                            .map(|n| n.transport_kind == TransportKind::Local)
+                            .unwrap_or_else(|| run.node_id == NodeId::local());
+                        let tm_entries = s.list_task_memory_entries(&run.id, Some(cid))?;
+                        let mut out = Vec::new();
+                        for (pub_repo_id, pub_pr_number, pub_head_sha) in &published_pr_entries {
+                            let key = format!("control/pending_pr_feedback_reply/{pub_repo_id}");
+                            let Some(tm) = tm_entries.iter().find(|e| e.mem_key == key) else {
+                                continue;
+                            };
+                            let pending_val =
+                                serde_json::from_str::<serde_json::Value>(&tm.content).ok();
+                            // Fail closed: require BOTH an exact matching `pr_number` AND a non-empty
+                            // `trigger_head_sha` that genuinely differs from the newly published SHA!
+                            let Some(exp_num) = pending_val
+                                .as_ref()
+                                .and_then(|v| v.get("pr_number")?.as_u64())
+                                .and_then(|n| u32::try_from(n).ok())
+                            else {
+                                continue;
+                            };
+                            if exp_num != *pub_pr_number {
+                                continue;
+                            }
+                            let Some(tsha) = pending_val
+                                .as_ref()
+                                .and_then(|v| v.get("trigger_head_sha")?.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let pub_sha_trimmed = pub_head_sha.trim();
+                            if pub_sha_trimmed.is_empty() || tsha == pub_sha_trimmed {
+                                continue;
+                            }
+                            let repo_opt = repos_now.iter().find(|r| r.id == *pub_repo_id);
+                            if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
+                                &change_now,
+                                pub_repo_id,
+                                repo_opt,
+                                is_local,
+                            ) {
+                                let short_sha: String = pub_sha_trimmed.chars().take(10).collect();
+                                out.push((
+                                    key,
+                                    pub_repo_id.clone(),
+                                    repo_path,
+                                    *pub_pr_number,
+                                    short_sha,
+                                ));
+                            }
+                        }
+                        Ok(out)
+                    },
+                )?;
+                for (key, target_repo_id, repo_path, pr_number, short_sha) in reply_targets {
+                    let Ok(Some(plugin)) = self
+                        .resolve_pr_plugin_for_repo_id(store, &target_repo_id)
+                        .await
+                    else {
+                        continue;
                     };
-                    let repos_now = s.list_repositories()?;
-                    let is_local = s
-                        .list_nodes()?
-                        .into_iter()
-                        .find(|n| n.id == run.node_id)
-                        .map(|n| n.transport_kind == TransportKind::Local)
-                        .unwrap_or_else(|| run.node_id == NodeId::local());
-                    let tm_entries = s.list_task_memory_entries(&run.id, Some(cid))?;
-                    let mut out = Vec::new();
-                    for (pub_repo_id, pub_pr_number, pub_head_sha) in &published_pr_entries {
-                        let key = format!("control/pending_pr_feedback_reply/{pub_repo_id}");
-                        let Some(tm) = tm_entries.iter().find(|e| e.mem_key == key) else {
-                            continue;
-                        };
-                        let pending_val =
-                            serde_json::from_str::<serde_json::Value>(&tm.content).ok();
-                        // Fail closed: require BOTH an exact matching `pr_number` AND a non-empty
-                        // `trigger_head_sha` that genuinely differs from the newly published SHA!
-                        let Some(exp_num) = pending_val
-                            .as_ref()
-                            .and_then(|v| v.get("pr_number")?.as_u64())
-                            .and_then(|n| u32::try_from(n).ok())
-                        else {
-                            continue;
-                        };
-                        if exp_num != *pub_pr_number {
-                            continue;
-                        }
-                        let Some(tsha) = pending_val
-                            .as_ref()
-                            .and_then(|v| v.get("trigger_head_sha")?.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        let pub_sha_trimmed = pub_head_sha.trim();
-                        if pub_sha_trimmed.is_empty() || tsha == pub_sha_trimmed {
-                            continue;
-                        }
-                        let repo_opt = repos_now.iter().find(|r| r.id == *pub_repo_id);
-                        if let Ok(repo_path) = crate::repo_resolver::resolve_change_pr_repo_path(
-                            &change_now,
-                            pub_repo_id,
-                            repo_opt,
-                            is_local,
-                        ) {
-                            let short_sha: String = pub_sha_trimmed.chars().take(10).collect();
-                            out.push((key, repo_path, *pub_pr_number, short_sha));
-                        }
-                    }
-                    Ok(out)
-                })?;
-                for (key, repo_path, pr_number, short_sha) in reply_targets {
                     let body = format!(
                         "Factory pushed updated changes in commit `{short_sha}` addressing the review feedback (run `{}`).\n\n<!-- factory:bot-reply -->",
                         run.id

@@ -308,6 +308,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
     };
@@ -323,6 +324,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
         delivery_mode: Default::default(),
+        pr_plugin_id: None,
     };
     let req = Requirement {
         id: "req-1".into(),

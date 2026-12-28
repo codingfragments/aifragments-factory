@@ -958,13 +958,33 @@ function handleMerge(params) {
 	};
 }
 
+function handleHealth() {
+	const login = runGh(['api', 'user', '--jq', '.login']).trim();
+	return {
+		ok: Boolean(login),
+		capabilities: [
+			'pr.poll',
+			'pr.retarget_base',
+			'pr.merge',
+			'pr.comment',
+			'tracker.poll_issues',
+			'tracker.comment_pr_link'
+		],
+		identity: login || null,
+		message: login
+			? `Authenticated with GitHub as @${login}`
+			: 'GitHub CLI reachable, but no authenticated user returned'
+	};
+}
+
 function main() {
 	const input = readFileSync(0, 'utf8').trim();
 	if (!input) process.exit(1);
 	const req = JSON.parse(input);
 	try {
 		let result;
-		if (req.method === 'pr.poll') result = handlePoll(req.params);
+		if (req.method === 'plugin.health') result = handleHealth();
+		else if (req.method === 'pr.poll') result = handlePoll(req.params);
 		else if (req.method === 'pr.retarget_base') result = handleRetargetBase(req.params);
 		else if (req.method === 'pr.merge') result = handleMerge(req.params);
 		else if (req.method === 'pr.comment') result = handleComment(req.params);
