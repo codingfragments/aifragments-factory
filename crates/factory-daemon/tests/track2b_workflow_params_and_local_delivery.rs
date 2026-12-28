@@ -310,6 +310,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         workflow_param_defaults: Default::default(),
         created_at_ms: now_ms,
     };
@@ -325,6 +326,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
         delivery_mode: RepositoryDeliveryMode::Auto,
+        pr_plugin_id: None,
     };
     let repo_remote_no_plugin = Repository {
         id: "repo-remote".into(),
@@ -338,6 +340,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
         delivery_mode: RepositoryDeliveryMode::Auto,
+        pr_plugin_id: None,
     };
     {
         let s = app_state.store.lock().unwrap();
@@ -977,6 +980,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
         delivery_mode: RepositoryDeliveryMode::LocalMerge,
+        pr_plugin_id: None,
     };
     let e2e_wt_dir = tmp.join("e2e-wt-1");
     run_git_cmd(
@@ -1205,6 +1209,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
         delivery_mode: RepositoryDeliveryMode::LocalMerge,
+        pr_plugin_id: None,
     };
     // Create divergent branch A (`factory/int-a`) and advance `main` with Parent B commit
     run_git_cmd(&mix_repo_dir, &["checkout", "-b", "factory/int-a"]);

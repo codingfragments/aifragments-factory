@@ -217,6 +217,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0019_phase_d2_work_root_and_pr_lifecycle.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 20,
+        sql: include_str!("../migrations/0020_phase_d6_plugin_bindings.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -538,8 +543,8 @@ impl FactoryStore {
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         let params_json = serde_json::to_string(&project.workflow_param_defaults)?;
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, workflow_param_defaults_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
@@ -550,6 +555,7 @@ impl FactoryStore {
                strict_arch_blocking = excluded.strict_arch_blocking,
                pr_auto_reply = excluded.pr_auto_reply,
                default_harness_id = excluded.default_harness_id,
+               pr_plugin_id = excluded.pr_plugin_id,
                workflow_param_defaults_json = excluded.workflow_param_defaults_json",
             params![
                 project.id,
@@ -562,6 +568,7 @@ impl FactoryStore {
                 bool_to_i64(project.strict_arch_blocking),
                 bool_to_i64(project.pr_auto_reply),
                 project.default_harness_id,
+                project.pr_plugin_id,
                 params_json,
                 project.created_at_ms,
             ],
@@ -571,7 +578,7 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, workflow_param_defaults_json, created_at_ms
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -586,8 +593,9 @@ impl FactoryStore {
                 row.get::<_, i64>(7)? != 0,
                 row.get::<_, i64>(8)? != 0,
                 row.get::<_, Option<String>>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, i64>(11)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, i64>(12)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -602,6 +610,7 @@ impl FactoryStore {
             strict_arch_blocking,
             pr_auto_reply,
             default_harness_id,
+            pr_plugin_id,
             params_s,
             created_at_ms,
         ) in raw
@@ -617,6 +626,7 @@ impl FactoryStore {
                 strict_arch_blocking,
                 pr_auto_reply,
                 default_harness_id,
+                pr_plugin_id,
                 workflow_param_defaults: serde_json::from_str(&params_s)?,
                 created_at_ms,
             });
@@ -760,6 +770,18 @@ impl FactoryStore {
                 }
                 project.default_harness_id = normalized;
             }
+            if let Some(ref opt_pid) = req.pr_plugin_id {
+                let normalized = opt_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref pid) = normalized {
+                    validate_safe_domain_id(pid, "project.pr_plugin_id")
+                        .map_err(StoreError::CorruptRecord)?;
+                }
+                project.pr_plugin_id = normalized;
+            }
             if let Some(ref param_defaults) = req.workflow_param_defaults {
                 project.workflow_param_defaults = param_defaults.clone();
             }
@@ -775,7 +797,8 @@ impl FactoryStore {
                      strict_arch_blocking = ?7,
                      pr_auto_reply = ?8,
                      default_harness_id = ?9,
-                     workflow_param_defaults_json = ?10
+                     pr_plugin_id = ?10,
+                     workflow_param_defaults_json = ?11
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -787,6 +810,7 @@ impl FactoryStore {
                     i64::from(project.strict_arch_blocking),
                     i64::from(project.pr_auto_reply),
                     project.default_harness_id,
+                    project.pr_plugin_id,
                     params_json,
                 ],
             )?;
@@ -910,6 +934,18 @@ impl FactoryStore {
             if let Some(mode) = req.delivery_mode {
                 repo.delivery_mode = mode;
             }
+            if let Some(ref opt_pid) = req.pr_plugin_id {
+                let normalized = opt_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(ref pid) = normalized {
+                    validate_safe_domain_id(pid, "repository.pr_plugin_id")
+                        .map_err(StoreError::CorruptRecord)?;
+                }
+                repo.pr_plugin_id = normalized;
+            }
 
             let in_repo_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
             let approval_policy_s = encode_enum(&repo.approval_policy)?;
@@ -920,7 +956,8 @@ impl FactoryStore {
                      arch_role = ?4,
                      in_repo_memory_paths_json = ?5,
                      approval_policy = ?6,
-                     delivery_mode = ?7
+                     delivery_mode = ?7,
+                     pr_plugin_id = ?8
                  WHERE id = ?1 AND project_id = ?2",
                 params![
                     repo.id,
@@ -930,6 +967,7 @@ impl FactoryStore {
                     in_repo_json,
                     approval_policy_s,
                     delivery_mode_s,
+                    repo.pr_plugin_id,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -1143,8 +1181,8 @@ impl FactoryStore {
         let approval_policy_s = encode_enum(&repo.approval_policy)?;
         let delivery_mode_s = encode_enum(&repo.delivery_mode)?;
         self.conn.execute(
-            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode, pr_plugin_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -1155,7 +1193,8 @@ impl FactoryStore {
                arch_role = excluded.arch_role,
                in_repo_memory_paths_json = excluded.in_repo_memory_paths_json,
                approval_policy = excluded.approval_policy,
-               delivery_mode = excluded.delivery_mode",
+               delivery_mode = excluded.delivery_mode,
+               pr_plugin_id = excluded.pr_plugin_id",
             params![
                 repo.id,
                 repo.project_id,
@@ -1168,6 +1207,7 @@ impl FactoryStore {
                 in_repo_json,
                 approval_policy_s,
                 delivery_mode_s,
+                repo.pr_plugin_id,
             ],
         )?;
         Ok(())
@@ -1175,7 +1215,7 @@ impl FactoryStore {
 
     pub fn list_repositories(&self) -> StoreResult<Vec<Repository>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode
+            "SELECT id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, approval_policy, delivery_mode, pr_plugin_id
              FROM repositories ORDER BY project_id ASC, slug ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -1191,6 +1231,7 @@ impl FactoryStore {
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
                 row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -1206,6 +1247,7 @@ impl FactoryStore {
             paths_s,
             approval_policy_s,
             delivery_mode_s,
+            pr_plugin_id,
         ) in raw
         {
             out.push(Repository {
@@ -1220,6 +1262,7 @@ impl FactoryStore {
                 in_repo_memory_paths: serde_json::from_str(&paths_s)?,
                 approval_policy: decode_enum("repositories.approval_policy", &approval_policy_s)?,
                 delivery_mode: decode_enum("repositories.delivery_mode", &delivery_mode_s)?,
+                pr_plugin_id,
             });
         }
         Ok(out)
@@ -5729,8 +5772,8 @@ impl FactoryStore {
                 }
             }
             tx.execute(
-                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, pr_plugin_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     project.id,
                     project.slug,
@@ -5741,6 +5784,7 @@ impl FactoryStore {
                     bool_to_i64(project.trust_project_workflows),
                     bool_to_i64(project.strict_arch_blocking),
                     project.default_harness_id,
+                    project.pr_plugin_id,
                     project.created_at_ms,
                 ],
             )?;
@@ -5753,8 +5797,8 @@ impl FactoryStore {
                 }
                 let paths_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
                 tx.execute(
-                    "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, pr_plugin_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         repo.id,
                         repo.project_id,
@@ -5765,6 +5809,7 @@ impl FactoryStore {
                         repo.default_branch,
                         repo.arch_role,
                         paths_json,
+                        repo.pr_plugin_id,
                     ],
                 )?;
             }
@@ -6811,7 +6856,7 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             let existing_proj: Option<Project> = tx
                 .query_row(
-                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, created_at_ms
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, created_at_ms
                      FROM projects WHERE slug = ?1",
                     params![default_project.slug],
                     |row| {
@@ -6826,7 +6871,8 @@ impl FactoryStore {
                             strict_arch_blocking: row.get::<_, i64>(7)? != 0,
                             pr_auto_reply: row.get::<_, i64>(8)? != 0,
                             default_harness_id: row.get(9)?,
-                            created_at_ms: row.get(10)?,
+                            pr_plugin_id: row.get(10)?,
+                            created_at_ms: row.get(11)?,
                             workflow_param_defaults: Default::default(),
                         })
                     },
@@ -8007,6 +8053,7 @@ impl FactoryStore {
             memory_proposals: self.list_memory_proposals()?,
             memory_awareness_events: self.list_memory_awareness_events()?,
             plugins: self.list_plugins()?,
+            plugin_profiles: Vec::new(),
             feedback_items: self.list_feedback()?,
             run_comments: self.list_run_comments(None)?,
         };
@@ -9931,6 +9978,7 @@ mod tests {
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             })

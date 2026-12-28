@@ -123,6 +123,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             get(get_run_concurrency_report),
         )
         .route("/api/projects", post(post_create_project))
+        .route("/api/plugins/{id}/test", post(post_test_plugin))
         .route(
             "/api/requirements",
             get(get_requirements).post(post_create_requirement),
@@ -356,16 +357,35 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
         store.load_snapshot(state.demo_mode)?
     };
     snapshot.default_work_root = state.work_root.to_string_lossy().into_owned();
-    if !state.demo_mode
-        && let Some(pr_plugin) = state.engine.pr_plugin_info()
-    {
-        if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == pr_plugin.id) {
-            *existing = pr_plugin;
-        } else {
-            snapshot.plugins.push(pr_plugin);
+    if !state.demo_mode {
+        for pr_plugin in state.engine.pr_plugin_records() {
+            if let Some(existing) = snapshot.plugins.iter_mut().find(|p| p.id == pr_plugin.id) {
+                *existing = pr_plugin;
+            } else {
+                snapshot.plugins.push(pr_plugin);
+            }
         }
+        snapshot.plugin_profiles = state.engine.pr_plugin_profile_summaries();
     }
     Ok(Json(snapshot))
+}
+
+async fn post_test_plugin(
+    State(state): State<Arc<AppState>>,
+    Path(plugin_id): Path<String>,
+) -> ApiResult<Json<PluginHealthTestResponse>> {
+    validate_safe_id(&plugin_id, "plugin_id")?;
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "live plugin health checks are disabled in daemon demo mode".into(),
+        ));
+    }
+    let reg = state.engine.pr_plugin_registry_snapshot();
+    if reg.get(&plugin_id).is_none() {
+        return Err(ApiError::NotFound(format!("plugin profile `{plugin_id}`")));
+    }
+    let resp = state.engine.test_pr_plugin(&plugin_id).await?;
+    Ok(Json(resp))
 }
 
 async fn get_events_sse(
@@ -613,6 +633,7 @@ async fn post_launch_stage(
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
     };
@@ -628,6 +649,7 @@ async fn post_launch_stage(
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
         delivery_mode: Default::default(),
+        pr_plugin_id: None,
     };
     let req_record = Requirement {
         id: req_id.clone(),
@@ -2013,6 +2035,7 @@ async fn post_create_project(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        pr_plugin_id: None,
         created_at_ms: now_ms,
         workflow_param_defaults: Default::default(),
     };
@@ -2058,6 +2081,7 @@ async fn post_create_project(
             in_repo_memory_paths: repo.in_repo_memory_paths,
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         });
     }
 
@@ -6700,6 +6724,19 @@ async fn put_update_project(
         None
     };
 
+    if let Some(Some(ref pid)) = req.pr_plugin_id {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            validate_safe_id(trimmed, "pr_plugin_id")?;
+            let reg = state.engine.pr_plugin_registry_snapshot();
+            if reg.get(trimmed).is_none() {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
+                )));
+            }
+        }
+    }
+
     let updated = {
         let store = state
             .store
@@ -6847,6 +6884,19 @@ async fn put_update_repository_settings(
     } else {
         None
     };
+
+    if let Some(Some(ref pid)) = req.pr_plugin_id {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            validate_safe_id(trimmed, "pr_plugin_id")?;
+            let reg = state.engine.pr_plugin_registry_snapshot();
+            if reg.get(trimmed).is_none() {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown PR plugin profile `{trimmed}` (configure it under ~/.aifragments-factory/plugins/*.yaml first)"
+                )));
+            }
+        }
+    }
 
     let updated = {
         let store = state
@@ -7641,7 +7691,7 @@ async fn get_prs(
     };
 
     let (pr_plugin_id, pr_plugin_active) = match state.engine.pr_plugin_info() {
-        Some(rec) => (Some(rec.id), true),
+        Some(rec) => (Some(rec.id), state.engine.has_any_pr_plugin()),
         None => (None, false),
     };
 
@@ -7828,9 +7878,9 @@ async fn post_poll_prs(
             "live PR polling is disabled in daemon demo mode".into(),
         ));
     }
-    if state.engine.pr_plugin_info().is_none() {
+    if !state.engine.has_any_pr_plugin() {
         return Err(ApiError::Conflict(
-            "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+            "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
         ));
     }
 
@@ -8129,9 +8179,9 @@ async fn post_poll_run_prs(
             "live PR polling is disabled in daemon demo mode".into(),
         ));
     }
-    if state.engine.pr_plugin_info().is_none() {
+    if !state.engine.has_any_pr_plugin() {
         return Err(ApiError::Conflict(
-            "no PR sensor plugin is configured (start factoryd with --pr-plugin)".into(),
+            "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
         ));
     }
 

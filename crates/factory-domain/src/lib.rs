@@ -5,6 +5,7 @@ pub mod ids;
 pub mod memory;
 pub mod persona;
 pub mod plan;
+pub mod plugins;
 pub mod portability;
 pub mod workflow;
 pub mod workspace;
@@ -19,6 +20,7 @@ pub use ids::*;
 pub use memory::*;
 pub use persona::*;
 pub use plan::*;
+pub use plugins::*;
 pub use portability::*;
 pub use workflow::*;
 pub use workspace::*;
@@ -76,6 +78,9 @@ pub struct FactorySnapshot {
     #[serde(default)]
     pub memory_awareness_events: Vec<MemoryAwarenessEvent>,
     pub plugins: Vec<PluginRecord>,
+    /// Secret-free summaries of loaded declarative/CLI plugin profiles (Phase D6).
+    #[serde(default)]
+    pub plugin_profiles: Vec<PluginProfileSummary>,
     pub feedback_items: Vec<FeedbackItem>,
     /// Operator comments attached to Runs (rendered on the Run detail view and injected into
     /// later stage prompts — feedback `fb-37dc8f1d`).
@@ -699,6 +704,12 @@ mod tests {
         TestThisRequest::export_all_to(&out_dir).expect("export TestThisRequest");
         TestThisWorktreeEntry::export_all_to(&out_dir).expect("export TestThisWorktreeEntry");
         TestThisResponse::export_all_to(&out_dir).expect("export TestThisResponse");
+        PluginKind::export_all_to(&out_dir).expect("export PluginKind");
+        PluginProfileSource::export_all_to(&out_dir).expect("export PluginProfileSource");
+        PluginEnvValueKind::export_all_to(&out_dir).expect("export PluginEnvValueKind");
+        RedactedPluginEnvEntry::export_all_to(&out_dir).expect("export RedactedPluginEnvEntry");
+        PluginProfileSummary::export_all_to(&out_dir).expect("export PluginProfileSummary");
+        PluginHealthTestResponse::export_all_to(&out_dir).expect("export PluginHealthTestResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -823,8 +834,14 @@ mod tests {
             "PlanConcurrencyReport",
             "PlanInvalidationPolicy",
             "PlanStatus",
+            "PluginEnvValueKind",
+            "PluginHealthTestResponse",
+            "PluginKind",
+            "PluginProfileSource",
+            "PluginProfileSummary",
             "PluginRecord",
             "PluginStatus",
+            "RedactedPluginEnvEntry",
             "PrSetEntry",
             "PrState",
             "Project",

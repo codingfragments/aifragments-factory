@@ -276,6 +276,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: now,
                 workflow_param_defaults: BTreeMap::new(),
             })
@@ -293,6 +294,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                pr_plugin_id: None,
             })
             .unwrap();
         store
@@ -605,6 +607,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: now,
                 workflow_param_defaults: BTreeMap::new(),
             })
@@ -622,6 +625,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
                 in_repo_memory_paths: vec![],
                 approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                 delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                pr_plugin_id: None,
             })
             .unwrap();
         store
@@ -1073,6 +1077,7 @@ stages:
                     strict_arch_blocking: true,
                     pr_auto_reply: true,
                     default_harness_id: None,
+                    pr_plugin_id: None,
                     created_at_ms: now,
                     workflow_param_defaults: BTreeMap::new(),
                 })
@@ -1090,6 +1095,7 @@ stages:
                     in_repo_memory_paths: vec![],
                     approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
                     delivery_mode: RepositoryDeliveryMode::LocalBranch,
+                    pr_plugin_id: None,
                 })
                 .unwrap();
             store
@@ -1289,6 +1295,7 @@ fn phase_d1_change_transitions_sync_runs_current_stage_and_increment_review_cycl
             strict_arch_blocking: false,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: now,
             workflow_param_defaults: BTreeMap::new(),
         })

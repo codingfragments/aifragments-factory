@@ -19,6 +19,7 @@
 		MemorySourceKind,
 		Node,
 		NodeGroup,
+		PluginHealthTestResponse,
 		ResolvedPersona,
 		WorkflowStageSpecV2
 	} from '$lib/generated';
@@ -601,6 +602,39 @@
 		if (tier === 'approval_gate')
 			return 'border-ctp-yellow/40 bg-ctp-yellow/15 text-ctp-status-yellow';
 		return 'border-ctp-teal/40 bg-ctp-teal/15 text-ctp-teal';
+	}
+
+	let testingPluginIds = $state<Set<string>>(new Set());
+	let pluginTestResults = $state<Record<string, PluginHealthTestResponse>>({});
+
+	async function handleTestPlugin(pluginId: string) {
+		if (testingPluginIds.has(pluginId)) return;
+		const next = new Set(testingPluginIds);
+		next.add(pluginId);
+		testingPluginIds = next;
+		try {
+			const res = await missionStore.testPlugin(pluginId);
+			if (res.result) {
+				pluginTestResults = { ...pluginTestResults, [pluginId]: res.result };
+			} else if (res.error) {
+				pluginTestResults = {
+					...pluginTestResults,
+					[pluginId]: {
+						ok: false,
+						plugin_id: pluginId,
+						status: 'degraded',
+						capabilities: [],
+						identity: null,
+						latency_ms: 0,
+						message: res.error
+					}
+				};
+			}
+		} finally {
+			const after = new Set(testingPluginIds);
+			after.delete(pluginId);
+			testingPluginIds = after;
+		}
 	}
 
 	function stageKindBadgeClass(kind: WorkflowStageSpecV2['kind']): string {
@@ -1907,6 +1941,113 @@
 										{/each}
 									{/if}
 								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
+			<div class="space-y-2.5">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
+						Declarative External Plugin Profiles ({(missionStore.snapshot.plugin_profiles ?? []).length})
+					</h2>
+					<span class="font-mono text-[10px] text-ctp-overlay1">
+						Auto-loaded from ~/.aifragments-factory/plugins/*.yaml (!command secrets redacted)
+					</span>
+				</div>
+				{#if (missionStore.snapshot.plugin_profiles ?? []).length === 0}
+					<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 text-xs text-ctp-subtext0 space-y-1">
+						<p>No declarative plugin profiles configured yet.</p>
+						<p class="font-mono text-[10.5px] text-ctp-overlay1">
+							Drop YAML files under ~/.aifragments-factory/plugins/*.yaml with match_repos and !command env resolvers (e.g. GH_TOKEN: "!gh auth token --user leika") to bind multiple accounts simultaneously.
+						</p>
+					</div>
+				{:else}
+					<div class="grid md:grid-cols-2 gap-4">
+						{#each missionStore.snapshot.plugin_profiles ?? [] as prof (prof.id)}
+							{@const testResult = pluginTestResults[prof.id]}
+							<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-4 space-y-2.5 text-xs">
+								<div class="flex flex-wrap items-start justify-between gap-2">
+									<div class="space-y-0.5">
+										<div class="flex flex-wrap items-center gap-1.5">
+											<span class="text-sm font-semibold text-ctp-text">{prof.name}</span>
+											<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-[10px] text-ctp-lavender">
+												{prof.id}
+											</span>
+											{#if prof.is_default}
+												<span class="rounded border border-ctp-teal/50 bg-ctp-teal/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-ctp-teal">
+													default
+												</span>
+											{/if}
+											<span class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.2 font-mono text-[10px] text-ctp-subtext0">
+												{prof.source}
+											</span>
+										</div>
+										{#if prof.message}
+											<p class="text-[11px] font-mono text-ctp-subtext0">{prof.message}</p>
+										{/if}
+									</div>
+									<div class="flex items-center gap-2">
+										<span
+											class="rounded px-1.5 py-0.5 font-mono text-[10px] uppercase {prof.enabled
+												? 'bg-ctp-green/18 text-ctp-status-green'
+												: 'bg-ctp-surface0 text-ctp-overlay1'}"
+										>
+											{prof.enabled ? prof.status : 'disabled'}
+										</span>
+										{#if missionStore.canFocusRex}
+											<button
+												type="button"
+												disabled={testingPluginIds.has(prof.id)}
+												onclick={() => void handleTestPlugin(prof.id)}
+												class="rounded-md border border-ctp-lavender/55 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-ctp-lavender cursor-pointer disabled:opacity-45"
+											>
+												{testingPluginIds.has(prof.id) ? 'Testing…' : 'Test Plugin'}
+											</button>
+										{/if}
+									</div>
+								</div>
+
+								{#if prof.match_repos.length > 0}
+									<div class="flex flex-wrap items-center gap-1 text-[10.5px]">
+										<span class="text-ctp-overlay1 font-mono mr-1">match_repos:</span>
+										{#each prof.match_repos as pat}
+											<span class="rounded border border-ctp-blue/40 bg-ctp-blue/10 px-1.5 py-0.5 font-mono text-[10px] text-ctp-blue">
+												{pat}
+											</span>
+										{/each}
+									</div>
+								{/if}
+
+								{#if prof.env_keys.length > 0}
+									<div class="flex flex-wrap items-center gap-1 text-[10.5px]">
+										<span class="text-ctp-overlay1 font-mono mr-1">env:</span>
+										{#each prof.env_keys as ek}
+											<span
+												class="rounded border border-ctp-surface1 bg-ctp-base px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1"
+												title="Resolved lazily at plugin spawn; secrets never stored in SQLite or API"
+											>
+												{ek.key}={ek.display}
+											</span>
+										{/each}
+									</div>
+								{/if}
+
+								{#if testResult}
+									<div
+										class="rounded-lg border px-2.5 py-2 text-[11px] font-mono {testResult.ok
+											? 'border-ctp-green/45 bg-ctp-green/10 text-ctp-status-green'
+											: 'border-ctp-red/45 bg-ctp-red/10 text-ctp-status-red'}"
+									>
+										<div class="font-semibold">
+											{testResult.ok ? '✓ Healthy' : '✗ Failed'} · {testResult.latency_ms}ms{testResult.identity
+												? ` · @${testResult.identity}`
+												: ''}
+										</div>
+										<div class="text-ctp-text mt-0.5 whitespace-pre-wrap">{testResult.message}</div>
+									</div>
+								{/if}
 							</div>
 						{/each}
 					</div>

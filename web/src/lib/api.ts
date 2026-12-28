@@ -58,6 +58,7 @@ import type {
 	PatchRequirementRequest,
 	PersonaActionResponse,
 	PlanConcurrencyReport,
+	PluginHealthTestResponse,
 	PollPrRequest,
 	PollPrResponse,
 	ProjectReadmeResponse,
@@ -1240,6 +1241,20 @@ export const factoryApi = {
 		return fetchJson<ResolveEffectiveDeliveryResponse>(
 			`${base}/api/projects/${encodeURIComponent(projectId)}/effective-delivery${qs}`,
 			{ signal }
+		);
+	},
+
+	async testPlugin(
+		pluginId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PluginHealthTestResponse> {
+		return fetchJson<PluginHealthTestResponse>(
+			`${base}/api/plugins/${encodeURIComponent(pluginId)}/test`,
+			{
+				method: 'POST',
+				signal
+			}
 		);
 	}
 };

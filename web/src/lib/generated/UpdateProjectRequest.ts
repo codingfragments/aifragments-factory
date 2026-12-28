@@ -5,4 +5,8 @@ export type UpdateProjectRequest = { name?: string, workflow_id?: string, memory
 /**
  * `None` = unchanged; `Some(None)` = inherit Global Factory Default; `Some(Some(id))` = explicit Pi harness.
  */
-default_harness_id?: string | null, workflow_param_defaults?: { [key in string]?: WorkflowParamValue }, };
+default_harness_id?: string | null, 
+/**
+ * `None` = unchanged; `Some(None)` = inherit auto-match/default; `Some(Some(id))` = explicit PR plugin profile (Phase D6).
+ */
+pr_plugin_id?: string | null, workflow_param_defaults?: { [key in string]?: WorkflowParamValue }, };

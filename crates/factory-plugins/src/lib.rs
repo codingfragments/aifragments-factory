@@ -4,8 +4,10 @@
 //! External PR sensors and PR operations (`pr.poll`, `pr.retarget_base`, `pr.merge`) attach cleanly
 //! behind `PrSensorPlugin` via `JsonRpcStdioPrPlugin`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -17,6 +19,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+pub mod env_resolver;
+pub mod registry;
+
+pub use env_resolver::PluginEnvResolver;
+pub use registry::{PrPluginRegistry, RegisteredPrPlugin};
 
 /// Maximum JSON-RPC stdout response payload accepted from an external plugin (1 MiB).
 pub const MAX_PLUGIN_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -155,6 +163,17 @@ pub struct PrMergeResponse {
     pub head_sha: Option<String>,
 }
 
+/// Result of a read-only `plugin.health` / authentication probe (Phase D6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHealthCheck {
+    pub ok: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    pub message: String,
+}
+
 /// Vendor-neutral external PR sensor & operations contract (RFC-004 §6.1).
 #[async_trait]
 pub trait PrSensorPlugin: Send + Sync {
@@ -177,6 +196,21 @@ pub trait PrSensorPlugin: Send + Sync {
         Ok(PrCommentResponse {
             commented: false,
             comment_url: None,
+        })
+    }
+
+    /// Optional read-only `plugin.health` check verifying credentials & binary reachability (Phase D6).
+    async fn health_check(&self, _force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        Ok(PluginHealthCheck {
+            ok: true,
+            capabilities: vec![
+                "pr.poll".into(),
+                "pr.retarget_base".into(),
+                "pr.merge".into(),
+                "pr.comment".into(),
+            ],
+            identity: None,
+            message: format!("Plugin `{}` is registered and active.", self.plugin_id()),
         })
     }
 }
@@ -204,12 +238,15 @@ struct JsonRpcErrorObj {
 }
 
 /// Out-of-process JSON-RPC 2.0 stdio plugin client with a unified deadline covering
-/// stdin delivery, concurrent stdout/stderr draining, immediate overflow kill, and exit wait (P1 #10).
+/// stdin delivery, concurrent stdout/stderr draining, immediate overflow kill, and exit wait (P1 #10),
+/// plus lazy secret-safe child-process environment resolution (`!command` / `env:VAR` — Phase D6).
 #[derive(Debug)]
 pub struct JsonRpcStdioPrPlugin {
     plugin_id: String,
     program: PathBuf,
     args: Vec<String>,
+    env_specs: BTreeMap<String, String>,
+    env_resolver: Arc<PluginEnvResolver>,
     timeout: Duration,
     next_id: AtomicU64,
 }
@@ -224,9 +261,21 @@ impl JsonRpcStdioPrPlugin {
             plugin_id: plugin_id.into(),
             program: program.into(),
             args,
+            env_specs: BTreeMap::new(),
+            env_resolver: Arc::new(PluginEnvResolver::new()),
             timeout: DEFAULT_PLUGIN_TIMEOUT,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    pub fn with_env_specs(
+        mut self,
+        env_specs: BTreeMap<String, String>,
+        env_resolver: Arc<PluginEnvResolver>,
+    ) -> Self {
+        self.env_specs = env_specs;
+        self.env_resolver = env_resolver;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -243,6 +292,23 @@ impl JsonRpcStdioPrPlugin {
         method: &str,
         params: &P,
     ) -> PluginResult<R> {
+        self.call_with_refresh(method, params, false).await
+    }
+
+    async fn call_with_refresh<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: &P,
+        force_refresh_env: bool,
+    ) -> PluginResult<R> {
+        let resolved_env = if self.env_specs.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.env_resolver
+                .resolve_all(&self.plugin_id, &self.env_specs, force_refresh_env)
+                .await?
+        };
+
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut payload = serde_json::to_vec(&JsonRpcRequest {
             jsonrpc: "2.0",
@@ -256,13 +322,17 @@ impl JsonRpcStdioPrPlugin {
         })?;
         payload.push(b'\n');
 
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Inject resolved `!command` / `env:VAR` secrets STRICTLY into child process env (never argv)!
+        if !resolved_env.is_empty() {
+            cmd.envs(&resolved_env);
+        }
+        let mut child = cmd.spawn()?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
@@ -433,6 +503,28 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
             Err(err) => Err(err),
         }
     }
+
+    async fn health_check(&self, force_refresh_env: bool) -> PluginResult<PluginHealthCheck> {
+        let empty = serde_json::json!({});
+        match self
+            .call_with_refresh::<_, PluginHealthCheck>("plugin.health", &empty, force_refresh_env)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(PluginHealthCheck {
+                ok: true,
+                capabilities: vec![
+                    "pr.poll".into(),
+                    "pr.retarget_base".into(),
+                    "pr.merge".into(),
+                    "pr.comment".into(),
+                ],
+                identity: None,
+                message: "Plugin binary reachable and env resolved (legacy protocol without plugin.health)".into(),
+            }),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 // ---- RFC-006 Phase 4/5: Vendor-Neutral External Issue Tracker Plugin Seam ----
@@ -535,6 +627,15 @@ impl JsonRpcStdioTrackerPlugin {
         Self {
             inner: JsonRpcStdioPrPlugin::new(plugin_id, program, args),
         }
+    }
+
+    pub fn with_env_specs(
+        mut self,
+        env_specs: BTreeMap<String, String>,
+        env_resolver: Arc<PluginEnvResolver>,
+    ) -> Self {
+        self.inner = self.inner.with_env_specs(env_specs, env_resolver);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

@@ -262,6 +262,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let sdk_repo = Repository {
             id: "r-sdk".into(),
@@ -275,6 +276,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
 
         // P1 #4: Duplicate repo inputs fail BEFORE creating any worktree
@@ -308,6 +310,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         assert!(
             mgr.prepare_workspace(
@@ -628,6 +631,7 @@ stages:
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             })
@@ -645,6 +649,7 @@ stages:
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             })
             .unwrap();
         let store = std::sync::Mutex::new(store_inner);

@@ -14,7 +14,8 @@ use factory_memory::{
 };
 use factory_mux::MultiplexerAdapter;
 use factory_plugins::{
-    JsonRpcStdioPrPlugin, JsonRpcStdioTrackerPlugin, PrSensorPlugin, TrackerPlugin,
+    JsonRpcStdioPrPlugin, JsonRpcStdioTrackerPlugin, PluginEnvResolver, PrSensorPlugin,
+    RegisteredPrPlugin, TrackerPlugin,
 };
 use factory_store::FactoryStore;
 use factory_store::auth::AuthStore;
@@ -141,6 +142,8 @@ pub struct AppState {
     requirement_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     proposal_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    /// Shared lazy TTL-cached `!command` / `env:VAR` resolver for local plugin profiles (Phase D6).
+    plugin_env_resolver: Arc<PluginEnvResolver>,
     /// Vendor-neutral external issue tracker plugins discovered on the coordinator host
     /// (`FACTORY_TRACKER_PLUGIN_*`, `FACTORY_PLUGINS_DIR`, `<config_dir>/plugins/`, or `./plugins/`).
     /// HTTP callers select ONLY pre-registered `plugin_id`s (never arbitrary executable paths!).
@@ -240,6 +243,7 @@ impl AppState {
             requirement_locks: Mutex::new(BTreeMap::new()),
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
+            plugin_env_resolver: Arc::new(PluginEnvResolver::new()),
             tracker_plugins: Mutex::new(discovered_trackers),
             explicit_tracker_plugins: Mutex::new(BTreeMap::new()),
             tracker_sync_locks: Mutex::new(BTreeMap::new()),
@@ -1827,8 +1831,103 @@ impl AppState {
         }
 
         drop(store);
+        self.load_declarative_plugins_from_config_dir()?;
         let _ = self.sync_all_memory_roots();
 
+        Ok(())
+    }
+
+    /// Auto-load declarative `<config_dir>/plugins/*.yaml` profiles (PR sensors & trackers) with
+    /// lazy secret-safe `!command` / `env:VAR` resolution (Phase D6).
+    pub fn load_declarative_plugins_from_config_dir(&self) -> ApiResult<()> {
+        if self.demo_mode {
+            return Ok(());
+        }
+        let Some(cfg_dir) = self.live_data_root() else {
+            return Ok(());
+        };
+        let profiles =
+            crate::config_dir::load_config_plugin_profiles(&cfg_dir).map_err(ApiError::Internal)?;
+
+        let resolve_path_arg = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("./") || trimmed.starts_with("../") {
+                cfg_dir.join(trimmed).to_string_lossy().into_owned()
+            } else if let Some(rest) = trimmed.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME")
+            {
+                PathBuf::from(home)
+                    .join(rest)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                raw.to_string()
+            }
+        };
+
+        let mut pr_entries: Vec<RegisteredPrPlugin> = Vec::new();
+        let mut yaml_trackers: BTreeMap<String, Arc<dyn TrackerPlugin>> = BTreeMap::new();
+
+        for cfg in profiles {
+            let program = PathBuf::from(resolve_path_arg(&cfg.program));
+            let args: Vec<String> = cfg.args.iter().map(|a| resolve_path_arg(a)).collect();
+            let timeout = cfg.timeout_ms.map(Duration::from_millis);
+            match cfg.kind {
+                PluginKind::PrSensor => {
+                    let mut client = JsonRpcStdioPrPlugin::new(cfg.id.clone(), program, args)
+                        .with_env_specs(cfg.env.clone(), Arc::clone(&self.plugin_env_resolver));
+                    if let Some(t) = timeout {
+                        client = client.with_timeout(t);
+                    }
+                    let display_name = cfg
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| format!("PR Plugin ({})", cfg.id));
+                    pr_entries.push(RegisteredPrPlugin {
+                        id: cfg.id,
+                        name: display_name,
+                        enabled: cfg.enabled,
+                        is_default: cfg.default,
+                        source: PluginProfileSource::ConfigDir,
+                        match_repos: cfg.match_repos,
+                        env_specs: cfg.env,
+                        plugin: Arc::new(client),
+                    });
+                }
+                PluginKind::Tracker => {
+                    if cfg.enabled {
+                        let mut client =
+                            JsonRpcStdioTrackerPlugin::new(cfg.id.clone(), program, args)
+                                .with_env_specs(
+                                    cfg.env.clone(),
+                                    Arc::clone(&self.plugin_env_resolver),
+                                );
+                        if let Some(t) = timeout {
+                            client = client.with_timeout(t);
+                        }
+                        yaml_trackers.insert(cfg.id, Arc::new(client));
+                    }
+                }
+            }
+        }
+
+        self.engine.replace_config_dir_pr_plugins(pr_entries);
+
+        if !yaml_trackers.is_empty()
+            && let Ok(mut guard) = self.tracker_plugins.lock()
+        {
+            let explicit_ids: BTreeSet<String> = self
+                .explicit_tracker_plugins
+                .lock()
+                .map(|g| g.keys().cloned().collect())
+                .unwrap_or_default();
+            for (id, plugin) in yaml_trackers {
+                if !explicit_ids.contains(&id) {
+                    guard.insert(id, plugin);
+                }
+            }
+        }
         Ok(())
     }
 

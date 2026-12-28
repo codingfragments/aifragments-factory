@@ -961,6 +961,14 @@ pub struct UpdateProjectRequest {
     )]
     #[ts(optional)]
     pub default_harness_id: Option<Option<String>>,
+    /// `None` = unchanged; `Some(None)` = inherit auto-match/default; `Some(Some(id))` = explicit PR plugin profile (Phase D6).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub pr_plugin_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workflow_param_defaults: Option<BTreeMap<String, WorkflowParamValue>>,
@@ -991,6 +999,14 @@ pub struct UpdateRepositorySettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub delivery_mode: Option<RepositoryDeliveryMode>,
+    /// `None` = unchanged; `Some(None)` = inherit Project / auto-match; `Some(Some(id))` = explicit PR plugin profile (Phase D6).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub pr_plugin_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

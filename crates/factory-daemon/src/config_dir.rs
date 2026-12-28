@@ -5,8 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use factory_domain::{
-    HarnessProfile, HarnessTypeConfig, ResolvedPersona, WorkflowSpecV2,
-    validate_and_normalize_harness_profile, validate_and_normalize_harness_type_config,
+    HarnessProfile, HarnessTypeConfig, PluginKind, PluginProfileConfig, ResolvedPersona,
+    WorkflowSpecV2, validate_and_normalize_harness_profile,
+    validate_and_normalize_harness_type_config, validate_plugin_profile_config,
 };
 use factory_engine::{BUILTIN_WORKFLOW_YAMLS, load_workflows_from_dir, load_workflows_with_paths};
 use factory_store::FactoryStore;
@@ -23,6 +24,7 @@ pub const WORKFLOWS_SUBDIR: &str = "workflows";
 pub const PERSONAS_SUBDIR: &str = "personas";
 pub const HARNESSES_SUBDIR: &str = "harnesses";
 pub const HARNESS_TYPES_SUBDIR: &str = "harness-types";
+pub const PLUGINS_SUBDIR: &str = "plugins";
 pub const DEFAULT_DB_FILENAME: &str = "state.db";
 pub const DEFAULT_WORK_SUBDIR: &str = "work";
 
@@ -299,6 +301,114 @@ pub fn harnesses_dir(config_dir: &Path) -> PathBuf {
 
 pub fn harness_types_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(HARNESS_TYPES_SUBDIR)
+}
+
+pub fn plugins_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(PLUGINS_SUBDIR)
+}
+
+/// Load and validate all declarative `*.yaml`/`*.yml` plugin profile files inside
+/// `<config_dir>/plugins/` (Phase D6).
+///
+/// Security invariants:
+/// - Rejects symlinked `plugins/` directory or symlinked YAML files (`symlink_metadata`).
+/// - Bounds each file to 64 KiB before parsing.
+/// - Validates IDs, env variable names (forbidding `LD_PRELOAD`/`DYLD_*`/`NODE_OPTIONS`/etc.),
+///   and rejects duplicate IDs or multiple `default: true` profiles of the same `PluginKind`.
+pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfileConfig>, String> {
+    const MAX_PLUGIN_YAML_BYTES: u64 = 64 * 1024;
+    let dir = plugins_dir(config_dir);
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return Ok(Vec::new());
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to load plugin profiles from symlinked directory `{}`",
+            dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let entries =
+        fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to load symlinked plugin config `{}`",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let is_yaml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+        if !is_yaml {
+            continue;
+        }
+        if meta.len() > MAX_PLUGIN_YAML_BYTES {
+            return Err(format!(
+                "plugin profile `{}` exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
+                path.display()
+            ));
+        }
+        paths.push(path);
+    }
+    paths.sort();
+
+    let mut out = Vec::with_capacity(paths.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut default_pr_id: Option<String> = None;
+    let mut default_tracker_id: Option<String> = None;
+
+    for path in paths {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read plugin profile `{}`: {e}", path.display()))?;
+        let cfg: PluginProfileConfig = serde_yaml::from_str(&raw)
+            .map_err(|e| format!("invalid YAML in plugin profile `{}`: {e}", path.display()))?;
+        validate_plugin_profile_config(&cfg)
+            .map_err(|e| format!("invalid plugin profile `{}`: {e}", path.display()))?;
+        if !seen_ids.insert(cfg.id.clone()) {
+            return Err(format!(
+                "duplicate plugin profile id `{}` in `{}`",
+                cfg.id,
+                path.display()
+            ));
+        }
+        if cfg.enabled && cfg.default {
+            match cfg.kind {
+                PluginKind::PrSensor => {
+                    if let Some(ref prev) = default_pr_id {
+                        return Err(format!(
+                            "multiple enabled default pr_sensor plugin profiles (`{prev}` and `{}`)",
+                            cfg.id
+                        ));
+                    }
+                    default_pr_id = Some(cfg.id.clone());
+                }
+                PluginKind::Tracker => {
+                    if let Some(ref prev) = default_tracker_id {
+                        return Err(format!(
+                            "multiple enabled default tracker plugin profiles (`{prev}` and `{}`)",
+                            cfg.id
+                        ));
+                    }
+                    default_tracker_id = Some(cfg.id.clone());
+                }
+            }
+        }
+        out.push(cfg);
+    }
+    Ok(out)
 }
 
 /// Load and validate all `*.yaml`/`*.yml` HarnessTypeConfig files inside `<config_dir>/harness-types/`.
@@ -983,6 +1093,8 @@ pub fn init_config_dir(
         .map_err(|e| format!("failed to create workflows dir: {e}"))?;
     fs::create_dir_all(personas_dir(config_dir))
         .map_err(|e| format!("failed to create personas dir: {e}"))?;
+    fs::create_dir_all(plugins_dir(config_dir))
+        .map_err(|e| format!("failed to create plugins dir: {e}"))?;
     fs::create_dir_all(config_dir.join(DEFAULT_WORK_SUBDIR))
         .map_err(|e| format!("failed to create work dir: {e}"))?;
 

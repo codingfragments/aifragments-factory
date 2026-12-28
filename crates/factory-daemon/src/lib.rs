@@ -787,6 +787,7 @@ mod tests {
             strict_arch_blocking: true,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: 1,
             workflow_param_defaults: Default::default(),
         };
@@ -824,6 +825,7 @@ mod tests {
             strict_arch_blocking: false,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: 2,
             workflow_param_defaults: Default::default(),
         };
@@ -839,6 +841,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let ws = RequirementWorkspace::new(
             "/work/custom/req-1",
@@ -1159,6 +1162,7 @@ mod tests {
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             })
@@ -3953,6 +3957,7 @@ mod tests {
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             })
             .unwrap();
         let colliding_legacy_prop = MemoryProposal {
@@ -10602,6 +10607,7 @@ if (req.method === 'pr.poll') {{
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             };
@@ -10617,6 +10623,7 @@ if (req.method === 'pr.poll') {{
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             };
             let race_ws = RequirementWorkspace::new(
                 "/tmp/race-repo",

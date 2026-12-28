@@ -2,4 +2,8 @@
 import type { RepoApprovalPolicy } from "./RepoApprovalPolicy";
 import type { RepositoryDeliveryMode } from "./RepositoryDeliveryMode";
 
-export type UpdateRepositorySettingsRequest = { default_branch?: string, arch_role?: string, in_repo_memory_paths?: Array<string>, approval_policy?: RepoApprovalPolicy, delivery_mode?: RepositoryDeliveryMode, };
+export type UpdateRepositorySettingsRequest = { default_branch?: string, arch_role?: string, in_repo_memory_paths?: Array<string>, approval_policy?: RepoApprovalPolicy, delivery_mode?: RepositoryDeliveryMode, 
+/**
+ * `None` = unchanged; `Some(None)` = inherit Project / auto-match; `Some(Some(id))` = explicit PR plugin profile (Phase D6).
+ */
+pr_plugin_id?: string | null, };

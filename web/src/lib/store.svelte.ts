@@ -168,6 +168,7 @@ export function createEmptyLiveSnapshot(): FactorySnapshot {
 		memory_proposals: [],
 		memory_awareness_events: [],
 		plugins: [],
+		plugin_profiles: [],
 		feedback_items: [],
 		run_comments: []
 	};
@@ -2602,6 +2603,9 @@ export class FactoryMissionStore {
 			if (payload.default_harness_id !== undefined) {
 				cur.default_harness_id = payload.default_harness_id;
 			}
+			if (payload.pr_plugin_id !== undefined) {
+				cur.pr_plugin_id = payload.pr_plugin_id;
+			}
 			if (payload.workflow_param_defaults !== undefined) {
 				cur.workflow_param_defaults = { ...payload.workflow_param_defaults };
 			}
@@ -2792,6 +2796,9 @@ export class FactoryMissionStore {
 			if (payload.delivery_mode !== undefined) {
 				cur.delivery_mode = payload.delivery_mode;
 			}
+			if (payload.pr_plugin_id !== undefined) {
+				cur.pr_plugin_id = payload.pr_plugin_id;
+			}
 			list[idx] = cur;
 			this.snapshot.repositories = list;
 			this.showNotice('success', `Saved repository ${cur.slug} (Demo)`);
@@ -2825,6 +2832,43 @@ export class FactoryMissionStore {
 			if (gen !== this.modeGeneration) return { ok: false };
 			const error = err instanceof Error ? err.message : String(err);
 			this.showNotice('error', 'Failed to update repository settings', error);
+			return { ok: false, error };
+		}
+	}
+
+	async testPlugin(pluginId: string): Promise<{
+		ok: boolean;
+		result?: import('./generated').PluginHealthTestResponse;
+		error?: string;
+	}> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Live plugin health checks are disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.testPlugin(pluginId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			if (res.ok) {
+				this.showNotice(
+					'success',
+					`Plugin ${pluginId} healthy`,
+					res.identity ? `${res.message} (${res.latency_ms}ms)` : `${res.message} (${res.latency_ms}ms)`
+				);
+			} else {
+				this.showNotice('error', `Plugin ${pluginId} check failed`, res.message);
+			}
+			return { ok: res.ok, result: res };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', `Failed to test plugin ${pluginId}`, error);
 			return { ok: false, error };
 		}
 	}

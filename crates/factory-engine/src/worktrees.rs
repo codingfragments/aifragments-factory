@@ -1217,6 +1217,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let err_unborn = mgr
             .prepare_workspace(
@@ -1247,6 +1248,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let err_master = mgr
             .prepare_workspace(
@@ -1318,6 +1320,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let failing_b_repo = Repository {
             id: "repo-fail-b".into(),
@@ -1331,6 +1334,7 @@ mod tests {
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         };
         let multi_err = mgr
             .prepare_workspace(
@@ -1385,6 +1389,7 @@ mod tests {
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             };
             let hook_err = mgr
                 .prepare_workspace(
@@ -1574,6 +1579,7 @@ mod tests {
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             };
             let flaky_err = mgr
                 .prepare_workspace(

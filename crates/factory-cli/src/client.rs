@@ -733,4 +733,14 @@ impl FactoryClient {
             .await?;
         Self::decode_json(resp).await
     }
+
+    pub async fn test_plugin(&self, plugin_id: &str) -> CliResult<PluginHealthTestResponse> {
+        Self::check_id(plugin_id)?;
+        let resp = self
+            .http
+            .post(self.endpoint(&["api", "plugins", plugin_id, "test"])?)
+            .send()
+            .await?;
+        Self::decode_json(resp).await
+    }
 }

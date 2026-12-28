@@ -30,4 +30,9 @@ approval_policy: RepoApprovalPolicy,
 /**
  * Per-repository delivery mode (`auto` | `remote_pr` | `local_merge` | `local_branch` — Track 2B / `fb-1bbd62e1`).
  */
-delivery_mode: RepositoryDeliveryMode, };
+delivery_mode: RepositoryDeliveryMode, 
+/**
+ * Optional repository-level PR sensor/operations plugin profile ID override (Phase D6;
+ * takes highest precedence over Project binding, `match_repos`, and global default).
+ */
+pr_plugin_id: string | null, };

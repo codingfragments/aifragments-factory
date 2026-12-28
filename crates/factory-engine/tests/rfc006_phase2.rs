@@ -211,6 +211,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: 1,
         workflow_param_defaults: Default::default(),
     };
@@ -226,6 +227,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
         delivery_mode: Default::default(),
+        pr_plugin_id: None,
     };
     let mut ssh_node = Node {
         id: NodeId::from("devbox-linux"),
@@ -360,6 +362,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         strict_arch_blocking: false,
         pr_auto_reply: true,
         default_harness_id: None,
+        pr_plugin_id: None,
         created_at_ms: 1,
         workflow_param_defaults: Default::default(),
     };
@@ -375,6 +378,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
         delivery_mode: Default::default(),
+        pr_plugin_id: None,
     };
 
     let wt_mgr = WorktreeManager::new(work_root.clone());
@@ -537,6 +541,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             strict_arch_blocking: false,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: 100,
             workflow_param_defaults: Default::default(),
         },
@@ -552,6 +557,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         }],
     )
     .unwrap();
@@ -1085,6 +1091,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             strict_arch_blocking: false,
             pr_auto_reply: true,
             default_harness_id: None,
+            pr_plugin_id: None,
             created_at_ms: 705,
             workflow_param_defaults: Default::default(),
         },
@@ -1100,6 +1107,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             in_repo_memory_paths: vec![],
             approval_policy: Default::default(),
             delivery_mode: Default::default(),
+            pr_plugin_id: None,
         }],
     )
     .unwrap();
@@ -1161,6 +1169,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         in_repo_memory_paths: vec![],
         approval_policy: Default::default(),
         delivery_mode: Default::default(),
+        pr_plugin_id: None,
     });
     let mut foreign_req_bundle = cfg_only_bundle.clone();
     foreign_req_bundle.data.requirements.push(Requirement {
@@ -1480,6 +1489,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 strict_arch_blocking: false,
                 pr_auto_reply: true,
                 default_harness_id: None,
+                pr_plugin_id: None,
                 created_at_ms: 1,
                 workflow_param_defaults: Default::default(),
             },
@@ -1495,6 +1505,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 in_repo_memory_paths: vec![],
                 approval_policy: Default::default(),
                 delivery_mode: Default::default(),
+                pr_plugin_id: None,
             }],
         )
         .unwrap();
