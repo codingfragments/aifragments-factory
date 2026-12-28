@@ -321,8 +321,8 @@ pub struct ConfigStatusArgs {
 pub enum ProjectCommand {
     /// List registered projects and repositories.
     List,
-    /// Register a new 1..N-repository project with automatic git branch & AGENTS.md detection.
-    Add(ProjectAddArgs),
+    /// Register a new 1..N-repository project (local Git paths and/or zero-checkout `--git-url` mirrors).
+    Add(Box<ProjectAddArgs>),
     /// Show detailed configuration for one project (by slug or ID).
     Show {
         /// Project slug or ID.
@@ -332,23 +332,36 @@ pub enum ProjectCommand {
 
 #[derive(Debug, Clone, Args)]
 pub struct ProjectAddArgs {
-    /// One or more local Git repository directories (e.g. `.` or `./api ./web`).
-    #[arg(required = true)]
+    /// Zero or more local Git repository directories (e.g. `.` or `./api ./web`).
+    /// At least one local path or `--git-url` must be provided.
     pub paths: Vec<PathBuf>,
 
-    /// Human-readable project name (defaults to first repo directory name).
+    /// One or more credential-free remote Git repository URLs to use via managed bare mirrors
+    /// without a local checkout (e.g. `git@git.example.org:org/repo.git` or `https://git.example.org/org/repo.git`).
+    #[arg(long = "git-url")]
+    pub git_urls: Vec<String>,
+
+    /// Human-readable project name (defaults to first repository name).
     #[arg(long)]
     pub name: Option<String>,
 
-    /// URL-safe project slug (derived from name/path if omitted).
+    /// URL-safe project slug (derived from name/path/URL if omitted).
     #[arg(long)]
     pub slug: Option<String>,
+
+    /// Default Workflow v2 playbook ID for new Runs in this project (e.g. `feature-sdlc-v2`).
+    #[arg(long)]
+    pub workflow: Option<String>,
+
+    /// Default PR plugin profile ID for this project (e.g. `pr-personal`, `pr-work`).
+    #[arg(long = "pr-plugin")]
+    pub pr_plugin: Option<String>,
 
     /// Optional Git memory repository root directory.
     #[arg(long)]
     pub memory_root: Option<PathBuf>,
 
-    /// Relative in-repo memory path(s) to index from each repo's default branch (auto-detects AGENTS.md if omitted).
+    /// Relative in-repo memory path(s) to index from each repo's default branch (auto-detects AGENTS.md for local checkouts if omitted).
     #[arg(long = "in-repo-memory")]
     pub in_repo_memory: Vec<String>,
 
@@ -356,7 +369,7 @@ pub struct ProjectAddArgs {
     #[arg(long, default_value = "service")]
     pub arch_role: String,
 
-    /// Explicit default branch override applied to added repositories (otherwise resolved from `origin/HEAD`, `main`/`master`, or current branch).
+    /// Explicit default branch override applied to added repositories (defaults to git detection for local paths or `main` for `--git-url` repos).
     #[arg(long)]
     pub default_branch: Option<String>,
 
@@ -1201,19 +1214,59 @@ pub fn slugify(raw: &str) -> String {
     }
 }
 
-/// Build a `CreateProjectRequest` from local Git repository paths, validating each path is a Git repo,
-/// deduplicating canonical paths, disambiguating derived slugs, resolving the real default branch
-/// (`--default-branch` -> `origin/HEAD` -> `main`/`master` -> current branch), and detecting `AGENTS.md`.
+fn normalize_git_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_git.split_once("://") {
+        let (auth_host, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let norm_auth_host = match auth_host.rsplit_once('@') {
+            Some((user, host)) => format!("{user}@{}", host.to_ascii_lowercase()),
+            None => auth_host.to_ascii_lowercase(),
+        };
+        return format!(
+            "{}://{norm_auth_host}{path_part}",
+            scheme.to_ascii_lowercase()
+        );
+    }
+    if let Some((left, path_part)) = without_git.split_once(':')
+        && let Some((user, host)) = left.rsplit_once('@')
+    {
+        return format!("{user}@{}:{path_part}", host.to_ascii_lowercase());
+    }
+    without_git.to_string()
+}
+
+fn derive_repo_name_from_git_url(raw_url: &str, fallback_idx: usize) -> String {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let last_segment = without_git
+        .rsplit(['/', ':'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    last_segment
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("repo-{fallback_idx}"))
+}
+
+/// Build a `CreateProjectRequest` from local Git repository paths and/or zero-checkout `--git-url`
+/// managed mirrors, deduplicating canonical paths/URLs, disambiguating derived slugs, resolving the
+/// real default branch (`--default-branch` -> `origin/HEAD` -> `main`/`master` -> current branch,
+/// or `main` for remote URLs), and detecting `AGENTS.md`.
 pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProjectRequest> {
-    if args.paths.is_empty() {
+    if args.paths.is_empty() && args.git_urls.is_empty() {
         return Err(CliError::Message(
-            "provide at least one repository path".into(),
+            "provide at least one local repository path or --git-url <URL>".into(),
         ));
     }
-    let mut repos = Vec::with_capacity(args.paths.len());
+    let mut repos = Vec::with_capacity(args.paths.len() + args.git_urls.len());
     let mut seen_paths = BTreeSet::new();
+    let mut seen_urls = BTreeSet::new();
     let mut seen_slugs = BTreeSet::new();
-    let mut first_dir_name = String::from("project");
+    let mut first_repo_name: Option<String> = None;
 
     let mut git_roots: Vec<PathBuf> = Vec::with_capacity(args.paths.len());
     for raw_path in &args.paths {
@@ -1269,8 +1322,8 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("repo-{}", idx + 1));
-        if idx == 0 {
-            first_dir_name = dir_name.clone();
+        if first_repo_name.is_none() {
+            first_repo_name = Some(dir_name.clone());
         }
 
         // P2 #2: Deterministic slug disambiguation when two repos share a basename (e.g. frontend/api, backend/api).
@@ -1336,6 +1389,10 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             .unwrap_or(dir_name);
         let rel_path = validate_portable_rel_path(&raw_rel).ok().map(|()| raw_rel);
 
+        if let Some(ref url) = git_url {
+            seen_urls.insert(normalize_git_url_for_dedup(url));
+        }
+
         repos.push(CreateRepositoryInput {
             slug: repo_slug,
             git_url,
@@ -1344,10 +1401,64 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
             default_branch,
             arch_role: args.arch_role.clone(),
             in_repo_memory_paths,
+            delivery_mode: None,
+            pr_plugin_id: None,
         });
     }
 
-    let name = args.name.clone().unwrap_or_else(|| first_dir_name.clone());
+    for (idx, raw_url) in args.git_urls.iter().enumerate() {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Message("--git-url must not be empty".into()));
+        }
+        // P0: NEVER interpolate the rejected URL into the error message (may contain embedded secrets!).
+        validate_credential_free_git_url(trimmed)
+            .map_err(|e| CliError::Message(format!("invalid --git-url #{}: {e}", idx + 1)))?;
+        let norm_key = normalize_git_url_for_dedup(trimmed);
+        if !seen_urls.insert(norm_key) {
+            return Err(CliError::Message(format!(
+                "duplicate --git-url #{} (matches an earlier repository URL or local checkout origin)",
+                idx + 1
+            )));
+        }
+        let repo_name = derive_repo_name_from_git_url(trimmed, repos.len() + idx + 1);
+        if first_repo_name.is_none() {
+            first_repo_name = Some(repo_name.clone());
+        }
+        let base_slug = slugify(&repo_name);
+        let mut repo_slug = base_slug.clone();
+        let mut suffix = 2u32;
+        while !seen_slugs.insert(repo_slug.clone()) {
+            repo_slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+        let default_branch = match args.default_branch.as_deref() {
+            Some(explicit) => {
+                let b = explicit.trim();
+                if b.is_empty() {
+                    return Err(CliError::Message(
+                        "--default-branch must not be empty".into(),
+                    ));
+                }
+                b.to_string()
+            }
+            None => "main".into(),
+        };
+        repos.push(CreateRepositoryInput {
+            slug: repo_slug,
+            git_url: Some(trimmed.to_string()),
+            rel_path: None,
+            local_path: String::new(),
+            default_branch,
+            arch_role: args.arch_role.clone(),
+            in_repo_memory_paths: args.in_repo_memory.clone(),
+            delivery_mode: None,
+            pr_plugin_id: None,
+        });
+    }
+
+    let first_name = first_repo_name.unwrap_or_else(|| "project".into());
+    let name = args.name.clone().unwrap_or_else(|| first_name.clone());
     let slug = args.slug.clone().unwrap_or_else(|| slugify(&name));
     let memory_root = match &args.memory_root {
         Some(dir) => {
@@ -1366,10 +1477,22 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
     Ok(CreateProjectRequest {
         slug,
         name,
+        workflow_id: args
+            .workflow
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         memory_root,
         trust_project_pi: args.trust_pi,
         strict_arch_blocking: args.strict_arch,
         default_harness_id: None,
+        pr_plugin_id: args
+            .pr_plugin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         repositories: repos,
     })
 }
@@ -4545,6 +4668,9 @@ mod tests {
         assert!(
             build_project_add_request(&ProjectAddArgs {
                 paths: vec![non_git],
+                git_urls: vec![],
+                workflow: None,
+                pr_plugin: None,
                 name: None,
                 slug: None,
                 memory_root: None,
@@ -4615,6 +4741,9 @@ mod tests {
 
         let req = build_project_add_request(&ProjectAddArgs {
             paths: vec![repo_a.clone(), repo_b],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: Some("Dual API".into()),
             slug: None,
             memory_root: None,
@@ -4636,6 +4765,9 @@ mod tests {
         assert!(
             build_project_add_request(&ProjectAddArgs {
                 paths: vec![repo_a.clone(), repo_a],
+                git_urls: vec![],
+                workflow: None,
+                pr_plugin: None,
                 name: None,
                 slug: None,
                 memory_root: None,
@@ -5193,6 +5325,9 @@ mcp_allowlist:
         );
         let unborn_err = build_project_add_request(&ProjectAddArgs {
             paths: vec![unborn.clone()],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5249,6 +5384,9 @@ mcp_allowlist:
 
         let ok_req = build_project_add_request(&ProjectAddArgs {
             paths: vec![master_repo.clone()],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5263,6 +5401,9 @@ mcp_allowlist:
 
         let mismatch_err = build_project_add_request(&ProjectAddArgs {
             paths: vec![master_repo],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5391,6 +5532,9 @@ mcp_allowlist:
         );
         let remote_only_err = build_project_add_request(&ProjectAddArgs {
             paths: vec![clone_dir.clone()],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5420,6 +5564,9 @@ mcp_allowlist:
         );
         let tag_masquerade_err = build_project_add_request(&ProjectAddArgs {
             paths: vec![clone_dir.clone()],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5441,6 +5588,9 @@ mcp_allowlist:
         for qualified in ["refs/tags/main", "refs/remotes/origin/main"] {
             let q_err = build_project_add_request(&ProjectAddArgs {
                 paths: vec![clone_dir.clone()],
+                git_urls: vec![],
+                workflow: None,
+                pr_plugin: None,
                 name: None,
                 slug: None,
                 memory_root: None,
@@ -5499,6 +5649,9 @@ mcp_allowlist:
         );
         let plus_err = build_project_add_request(&ProjectAddArgs {
             paths: vec![plus_repo],
+            git_urls: vec![],
+            workflow: None,
+            pr_plugin: None,
             name: None,
             slug: None,
             memory_root: None,
@@ -5516,5 +5669,122 @@ mcp_allowlist:
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_project_add_request_supports_zero_checkout_git_urls_and_rejects_bad_inputs() {
+        // 1. Zero-checkout `--git-url` derives project name/slug, repo slug, and preserves workflow/pr-plugin!
+        let req = build_project_add_request(&ProjectAddArgs {
+            paths: vec![],
+            git_urls: vec![
+                "git@github.com:codingfragments/aifragments-factory.git".into(),
+                "https://github.com/codingfragments/aifragments-factory/".into(),
+            ],
+            workflow: Some("feature-sdlc-v2".into()),
+            pr_plugin: Some("github-personal".into()),
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec!["AGENTS.md".into()],
+            arch_role: "service".into(),
+            default_branch: Some("develop".into()),
+            trust_pi: false,
+            strict_arch: true,
+        })
+        .unwrap();
+        assert_eq!(req.name, "aifragments-factory");
+        assert_eq!(req.slug, "aifragments-factory");
+        assert_eq!(req.workflow_id.as_deref(), Some("feature-sdlc-v2"));
+        assert_eq!(req.pr_plugin_id.as_deref(), Some("github-personal"));
+        assert_eq!(req.repositories.len(), 2);
+        assert_eq!(req.repositories[0].slug, "aifragments-factory");
+        assert_eq!(req.repositories[1].slug, "aifragments-factory-2");
+        assert_eq!(req.repositories[0].local_path, "");
+        assert_eq!(req.repositories[0].default_branch, "develop");
+        assert_eq!(req.repositories[0].in_repo_memory_paths, vec!["AGENTS.md"]);
+
+        // 2. Rejects missing both paths and --git-url
+        assert!(
+            build_project_add_request(&ProjectAddArgs {
+                paths: vec![],
+                git_urls: vec![],
+                workflow: None,
+                pr_plugin: None,
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "service".into(),
+                default_branch: None,
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .is_err()
+        );
+
+        // 3. Rejects credential-bearing --git-url AND NEVER leaks the embedded token into the error!
+        let cred_err = build_project_add_request(&ProjectAddArgs {
+            paths: vec![],
+            git_urls: vec!["https://ghp_secret@git.example.org/org/repo.git".into()],
+            workflow: None,
+            pr_plugin: None,
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !cred_err.contains("ghp_secret"),
+            "P0: rejected credential MUST NEVER appear in CLI error: {cred_err}"
+        );
+
+        // 4. Case-sensitive remote paths (`team/API.git` vs `team/api.git`) remain distinct on case-sensitive hosts!
+        let case_req = build_project_add_request(&ProjectAddArgs {
+            paths: vec![],
+            git_urls: vec![
+                "https://git.example.org/team/API.git".into(),
+                "https://git.example.org/team/api.git".into(),
+            ],
+            workflow: None,
+            pr_plugin: None,
+            name: None,
+            slug: None,
+            memory_root: None,
+            in_repo_memory: vec![],
+            arch_role: "service".into(),
+            default_branch: None,
+            trust_pi: false,
+            strict_arch: false,
+        })
+        .unwrap();
+        assert_eq!(case_req.repositories.len(), 2);
+
+        // 5. Duplicate host-case-insensitive URL (`GIT.EXAMPLE.ORG` vs `git.example.org`) IS rejected!
+        assert!(
+            build_project_add_request(&ProjectAddArgs {
+                paths: vec![],
+                git_urls: vec![
+                    "https://GIT.EXAMPLE.ORG/team/api.git".into(),
+                    "https://git.example.org/team/api".into(),
+                ],
+                workflow: None,
+                pr_plugin: None,
+                name: None,
+                slug: None,
+                memory_root: None,
+                in_repo_memory: vec![],
+                arch_role: "service".into(),
+                default_branch: None,
+                trust_pi: false,
+                strict_arch: false,
+            })
+            .is_err()
+        );
     }
 }

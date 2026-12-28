@@ -216,6 +216,8 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "app".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -224,6 +226,8 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
                             default_branch: "main".into(),
                             arch_role: "service".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -620,6 +624,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![
                             CreateRepositoryInput {
                                 slug: "svc".into(),
@@ -629,6 +635,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                             CreateRepositoryInput {
                                 slug: "gone".into(),
@@ -638,6 +646,8 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                         ],
                     })
@@ -1057,6 +1067,8 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![
                             CreateRepositoryInput {
                                 slug: "repo-a".into(),
@@ -1066,6 +1078,8 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec!["AGENTS.md".into()],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                             CreateRepositoryInput {
                                 slug: "repo-b".into(),
@@ -1075,6 +1089,8 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                         ],
                     })
@@ -1366,6 +1382,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "a".into(),
                             local_path: repo_a_dir.to_string_lossy().into_owned(),
@@ -1374,6 +1392,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                             default_branch: "main".into(),
                             arch_role: "service".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -1406,6 +1426,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "a".into(),
                             local_path: repo_a_dir.to_string_lossy().into_owned(),
@@ -1414,6 +1436,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                             default_branch: "main".into(),
                             arch_role: "service".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -1440,6 +1464,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![
                             CreateRepositoryInput {
                                 slug: "repo-a".into(),
@@ -1449,6 +1475,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec!["AGENTS.md".into()],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                             CreateRepositoryInput {
                                 slug: "repo-b".into(),
@@ -1458,6 +1486,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                                 default_branch: "main".into(),
                                 arch_role: "service".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             },
                         ],
                     })
@@ -1755,6 +1785,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "remote-svc".into(),
                             local_path: String::new(),
@@ -1763,6 +1795,8 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                             default_branch: "main".into(),
                             arch_role: "service".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),

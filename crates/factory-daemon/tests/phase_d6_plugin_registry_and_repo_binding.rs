@@ -2263,3 +2263,440 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn plugin_list_repos_autocomplete_and_git_url_project_creation() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-d6-list-repos-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("cfg");
+    let work_root = tmp.join("work");
+    std::fs::create_dir_all(config_dir::plugins_dir(&cfg_dir)).unwrap();
+    std::fs::create_dir_all(&work_root).unwrap();
+
+    // Mock plugin implementing `pr.list_repos` (also emits a credential-bearing URL that MUST be stripped!)
+    let list_script = tmp.join("mock_list_repos.py");
+    std::fs::write(
+        &list_script,
+        r#"#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+method = req.get("method")
+params = req.get("params") or {}
+if method == "plugin.health":
+    res = {"ok": True, "capabilities": ["pr.poll", "pr.list_repos"], "identity": "mock-gh", "message": "ok"}
+elif method == "pr.list_repos":
+    q = (params.get("query") or "").lower()
+    all_repos = [
+        {
+            "full_name": "codingfragments/aifragments-factory",
+            "slug": "aifragments-factory",
+            "default_branch": "main",
+            "clone_url": "https://github.com/codingfragments/aifragments-factory.git",
+            "ssh_url": "git@github.com:codingfragments/aifragments-factory.git",
+            "private": False,
+            "description": "Autonomous factory"
+        },
+        {
+            "full_name": "codingfragments/secret-url-test",
+            "slug": "secret-url-test",
+            "default_branch": "develop",
+            "clone_url": "https://ghp_leaked@github.com/codingfragments/secret-url-test.git",
+            "ssh_url": "git@github.com:codingfragments/secret-url-test.git",
+            "private": True,
+            "description": "Should strip credentialed https clone_url"
+        }
+    ]
+    filtered = [r for r in all_repos if not q or q in r["full_name"].lower()]
+    res = {"repos": filtered[:int(params.get("limit") or 25)], "message": None}
+else:
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": "Method not found"}}) + "\n")
+    sys.exit(0)
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": res}) + "\n")
+"#,
+    )
+    .unwrap();
+
+    // Legacy mock plugin returning -32601 for `pr.list_repos`
+    let legacy_script = tmp.join("mock_legacy_no_list.py");
+    write_mock_pr_plugin_script(&legacy_script, "legacy-acct", "normal");
+
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_dir).join("gh-auto.yaml"),
+        format!(
+            "id: gh-auto\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\ndefault: true\n",
+            list_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config_dir::plugins_dir(&cfg_dir).join("gh-legacy.yaml"),
+        format!(
+            "id: gh-legacy\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\ndefault: false\n",
+            legacy_script.display()
+        ),
+    )
+    .unwrap();
+
+    let state = AppState::new_with_pr_plugin(
+        FactoryStore::open_in_memory().unwrap(),
+        Arc::new(LocalTransport::local()),
+        Arc::new(RexAdapter::local()),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.set_live_data_root(cfg_dir.clone());
+    state.ensure_live_defaults().unwrap();
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    let app = build_app(state.clone());
+
+    // 1. GET /api/plugins/gh-auto/repos returns sanitized candidates (stripping credentialed clone_url!)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/gh-auto/repos?limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let list: PluginReposListResponse = serde_json::from_slice(&body).unwrap();
+    assert!(list.supported);
+    assert_eq!(list.repos.len(), 2);
+    assert_eq!(
+        list.repos[0].full_name,
+        "codingfragments/aifragments-factory"
+    );
+    assert_eq!(list.repos[1].slug, "secret-url-test");
+    assert_eq!(
+        list.repos[1].clone_url, None,
+        "credential-bearing clone_url MUST be stripped before reaching client!"
+    );
+    assert_eq!(
+        list.repos[1].ssh_url.as_deref(),
+        Some("git@github.com:codingfragments/secret-url-test.git")
+    );
+
+    // 2. Query filtering works cleanly
+    let q_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/gh-auto/repos?q=aifragments")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+    let q_list: PluginReposListResponse = serde_json::from_slice(
+        &axum::body::to_bytes(q_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_list.repos.len(), 1);
+
+    // 3. Legacy plugin returning -32601 degrades gracefully to `{ supported: false, repos: [] }`
+    let leg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/gh-legacy/repos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leg_resp.status(), StatusCode::OK);
+    let leg_list: PluginReposListResponse = serde_json::from_slice(
+        &axum::body::to_bytes(leg_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!leg_list.supported);
+    assert!(leg_list.repos.is_empty());
+
+    // 4. Unknown plugin returns 404 NotFound
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/nonexistent/repos")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. POST /api/projects creates a zero-checkout `git_url` project with `workflow_id`, `pr_plugin_id`, and repo overrides!
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "remote-only-proj".into(),
+                        name: "Remote Only Proj".into(),
+                        workflow_id: Some("feature-sdlc-v2".into()),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        pr_plugin_id: Some("gh-auto".into()),
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "aifragments-factory".into(),
+                            git_url: Some(
+                                "git@github.com:codingfragments/aifragments-factory.git".into(),
+                            ),
+                            rel_path: None,
+                            local_path: String::new(),
+                            default_branch: "main".into(),
+                            arch_role: "service".into(),
+                            in_repo_memory_paths: vec!["AGENTS.md".into()],
+                            delivery_mode: Some(RepositoryDeliveryMode::RemotePr),
+                            pr_plugin_id: Some("gh-legacy".into()),
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: CreateProjectResponse = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.project.workflow_id, "feature-sdlc-v2");
+    assert_eq!(created.project.pr_plugin_id.as_deref(), Some("gh-auto"));
+    assert_eq!(created.repositories.len(), 1);
+    assert_eq!(created.repositories[0].local_path, "");
+    assert_eq!(
+        created.repositories[0].delivery_mode,
+        RepositoryDeliveryMode::RemotePr
+    );
+    assert_eq!(
+        created.repositories[0].pr_plugin_id.as_deref(),
+        Some("gh-legacy")
+    );
+
+    // 5b. Re-read persisted records via GET /api/state to verify SQLite durability (not just in-memory response!)
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let snap: FactorySnapshot = serde_json::from_slice(
+        &axum::body::to_bytes(state_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let persisted_proj = snap
+        .projects
+        .iter()
+        .find(|p| p.id == created.project.id)
+        .expect("persisted project");
+    assert_eq!(persisted_proj.workflow_id, "feature-sdlc-v2");
+    assert_eq!(persisted_proj.pr_plugin_id.as_deref(), Some("gh-auto"));
+    let persisted_repo = snap
+        .repositories
+        .iter()
+        .find(|r| r.id == created.repositories[0].id)
+        .expect("persisted repo");
+    assert_eq!(
+        persisted_repo.delivery_mode,
+        RepositoryDeliveryMode::RemotePr
+    );
+    assert_eq!(persisted_repo.pr_plugin_id.as_deref(), Some("gh-legacy"));
+
+    // 6. P1 Generation-Tagged Cache Invalidation: an in-flight slow `pr.list_repos` RPC that finishes
+    //    AFTER its profile is edited OR deleted MUST NOT repopulate the cache with stale data!
+    //    Uses explicit file barriers (`started.flag` + `release.flag`) instead of fixed sleeps!
+    let slow_started = tmp.join("slow_started.flag");
+    let slow_release = tmp.join("slow_release.flag");
+    let slow_script = tmp.join("mock_slow_list.py");
+    std::fs::write(
+        &slow_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+req = json.loads(sys.stdin.readline())
+mode = os.environ.get("LIST_MODE", "old")
+if mode in ("old", "del_inflight"):
+    open("{started}", "w").write(mode)
+    deadline = time.time() + 5.0
+    while not os.path.exists("{release}") and time.time() < deadline:
+        time.sleep(0.01)
+res = {{"repos": [{{"full_name": f"org/repo-{{mode}}", "slug": f"repo-{{mode}}", "default_branch": "main", "clone_url": f"https://git.example.org/org/repo-{{mode}}.git", "ssh_url": None, "private": False, "description": None}}], "message": None}}
+sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": res}}) + "\n")
+"#,
+            started = slow_started.display(),
+            release = slow_release.display(),
+        ),
+    )
+    .unwrap();
+    let slow_yaml = config_dir::plugins_dir(&cfg_dir).join("gh-slow.yaml");
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: old\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.load_declarative_plugins_from_config_dir().unwrap();
+
+    // 6a. Edit while RPC is blocked in flight -> release RPC -> next call MUST observe `repo-new`!
+    let state_bg = state.clone();
+    let slow_task =
+        tokio::spawn(async move { state_bg.list_repos_for_plugin("gh-slow", None, 10).await });
+    for _ in 0..200 {
+        if slow_started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(slow_started.exists(), "slow RPC failed to start");
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: new\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.invalidate_plugin_env_cache("gh-slow");
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    std::fs::write(&slow_release, "go").unwrap();
+    let old_res = slow_task.await.unwrap().unwrap();
+    assert_eq!(old_res.repos[0].slug, "repo-old");
+
+    let fresh_res = state
+        .list_repos_for_plugin("gh-slow", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh_res.repos[0].slug, "repo-new",
+        "stale in-flight RPC MUST NOT repopulate cache after profile edit!"
+    );
+
+    // 6b. Delete while a NEW delayed RPC is actively in flight -> release RPC -> same query & limit=10 MUST return 404!
+    let _ = std::fs::remove_file(&slow_started);
+    let _ = std::fs::remove_file(&slow_release);
+    std::fs::write(
+        &slow_yaml,
+        format!(
+            "id: gh-slow\nkind: pr_sensor\nprogram: python3\nargs:\n  - {}\nenabled: true\nenv:\n  LIST_MODE: del_inflight\n",
+            slow_script.display()
+        ),
+    )
+    .unwrap();
+    state.invalidate_plugin_env_cache("gh-slow");
+    state.load_declarative_plugins_from_config_dir().unwrap();
+
+    let state_del_bg = state.clone();
+    let del_task = tokio::spawn(async move {
+        state_del_bg
+            .list_repos_for_plugin("gh-slow", None, 10)
+            .await
+    });
+    for _ in 0..200 {
+        if slow_started.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(slow_started.exists(), "deletion slow RPC failed to start");
+    let _ = std::fs::remove_file(&slow_yaml);
+    state.invalidate_plugin_env_cache("gh-slow");
+    state.load_declarative_plugins_from_config_dir().unwrap();
+    std::fs::write(&slow_release, "go").unwrap();
+    let del_inflight_res = del_task.await.unwrap().unwrap();
+    assert_eq!(del_inflight_res.repos[0].slug, "repo-del_inflight");
+
+    let after_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/plugins/gh-slow/repos?limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_del.status(),
+        StatusCode::NOT_FOUND,
+        "stale in-flight RPC completing after deletion MUST NOT repopulate cache for limit=10!"
+    );
+
+    // 7. Invalid workflow_id fails closed with 400 BadRequest
+    let bad_wf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateProjectRequest {
+                        slug: "bad-wf-proj".into(),
+                        name: "Bad WF".into(),
+                        workflow_id: Some("does-not-exist-v9".into()),
+                        memory_root: None,
+                        trust_project_pi: false,
+                        strict_arch_blocking: false,
+                        default_harness_id: None,
+                        pr_plugin_id: None,
+                        repositories: vec![CreateRepositoryInput {
+                            slug: "r1".into(),
+                            git_url: Some("git@github.com:org/r1.git".into()),
+                            rel_path: None,
+                            local_path: String::new(),
+                            default_branch: "main".into(),
+                            arch_role: "service".into(),
+                            in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_wf.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

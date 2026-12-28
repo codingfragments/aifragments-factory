@@ -5796,9 +5796,10 @@ impl FactoryStore {
                     validate_portable_rel_path(rel)?;
                 }
                 let paths_json = serde_json::to_string(&repo.in_repo_memory_paths)?;
+                let delivery_mode_s = encode_enum(&repo.delivery_mode)?;
                 tx.execute(
-                    "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, pr_plugin_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    "INSERT INTO repositories (id, project_id, slug, git_url, rel_path, local_path, default_branch, arch_role, in_repo_memory_paths_json, delivery_mode, pr_plugin_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         repo.id,
                         repo.project_id,
@@ -5809,6 +5810,7 @@ impl FactoryStore {
                         repo.default_branch,
                         repo.arch_role,
                         paths_json,
+                        delivery_mode_s,
                         repo.pr_plugin_id,
                     ],
                 )?;

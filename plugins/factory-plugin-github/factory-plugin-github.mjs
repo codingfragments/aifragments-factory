@@ -958,6 +958,106 @@ function handleMerge(params) {
 	};
 }
 
+function mapGithubRepoCandidate(raw) {
+	if (!raw || typeof raw !== 'object') return null;
+	const fullName = typeof raw.full_name === 'string' ? raw.full_name.trim() : '';
+	const slug = typeof raw.name === 'string' ? raw.name.trim() : '';
+	if (!fullName || !slug) return null;
+	const defaultBranch =
+		typeof raw.default_branch === 'string' && raw.default_branch.trim()
+			? raw.default_branch.trim()
+			: 'main';
+	const cloneUrl = typeof raw.clone_url === 'string' && raw.clone_url.trim() ? raw.clone_url.trim() : null;
+	const sshUrl = typeof raw.ssh_url === 'string' && raw.ssh_url.trim() ? raw.ssh_url.trim() : null;
+	if (!cloneUrl && !sshUrl) return null;
+	return {
+		full_name: fullName,
+		slug,
+		default_branch: defaultBranch,
+		clone_url: cloneUrl,
+		ssh_url: sshUrl,
+		private: Boolean(raw.private),
+		description: typeof raw.description === 'string' && raw.description.trim() ? raw.description.trim() : null
+	};
+}
+
+function handleListRepos(params) {
+	const rawLimit = Number(params?.limit);
+	const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 25;
+	const query =
+		typeof params?.query === 'string'
+			? params.query.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 128)
+			: '';
+
+	const seen = new Set();
+	const results = [];
+	const pushUnique = (rawRepo) => {
+		const mapped = mapGithubRepoCandidate(rawRepo);
+		if (!mapped) return;
+		const key = mapped.full_name.toLowerCase();
+		if (seen.has(key)) return;
+		seen.add(key);
+		results.push(mapped);
+	};
+
+	const lowerQ = query.toLowerCase();
+	let recentErr = null;
+	// First page (up to 100 most recently pushed accessible repos); non-empty queries also
+	// fall through to GitHub Search API independently if needed or if recent-list fails.
+	try {
+		const recentRaw = runGh([
+			'api',
+			'user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member'
+		]);
+		const recentList = JSON.parse(recentRaw || '[]');
+		if (Array.isArray(recentList)) {
+			for (const r of recentList) {
+				if (!lowerQ) {
+					pushUnique(r);
+				} else {
+					const haystack = `${r?.full_name || ''} ${r?.name || ''} ${r?.description || ''}`.toLowerCase();
+					if (haystack.includes(lowerQ)) {
+						pushUnique(r);
+					}
+				}
+				if (results.length >= limit) break;
+			}
+		}
+	} catch (err) {
+		recentErr = err;
+	}
+
+	let searchErr = null;
+	if (query && results.length < limit) {
+		try {
+			// Search across both repository name and description to stay consistent with recent filtering.
+			const searchPath = `search/repositories?q=${encodeURIComponent(`${query} in:name,description`)}&per_page=${Math.min(
+				25,
+				limit
+			)}`;
+			const searchRaw = runGh(['api', searchPath]);
+			const searchParsed = JSON.parse(searchRaw || '{}');
+			if (Array.isArray(searchParsed?.items)) {
+				for (const r of searchParsed.items) {
+					pushUnique(r);
+					if (results.length >= limit) break;
+				}
+			}
+		} catch (err) {
+			searchErr = err;
+		}
+	}
+
+	if (results.length === 0 && recentErr && (!query || searchErr)) {
+		throw recentErr;
+	}
+
+	return {
+		repos: results.slice(0, limit),
+		message: null
+	};
+}
+
 function handleHealth() {
 	const login = runGh(['api', 'user', '--jq', '.login']).trim();
 	return {
@@ -967,6 +1067,7 @@ function handleHealth() {
 			'pr.retarget_base',
 			'pr.merge',
 			'pr.comment',
+			'pr.list_repos',
 			'tracker.poll_issues',
 			'tracker.comment_pr_link'
 		],
@@ -984,6 +1085,7 @@ function main() {
 	try {
 		let result;
 		if (req.method === 'plugin.health') result = handleHealth();
+		else if (req.method === 'pr.list_repos') result = handleListRepos(req.params);
 		else if (req.method === 'pr.poll') result = handlePoll(req.params);
 		else if (req.method === 'pr.retarget_base') result = handleRetargetBase(req.params);
 		else if (req.method === 'pr.merge') result = handleMerge(req.params);

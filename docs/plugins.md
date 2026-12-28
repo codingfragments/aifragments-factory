@@ -26,7 +26,7 @@ Factory runs two strictly separated planes — the **Coordinator** (`factoryd`) 
 
 | Kind (`kind:`) | Trait / Role | JSON-RPC 2.0 Methods | Shipped Reference Plugins | Planned / Custom Examples |
 |---|---|---|---|---|
-| **`pr_sensor`** | **Delivery & PR loop** (`PrSensorPlugin`): watch open PRs, trigger review-fix cycles, retarget stacked PR bases, run head-SHA-pinned Active Merge, post bot replies | `pr.poll`, `pr.retarget_base`, `pr.merge`, `pr.comment`, `plugin.health` | **`plugins/factory-plugin-github/factory-plugin-github.mjs`** | GitLab, Bitbucket, Gitea |
+| **`pr_sensor`** | **Delivery & PR loop** (`PrSensorPlugin`): watch open PRs, trigger review-fix cycles, retarget stacked PR bases, run head-SHA-pinned Active Merge, post bot replies, and optionally autocomplete remote repositories (`pr.list_repos`) | `pr.poll`, `pr.retarget_base`, `pr.merge`, `pr.comment`, `pr.list_repos` *(optional)*, `plugin.health` | **`plugins/factory-plugin-github/factory-plugin-github.mjs`** | GitLab, Bitbucket, Gitea |
 | **`tracker`** | **Intake & issue sync** (`TrackerPlugin`): pull external issues into the `Queued` backlog and post idempotent PR links back | `tracker.poll_issues`, `tracker.comment_pr_link`, `plugin.health` | **`plugins/factory-plugin-github/factory-plugin-github.mjs`** *(GitHub Issues)* & **`plugins/factory-plugin-linear/factory-plugin-linear.mjs`** *(Linear)* | **Jira**, Shortcut, Azure Boards |
 | *(Future M2/M3)* | `ComputePlugin`, `TelemetryAndCostPlugin`, `ChatIntakePlugin`, `HarnessPlugin` | — | Core built-ins (`local`, `rex`, `pi.dev`, `sqlite-ledger`) | Cloud workspaces, OTel / vendor cost suites, Slack intake |
 

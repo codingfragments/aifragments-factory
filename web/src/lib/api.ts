@@ -61,6 +61,7 @@ import type {
 	PlanConcurrencyReport,
 	PluginHealthTestResponse,
 	PluginProfileActionResponse,
+	PluginReposListResponse,
 	PollPrRequest,
 	PollPrResponse,
 	ProjectReadmeResponse,
@@ -1243,6 +1244,23 @@ export const factoryApi = {
 				: '';
 		return fetchJson<ResolveEffectiveDeliveryResponse>(
 			`${base}/api/projects/${encodeURIComponent(projectId)}/effective-delivery${qs}`,
+			{ signal }
+		);
+	},
+
+	async listPluginRepos(
+		pluginId: string,
+		query = '',
+		limit = 25,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<PluginReposListResponse> {
+		const params = new URLSearchParams();
+		if (query.trim()) params.set('q', query.trim());
+		if (limit > 0) params.set('limit', String(limit));
+		const qs = params.toString() ? `?${params.toString()}` : '';
+		return fetchJson<PluginReposListResponse>(
+			`${base}/api/plugins/${encodeURIComponent(pluginId)}/repos${qs}`,
 			{ signal }
 		);
 	},

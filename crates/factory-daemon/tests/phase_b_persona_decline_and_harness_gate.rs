@@ -234,6 +234,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "repo".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -242,6 +244,8 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                             default_branch: "main".into(),
                             arch_role: "app".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),

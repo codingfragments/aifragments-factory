@@ -223,6 +223,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "repo".into(),
                             local_path: repo_dir.to_string_lossy().into_owned(),
@@ -231,6 +233,8 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                             default_branch: "main".into(),
                             arch_role: "app".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),

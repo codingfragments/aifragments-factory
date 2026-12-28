@@ -14,7 +14,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use factory_domain::{
     ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrReviewStatus,
-    RequirementPriority, classify_plugin_env_value, is_sensitive_env_key,
+    RemoteRepoCandidate, RequirementPriority, classify_plugin_env_value, is_sensitive_env_key,
+    validate_credential_free_git_url,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -214,6 +215,77 @@ pub trait PrSensorPlugin: Send + Sync {
             message: format!("Plugin `{}` is registered and active.", self.plugin_id()),
         })
     }
+
+    /// Optional read-only remote repository listing/autocomplete (`pr.list_repos`).
+    async fn list_repos(
+        &self,
+        _query: Option<&str>,
+        _limit: u32,
+    ) -> PluginResult<RemoteRepoListResult> {
+        Ok(RemoteRepoListResult {
+            supported: false,
+            repos: vec![],
+            message: Some(format!(
+                "Plugin `{}` does not implement `pr.list_repos`.",
+                self.plugin_id()
+            )),
+        })
+    }
+}
+
+/// Request payload for optional `pr.list_repos` RPC (vendor-neutral remote repo autocomplete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrListReposRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    pub limit: u32,
+}
+
+/// Raw JSON-RPC response payload from `pr.list_repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrListReposRpcResponse {
+    #[serde(default)]
+    pub repos: Vec<RemoteRepoCandidate>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Normalized result of `PrSensorPlugin::list_repos`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRepoListResult {
+    pub supported: bool,
+    pub repos: Vec<RemoteRepoCandidate>,
+    pub message: Option<String>,
+}
+
+fn sanitize_remote_repo_candidate(mut c: RemoteRepoCandidate) -> Option<RemoteRepoCandidate> {
+    c.full_name = c.full_name.trim().to_string();
+    c.slug = c.slug.trim().to_string();
+    if c.full_name.is_empty() || c.slug.is_empty() {
+        return None;
+    }
+    c.default_branch = if c.default_branch.trim().is_empty() {
+        "main".into()
+    } else {
+        c.default_branch.trim().to_string()
+    };
+    // Drop any URL carrying embedded credentials before surfacing to the Web UI / CLI!
+    c.clone_url = c
+        .clone_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && validate_credential_free_git_url(u).is_ok());
+    c.ssh_url = c
+        .ssh_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty() && validate_credential_free_git_url(u).is_ok());
+    if c.clone_url.is_none() && c.ssh_url.is_none() {
+        return None;
+    }
+    c.description = c
+        .description
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
+    Some(c)
 }
 
 #[derive(Debug, Serialize)]
@@ -611,6 +683,54 @@ impl PrSensorPlugin for JsonRpcStdioPrPlugin {
                 ],
                 identity: None,
                 message: "Plugin binary reachable and env resolved (legacy protocol without plugin.health)".into(),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn list_repos(
+        &self,
+        query: Option<&str>,
+        limit: u32,
+    ) -> PluginResult<RemoteRepoListResult> {
+        let clamped_limit = limit.clamp(1, 50);
+        let clean_query = query
+            .map(|q| {
+                q.chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>()
+            })
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        let req = PrListReposRequest {
+            query: clean_query,
+            limit: clamped_limit,
+        };
+        match self
+            .call::<_, PrListReposRpcResponse>("pr.list_repos", &req)
+            .await
+        {
+            Ok(resp) => {
+                let repos = resp
+                    .repos
+                    .into_iter()
+                    .filter_map(sanitize_remote_repo_candidate)
+                    .take(clamped_limit as usize)
+                    .collect();
+                Ok(RemoteRepoListResult {
+                    supported: true,
+                    repos,
+                    message: resp.message,
+                })
+            }
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(RemoteRepoListResult {
+                supported: false,
+                repos: vec![],
+                message: Some(format!(
+                    "Plugin `{}` does not support `pr.list_repos`.",
+                    self.plugin_id
+                )),
             }),
             Err(err) => Err(err),
         }

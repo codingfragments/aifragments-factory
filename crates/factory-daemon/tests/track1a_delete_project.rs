@@ -160,6 +160,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "app".into(),
                                 local_path: repo_dir.to_string_lossy().into_owned(),
@@ -168,6 +170,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -342,6 +346,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "app".into(),
                                 local_path: repo_dir_2.to_string_lossy().into_owned(),
@@ -350,6 +356,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -513,6 +521,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "svc".into(),
                             local_path: repo_dir_3.to_string_lossy().into_owned(),
@@ -521,6 +531,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             default_branch: "main".into(),
                             arch_role: "api".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -567,6 +579,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "shared".into(),
                                 local_path: repo_a.to_string_lossy().into_owned(),
@@ -575,6 +589,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -599,6 +615,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "shared".into(),
                                 local_path: repo_b.to_string_lossy().into_owned(),
@@ -607,6 +625,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -648,6 +668,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                         trust_project_pi: false,
                         strict_arch_blocking: false,
                         default_harness_id: None,
+                        workflow_id: None,
+                        pr_plugin_id: None,
                         repositories: vec![CreateRepositoryInput {
                             slug: "other".into(),
                             local_path: repo_c.to_string_lossy().into_owned(),
@@ -656,6 +678,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             default_branch: "main".into(),
                             arch_role: "api".into(),
                             in_repo_memory_paths: vec![],
+                            delivery_mode: None,
+                            pr_plugin_id: None,
                         }],
                     })
                     .unwrap(),
@@ -719,6 +743,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 trust_project_pi: false,
                                 strict_arch_blocking: false,
                                 default_harness_id: None,
+                                workflow_id: None,
+                                pr_plugin_id: None,
                                 repositories: vec![CreateRepositoryInput {
                                     slug: "roapp".into(),
                                     local_path: repo_ro.to_string_lossy().into_owned(),
@@ -727,6 +753,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                     default_branch: "main".into(),
                                     arch_role: "web".into(),
                                     in_repo_memory_paths: vec![],
+                                    delivery_mode: None,
+                                    pr_plugin_id: None,
                                 }],
                             })
                             .unwrap(),
@@ -823,6 +851,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "r1".into(),
                                 local_path: src_s1.to_string_lossy().into_owned(),
@@ -831,6 +861,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -866,6 +898,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "seqalpha".into(),
                                 local_path: src_s2.to_string_lossy().into_owned(),
@@ -874,6 +908,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 default_branch: "main".into(),
                                 arch_role: "api".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -941,6 +977,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                 trust_project_pi: false,
                                 strict_arch_blocking: false,
                                 default_harness_id: None,
+                                workflow_id: None,
+                                pr_plugin_id: None,
                                 repositories: vec![CreateRepositoryInput {
                                     slug: "rbrepo".into(),
                                     local_path: src_rb.to_string_lossy().into_owned(),
@@ -949,6 +987,8 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                                     default_branch: "main".into(),
                                     arch_role: "web".into(),
                                     in_repo_memory_paths: vec![],
+                                    delivery_mode: None,
+                                    pr_plugin_id: None,
                                 }],
                             })
                             .unwrap(),

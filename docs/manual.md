@@ -298,10 +298,15 @@ factory config status
 | `RUST_LOG` | Daemon | `factory_daemon=info,tower_http=info` | Standard `tracing_subscriber` log filter (e.g., `factory_engine=debug,factory_daemon=debug`) |
 | `VITE_FACTORY_API_URL` | Web dev/preview | *(auto)* | Overrides API origin in SvelteKit builds; embedded production builds default to same-origin `window.location.origin` |
 
-### 3.3 Project Policy Settings (`factory project add`)
+### 3.3 Project Creation & Policy Settings (`factory project add` / Hub → Projects → `+ New Project`)
+
+Projects can be registered from the **Web UI** (**Hub → Projects → `+ New Project`**) or the **CLI** (`factory project add`) using local Git checkouts, **zero-checkout remote Git URLs** (`--git-url`, auto-cloned as managed bare mirrors on Run start), or a mix of both. When any enabled `pr_sensor` plugin implements optional `pr.list_repos` (such as `factory-plugin-github.mjs`), the `+ New Project` modal provides live repository autocomplete across your configured plugin profiles (`GET /api/plugins/{id}/repos`).
 
 | Flag / Field | Default | Effect & Security Trade-Off |
 |---|---|---|
+| `--git-url <url>` *(repeatable)* | *(optional)* | Register a credential-free remote Git URL (`git@host:org/repo.git` or `https://...`) without a local checkout (resolved via Tier-4 managed bare mirror). |
+| `--workflow <id>` | `default-sdlc-v1` (UI defaults to `feature-sdlc-v2`) | Default Workflow v2 playbook ID for new Runs in this project. |
+| `--pr-plugin <id>` | *(auto-match)* | Pin a specific declarative PR plugin profile (e.g. `github-personal` or `github-work`) as the project default. |
 | `--memory-root <dir>` | `<work_root>/memory` (`~/.aifragments-factory/work/memory`) | Path to your Git Factory Memory Repo. Indexes durable Markdown from `global/`, `projects/`, `repos/`, `workflows/`, `personas/` into SQLite FTS5. |
 | `--in-repo-memory <path>` | `["AGENTS.md"]` if present | Relative paths read **strictly from each repo's `default_branch`** into FTS5 as read-only (`in_repo`) context. |
 | `--default-branch <name>` | Auto (`origin/HEAD` → `main`/`master` → `HEAD`) | Base branch used for isolated worktree creation, rebase/restack targets, and `in_repo_memory_paths` reads. |

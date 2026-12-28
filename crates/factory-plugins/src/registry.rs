@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use factory_domain::{
     PluginHealthTestResponse, PluginKind, PluginProfileSource, PluginProfileSummary, PluginRecord,
-    PluginStatus, Project, Repository, matches_any_repo_pattern, normalize_repo_match_candidates,
-    redact_plugin_env_entries,
+    PluginReposListResponse, PluginStatus, Project, Repository, matches_any_repo_pattern,
+    normalize_repo_match_candidates, redact_plugin_env_entries,
 };
 
 use crate::{PluginError, PluginResult, PrSensorPlugin};
@@ -408,5 +408,35 @@ impl PrPluginRegistry {
                 message: err.to_string(),
             }),
         }
+    }
+
+    /// Query optional read-only remote repositories (`pr.list_repos`) for profile `id`.
+    pub async fn list_repos_for_plugin(
+        &self,
+        id: &str,
+        query: Option<&str>,
+        limit: u32,
+    ) -> PluginResult<PluginReposListResponse> {
+        let entry = self.profiles.get(id).ok_or_else(|| PluginError::Protocol {
+            plugin_id: id.to_string(),
+            reason: format!("plugin profile `{id}` is not registered"),
+        })?;
+        if !entry.enabled {
+            return Ok(PluginReposListResponse {
+                plugin_id: entry.id.clone(),
+                supported: false,
+                repos: vec![],
+                message: Some(format!(
+                    "Plugin `{id}` is currently disabled in configuration."
+                )),
+            });
+        }
+        let result = entry.plugin.list_repos(query, limit).await?;
+        Ok(PluginReposListResponse {
+            plugin_id: entry.id.clone(),
+            supported: result.supported,
+            repos: result.repos,
+            message: result.message,
+        })
     }
 }

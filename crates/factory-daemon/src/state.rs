@@ -111,6 +111,10 @@ struct GateReconcileBackoff {
 }
 
 type YamlTrackerClientMap = BTreeMap<String, (bool, Arc<dyn TrackerPlugin>)>;
+type PluginReposCacheMap = BTreeMap<(String, String, u32), (u64, Instant, PluginReposListResponse)>;
+
+const PLUGIN_REPOS_CACHE_TTL: Duration = Duration::from_secs(30);
+const PLUGIN_REPOS_CACHE_MAX_ENTRIES: usize = 64;
 
 /// Captured health-test target resolved atomically under `plugin_publish_lock` (Phase D6 P1).
 pub enum PluginHealthTarget {
@@ -161,6 +165,11 @@ pub struct AppState {
     memory_target_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     /// Shared lazy TTL-cached `!command` / `env:VAR` resolver for local plugin profiles (Phase D6).
     plugin_env_resolver: Arc<PluginEnvResolver>,
+    /// Short-TTL in-memory cache for `GET /api/plugins/{id}/repos` autocomplete queries.
+    plugin_repos_cache: Mutex<PluginReposCacheMap>,
+    /// Monotonic generation incremented on every plugin registry publication or invalidation so
+    /// slow in-flight `pr.list_repos` RPCs can NEVER repopulate an invalidated cache (P1).
+    plugin_registry_gen: std::sync::atomic::AtomicU64,
     /// Redacted summaries of declarative `kind: tracker` profiles loaded from `<config_dir>/plugins/*.yaml`.
     yaml_tracker_profiles: Mutex<Vec<PluginProfileSummary>>,
     /// Live `kind: tracker` clients loaded from `<config_dir>/plugins/*.yaml` (keyed by profile ID).
@@ -292,6 +301,8 @@ impl AppState {
             proposal_locks: Mutex::new(BTreeMap::new()),
             memory_target_locks: Mutex::new(BTreeMap::new()),
             plugin_env_resolver: Arc::new(PluginEnvResolver::new()),
+            plugin_repos_cache: Mutex::new(BTreeMap::new()),
+            plugin_registry_gen: std::sync::atomic::AtomicU64::new(1),
             yaml_tracker_profiles: Mutex::new(Vec::new()),
             yaml_tracker_clients: Mutex::new(BTreeMap::new()),
             base_discovered_trackers: Mutex::new(discovered_trackers.clone()),
@@ -2088,6 +2099,11 @@ impl AppState {
             }
             *guard = rebuilt;
         }
+        self.plugin_registry_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut cache) = self.plugin_repos_cache.lock() {
+            cache.clear();
+        }
         drop(_pub_guard);
         Ok(())
     }
@@ -2110,6 +2126,101 @@ impl AppState {
 
     pub fn invalidate_plugin_env_cache(&self, plugin_id: &str) {
         self.plugin_env_resolver.invalidate_plugin(plugin_id);
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.plugin_registry_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut cache) = self.plugin_repos_cache.lock() {
+            cache.retain(|(pid, _, _), _| pid != plugin_id);
+        }
+    }
+
+    /// Query optional remote repository candidates (`pr.list_repos`) from a loaded PR plugin
+    /// profile with a generation-tagged 30s in-memory TTL cache so in-flight RPCs completing after
+    /// a profile edit/delete can NEVER repopulate stale entries (P1).
+    pub async fn list_repos_for_plugin(
+        &self,
+        plugin_id: &str,
+        query: Option<&str>,
+        limit: u32,
+    ) -> ApiResult<PluginReposListResponse> {
+        let clamped_limit = limit.clamp(1, 50);
+        let clean_q: String = query
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let cache_key = (
+            plugin_id.to_string(),
+            clean_q.to_ascii_lowercase(),
+            clamped_limit,
+        );
+
+        // Capture registry generation, profile snapshot, and cache hit atomically under
+        // `plugin_publish_lock`, then drop the lock before spawning any external RPC!
+        let (captured_gen, pr_reg) = {
+            let _pub_guard = self
+                .plugin_publish_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_gen = self
+                .plugin_registry_gen
+                .load(std::sync::atomic::Ordering::Acquire);
+            let snap = self.engine.pr_plugin_registry_snapshot();
+            if snap.get(plugin_id).is_none() {
+                return Err(ApiError::NotFound(format!(
+                    "PR plugin profile `{plugin_id}`"
+                )));
+            }
+            let now = Instant::now();
+            if let Ok(cache) = self.plugin_repos_cache.lock()
+                && let Some((entry_gen, ts, cached)) = cache.get(&cache_key)
+                && *entry_gen == cur_gen
+                && now.duration_since(*ts) < PLUGIN_REPOS_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+            (cur_gen, snap)
+        };
+
+        let q_opt = (!clean_q.is_empty()).then_some(clean_q.as_str());
+        let resp = pr_reg
+            .list_repos_for_plugin(plugin_id, q_opt, clamped_limit)
+            .await
+            .map_err(|err| ApiError::from(factory_engine::EngineError::Plugin(err)))?;
+
+        // Re-check generation under `plugin_publish_lock` before inserting so stale in-flight
+        // RPCs cannot repopulate an invalidated cache after edit/disable/delete!
+        let _pub_guard = self
+            .plugin_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self
+            .plugin_registry_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            == captured_gen
+            && let Ok(mut cache) = self.plugin_repos_cache.lock()
+        {
+            let inserted_at = Instant::now();
+            cache.retain(|_, (g, ts, _)| {
+                *g == captured_gen && inserted_at.duration_since(*ts) < PLUGIN_REPOS_CACHE_TTL
+            });
+            if cache.len() >= PLUGIN_REPOS_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+            cache.insert(cache_key, (captured_gen, inserted_at, resp.clone()));
+        }
+        Ok(resp)
     }
 
     fn collect_plugin_profile_summaries_locked(&self) -> Vec<PluginProfileSummary> {

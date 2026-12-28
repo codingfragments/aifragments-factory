@@ -237,6 +237,8 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "todoapp".into(),
                                 local_path: repo_dir.to_string_lossy().into_owned(),
@@ -245,6 +247,8 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
@@ -677,6 +681,8 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                             trust_project_pi: false,
                             strict_arch_blocking: false,
                             default_harness_id: None,
+                            workflow_id: None,
+                            pr_plugin_id: None,
                             repositories: vec![CreateRepositoryInput {
                                 slug: "todoapp".into(),
                                 local_path: repo_dir.to_string_lossy().into_owned(),
@@ -685,6 +691,8 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                                 default_branch: "main".into(),
                                 arch_role: "web".into(),
                                 in_repo_memory_paths: vec![],
+                                delivery_mode: None,
+                                pr_plugin_id: None,
                             }],
                         })
                         .unwrap(),
