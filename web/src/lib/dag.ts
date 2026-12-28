@@ -15,6 +15,14 @@ import type {
 
 export type DagNodeKind = 'requirement' | 'plan' | 'change' | 'attempt';
 export type DagEdgeKind = 'forward' | 'backtrack' | 'replan' | 'stack_dep' | 'depends_on' | 'contains';
+export type DagZoomPreset = '1-step' | '2-step' | 'full';
+
+export interface DagBoundingBox {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
 
 export interface DagNode {
 	id: string;
@@ -35,6 +43,13 @@ export interface DagNode {
 	hasPendingWait: boolean;
 	hasConflict: boolean;
 	artifactCount: number;
+	// Phase D5 (`fb-f955bc6a`): Active harness / controller execution markers
+	isLive: boolean;
+	isActivelyExecuting: boolean;
+	isController: boolean;
+	activeHarnessId: string | null;
+	activePersonaId: string | null;
+	hasRexHandle: boolean;
 	// Backing typed domain entities for inspector
 	requirement?: Requirement;
 	run?: Run;
@@ -89,6 +104,7 @@ export interface RunTaskDag {
 		backtrackCount: number;
 		conflictCount: number;
 		prCount: number;
+		activeAgentCount: number;
 	};
 }
 
@@ -130,15 +146,57 @@ export interface BuildDagOptions {
 	collapsedChangeIds?: ReadonlySet<string>;
 }
 
-const NODE_W = 196;
-const NODE_H = 70;
+const NODE_W = 204;
+const NODE_H = 78;
 const COL_GAP = 56;
 const COL_STEP = NODE_W + COL_GAP;
-const LANE_H = 112;
+const LANE_H = 122;
 const LANE_GAP = 16;
 const PAD_LEFT = 28;
 const PAD_TOP = 24;
 const LANE_HEADER_OFFSET = 26;
+
+export const CONTROLLER_RECOVER_STAGE_ID = 'factory-controller-recover';
+export const FACTORY_CONTROLLER_PERSONA_ID = 'factory-controller';
+
+export function isLiveAttemptStatus(status: StageAttempt['status']): boolean {
+	return (
+		status === 'running' ||
+		status === 'queued' ||
+		status === 'waiting_for_human' ||
+		status === 'waiting_for_external' ||
+		status === 'paused_for_takeover'
+	);
+}
+
+function isActivelyExecutingStatus(status: StageAttempt['status']): boolean {
+	return status === 'running' || status === 'paused_for_takeover';
+}
+
+function isControllerAttempt(att: StageAttempt): boolean {
+	return (
+		att.stage_id === CONTROLLER_RECOVER_STAGE_ID ||
+		att.persona_id === FACTORY_CONTROLLER_PERSONA_ID
+	);
+}
+
+function attemptMarkerFields(att: StageAttempt, run: Run, superseded: boolean) {
+	const isLive = !superseded && isLiveAttemptStatus(att.status);
+	const isActivelyExecuting = !superseded && isActivelyExecutingStatus(att.status);
+	const isController = isControllerAttempt(att);
+	// Only harness stages execute on a coding harness — human gates and external waits must not
+	// inherit `run.harness_id` as a bogus harness chip!
+	const activeHarnessId =
+		att.stage_kind === 'harness' ? (att.harness_id ?? run.harness_id ?? null) : null;
+	return {
+		isLive,
+		isActivelyExecuting,
+		isController,
+		activeHarnessId,
+		activePersonaId: att.persona_id ?? null,
+		hasRexHandle: Boolean(att.mux_handle)
+	};
+}
 
 function isBacktrackAttempt(attempt: StageAttempt, parent: StageAttempt | undefined): boolean {
 	if (attempt.attempt_no > 1) return true;
@@ -342,6 +400,12 @@ export function buildRunTaskDag(
 		hasPendingWait: false,
 		hasConflict: false,
 		artifactCount: 0,
+		isLive: run.status === 'running' || run.status === 'paused_for_takeover',
+		isActivelyExecuting: false,
+		isController: false,
+		activeHarnessId: run.harness_id ?? null,
+		activePersonaId: null,
+		hasRexHandle: false,
 		requirement,
 		run,
 		prs: [],
@@ -408,6 +472,7 @@ export function buildRunTaskDag(
 			hasPendingWait: attWaits.some((w) => w.status === 'pending'),
 			hasConflict: false,
 			artifactCount: attArts.length,
+			...attemptMarkerFields(att, run, false),
 			attempt: att,
 			prs: [],
 			artifacts: attArts,
@@ -494,6 +559,12 @@ export function buildRunTaskDag(
 			hasPendingWait: false,
 			hasConflict: false,
 			artifactCount: 0,
+			isLive: false,
+			isActivelyExecuting: false,
+			isController: false,
+			activeHarnessId: null,
+			activePersonaId: null,
+			hasRexHandle: false,
 			plan,
 			prs: [],
 			artifacts: [],
@@ -558,6 +629,10 @@ export function buildRunTaskDag(
 
 			const chNodeId = `change:${ch.id}`;
 			const chCol = planCol + 1;
+			const chActiveAtt = !chSuperseded
+				? chAttempts.find((a) => isActivelyExecutingStatus(a.status)) ??
+					chAttempts.find((a) => isLiveAttemptStatus(a.status))
+				: undefined;
 			pushNode({
 				id: chNodeId,
 				kind: 'change',
@@ -574,6 +649,15 @@ export function buildRunTaskDag(
 				hasPendingWait: false,
 				hasConflict: chConflict,
 				artifactCount: 0,
+				isLive: Boolean(chActiveAtt),
+				isActivelyExecuting: Boolean(chActiveAtt && isActivelyExecutingStatus(chActiveAtt.status)),
+				isController: Boolean(chActiveAtt && isControllerAttempt(chActiveAtt)),
+				activeHarnessId:
+					chActiveAtt && chActiveAtt.stage_kind === 'harness'
+						? (chActiveAtt.harness_id ?? run.harness_id ?? null)
+						: null,
+				activePersonaId: chActiveAtt?.persona_id ?? null,
+				hasRexHandle: Boolean(chActiveAtt?.mux_handle),
 				change: ch,
 				prs: chPrs,
 				artifacts: [],
@@ -618,6 +702,7 @@ export function buildRunTaskDag(
 							chConflict &&
 							(att.stage_id === 'conflict_resolve' || att.stage_id === 'merge_verify'),
 						artifactCount: attArts.length,
+						...attemptMarkerFields(att, run, chSuperseded),
 						attempt: att,
 						change: ch,
 						prs: chPrs,
@@ -702,6 +787,7 @@ export function buildRunTaskDag(
 			hasPendingWait: attWaits.some((w) => w.status === 'pending'),
 			hasConflict: false,
 			artifactCount: attArts.length,
+			...attemptMarkerFields(att, run, false),
 			attempt: att,
 			prs: [],
 			artifacts: attArts,
@@ -726,6 +812,21 @@ export function buildRunTaskDag(
 
 	const maxX = nodes.reduce((acc, n) => Math.max(acc, n.x + n.width), 640) + PAD_LEFT;
 	const totalHeight = Math.max(220, nextLaneY + PAD_TOP);
+	// Unified active-agent eligibility rule: count actively executing attempts whose owning Plan
+	// and Change are NOT superseded (including collapsed non-superseded Change lanes!).
+	const planStatusById = new Map(allPlans.map((p) => [p.id, p.status]));
+	const changeById = new Map(allChanges.map((c) => [c.id, c]));
+	const activeAgentCount = allAttempts.filter((a) => {
+		if (!isActivelyExecutingStatus(a.status)) return false;
+		if (a.change_id) {
+			const ch = changeById.get(a.change_id);
+			if (ch) {
+				if (ch.status === 'superseded') return false;
+				if (planStatusById.get(ch.plan_id) === 'superseded') return false;
+			}
+		}
+		return true;
+	}).length;
 
 	return {
 		runId: run.id,
@@ -741,7 +842,216 @@ export function buildRunTaskDag(
 			attemptCount: allAttempts.length,
 			backtrackCount,
 			conflictCount: allPrs.filter((p) => p.restack_state === 'conflict').length,
-			prCount: allPrs.length
+			prCount: allPrs.length,
+			activeAgentCount
 		}
 	};
+}
+
+/**
+ * Phase D5 (`fb-e7666c2e`): Extract the focused node neighborhood (`1-step`, `2-step`, or `full`)
+ * and compute a padded bounding box so the 40/60 Mindmap popup smoothly auto-zooms onto the
+ * selected step and its immediate connections.
+ */
+export function computeNodeNeighborhood(
+	dag: RunTaskDag,
+	focusNodeId: string | null,
+	preset: DagZoomPreset
+): {
+	nodeIds: Set<string>;
+	edgeIds: Set<string>;
+	bounds: DagBoundingBox;
+} {
+	if (preset === 'full' || !focusNodeId || !dag.nodes.some((n) => n.id === focusNodeId)) {
+		return {
+			nodeIds: new Set(dag.nodes.map((n) => n.id)),
+			edgeIds: new Set(dag.edges.map((e) => e.id)),
+			bounds: { x: 0, y: 0, width: dag.width, height: dag.height }
+		};
+	}
+
+	const maxDepth = preset === '1-step' ? 1 : 2;
+	const adjacency = new Map<string, string[]>();
+	for (const e of dag.edges) {
+		const fwd = adjacency.get(e.fromId) ?? [];
+		fwd.push(e.toId);
+		adjacency.set(e.fromId, fwd);
+		const rev = adjacency.get(e.toId) ?? [];
+		rev.push(e.fromId);
+		adjacency.set(e.toId, rev);
+	}
+
+	const nodeIds = new Set<string>([focusNodeId]);
+	const queue: Array<{ id: string; depth: number }> = [{ id: focusNodeId, depth: 0 }];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		if (cur.depth >= maxDepth) continue;
+		for (const nextId of adjacency.get(cur.id) ?? []) {
+			if (!nodeIds.has(nextId)) {
+				nodeIds.add(nextId);
+				queue.push({ id: nextId, depth: cur.depth + 1 });
+			}
+		}
+	}
+
+	const edgeIds = new Set<string>();
+	for (const e of dag.edges) {
+		if (nodeIds.has(e.fromId) && nodeIds.has(e.toId)) {
+			edgeIds.add(e.id);
+		}
+	}
+
+	const includedNodes = dag.nodes.filter((n) => nodeIds.has(n.id));
+	let minX = Number.POSITIVE_INFINITY;
+	let minY = Number.POSITIVE_INFINITY;
+	let maxX = Number.NEGATIVE_INFINITY;
+	let maxY = Number.NEGATIVE_INFINITY;
+	for (const n of includedNodes) {
+		minX = Math.min(minX, n.x);
+		minY = Math.min(minY, n.y);
+		maxX = Math.max(maxX, n.x + n.width);
+		maxY = Math.max(maxY, n.y + n.height);
+	}
+	const padX = 48;
+	const padY = 52;
+	const bx = Math.max(0, minX - padX);
+	const by = Math.max(0, minY - padY);
+	const bw = Math.max(NODE_W + padX * 2, maxX - minX + padX * 2);
+	const bh = Math.max(NODE_H + padY * 2, maxY - minY + padY * 2);
+
+	return {
+		nodeIds,
+		edgeIds,
+		bounds: { x: bx, y: by, width: bw, height: bh }
+	};
+}
+
+/**
+ * Compute centered viewport `(scale, panX, panY)` fitting an arbitrary DAG bounding box inside
+ * `(viewportWidth, viewportHeight)`.
+ */
+export function computeViewportForBounds(
+	bounds: DagBoundingBox,
+	viewportWidth: number,
+	viewportHeight: number,
+	minZoom = 0.2,
+	maxZoom = 1.25
+): { scale: number; panX: number; panY: number } {
+	if (viewportWidth <= 0 || viewportHeight <= 0 || bounds.width <= 0 || bounds.height <= 0) {
+		return { scale: 1, panX: 12, panY: 8 };
+	}
+	const pad = 20;
+	const availW = Math.max(80, viewportWidth - pad * 2);
+	const availH = Math.max(80, viewportHeight - pad * 2);
+	const rawScale = Math.min(availW / bounds.width, availH / bounds.height);
+	const scale = Math.min(maxZoom, Math.max(minZoom, rawScale));
+	const centerX = bounds.x + bounds.width / 2;
+	const centerY = bounds.y + bounds.height / 2;
+	const panX = viewportWidth / 2 - centerX * scale;
+	const panY = viewportHeight / 2 - centerY * scale;
+	return { scale, panX, panY };
+}
+
+/**
+ * Phase D5 (`fb-e7666c2e`): Keyboard cursor traversal across the DAG (`ArrowLeft` = parent,
+ * `ArrowRight` = child, `ArrowUp`/`ArrowDown` = adjacent swimlane sibling closest horizontally).
+ */
+export function navigateDagNode(
+	dag: RunTaskDag,
+	currentNodeId: string,
+	direction: 'left' | 'right' | 'up' | 'down'
+): string | null {
+	const nodeById = new Map(dag.nodes.map((n) => [n.id, n]));
+	const cur = nodeById.get(currentNodeId);
+	if (!cur) return dag.nodes[0]?.id ?? null;
+
+	const laneOrder = new Map(dag.lanes.map((l, idx) => [l.id, idx]));
+
+	if (direction === 'left') {
+		const parents = dag.edges
+			.filter((e) => e.toId === currentNodeId && nodeById.has(e.fromId))
+			.map((e) => ({ node: nodeById.get(e.fromId)!, edge: e }));
+		if (parents.length > 0) {
+			parents.sort((a, b) => {
+				const sameLaneA = a.node.laneId === cur.laneId ? 0 : 1;
+				const sameLaneB = b.node.laneId === cur.laneId ? 0 : 1;
+				if (sameLaneA !== sameLaneB) return sameLaneA - sameLaneB;
+				return Math.abs(cur.x - a.node.x) - Math.abs(cur.x - b.node.x);
+			});
+			return parents[0].node.id;
+		}
+		const sameLaneLeft = dag.nodes
+			.filter((n) => n.laneId === cur.laneId && n.x < cur.x)
+			.sort((a, b) => b.x - a.x);
+		return sameLaneLeft[0]?.id ?? null;
+	}
+
+	if (direction === 'right') {
+		const children = dag.edges
+			.filter((e) => e.fromId === currentNodeId && nodeById.has(e.toId))
+			.map((e) => ({ node: nodeById.get(e.toId)!, edge: e }));
+		if (children.length > 0) {
+			children.sort((a, b) => {
+				const sameLaneA = a.node.laneId === cur.laneId ? 0 : 1;
+				const sameLaneB = b.node.laneId === cur.laneId ? 0 : 1;
+				if (sameLaneA !== sameLaneB) return sameLaneA - sameLaneB;
+				const fwdA = a.edge.kind === 'forward' ? 0 : 1;
+				const fwdB = b.edge.kind === 'forward' ? 0 : 1;
+				if (fwdA !== fwdB) return fwdA - fwdB;
+				return Math.abs(a.node.x - cur.x) - Math.abs(b.node.x - cur.x);
+			});
+			return children[0].node.id;
+		}
+		const sameLaneRight = dag.nodes
+			.filter((n) => n.laneId === cur.laneId && n.x > cur.x)
+			.sort((a, b) => a.x - b.x);
+		return sameLaneRight[0]?.id ?? null;
+	}
+
+	// Up / Down: step to nearest populated swimlane above or below, picking closest horizontal node
+	const curLaneIdx = laneOrder.get(cur.laneId) ?? 0;
+	const step = direction === 'up' ? -1 : 1;
+	for (let idx = curLaneIdx + step; idx >= 0 && idx < dag.lanes.length; idx += step) {
+		const targetLaneId = dag.lanes[idx].id;
+		const candidates = dag.nodes.filter((n) => n.laneId === targetLaneId);
+		if (candidates.length > 0) {
+			candidates.sort((a, b) => Math.abs(a.x - cur.x) - Math.abs(b.x - cur.x));
+			return candidates[0].id;
+		}
+	}
+	return null;
+}
+
+/**
+ * Phase D5: Check whether the Coordinator currently has an active PR sensor plugin (`pr.poll` /
+ * `pr.sensor`) capable of detecting PR reviews, CI checks, and external merges.
+ */
+export function hasActivePrSensorPlugin(snapshot: FactorySnapshot): boolean {
+	return (snapshot.plugins ?? []).some(
+		(p) =>
+			p.status === 'active' &&
+			(p.capabilities ?? []).some((c) => c === 'pr.poll' || c === 'pr.sensor')
+	);
+}
+
+/**
+ * Phase D5: Returns true when a non-terminal Run (or any of its active Changes / ExternalWaits) is
+ * waiting for an external PR event while NO active PR sensor plugin is attached to `factoryd`.
+ */
+export function isRunWaitingWithoutPrSensor(
+	snapshot: FactorySnapshot,
+	run: Run | null | undefined
+): boolean {
+	if (!run) return false;
+	if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
+		return false;
+	}
+	if (hasActivePrSensorPlugin(snapshot)) return false;
+	if (run.status === 'waiting_for_external') return true;
+	if ((snapshot.external_waits ?? []).some((w) => w.run_id === run.id && w.status === 'pending')) {
+		return true;
+	}
+	return (snapshot.changes ?? []).some(
+		(c) => c.run_id === run.id && c.status === 'waiting_for_external'
+	);
 }

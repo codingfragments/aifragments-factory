@@ -5,6 +5,7 @@
 	import {
 		buildRunTaskDag,
 		nextBulkLaneCollapseState,
+		type DagBoundingBox,
 		type DagEdge,
 		type DagLane,
 		type DagNode
@@ -21,8 +22,22 @@
 		snapshot: FactorySnapshot;
 		runId: string;
 		selectedAttemptId?: string | null;
+		/** Optional controlled node selection (used by 40/60 Mindmap modal). */
+		externalSelectedNodeId?: string | null;
+		/** Hide the inline bottom inspector & outer card chrome when embedded in Mindmap modal. */
+		canvasOnly?: boolean;
+		/** Stretch canvas to fill parent height (used in 40/60 Mindmap left pane). */
+		fillHeight?: boolean;
+		/** Optional neighborhood highlight sets (dim non-highlighted nodes in 1-step/2-step modes). */
+		highlightedNodeIds?: ReadonlySet<string> | null;
+		highlightedEdgeIds?: ReadonlySet<string> | null;
+		/** Optional programmatic auto-zoom bounding box & key trigger for DagViewport. */
+		focusBounds?: DagBoundingBox | null;
+		focusKey?: string;
+		onSelectNode?: (node: DagNode) => void;
 		onSelectAttempt?: (attemptId: string) => void;
 		onOpenTerminal?: (attemptId: string) => void;
+		onOpenMindmap?: (focusNodeId: string | null) => void;
 		onInspectStructured?: (title: string, subtitle: string, data: ParsedStructuredData) => void;
 	}
 
@@ -30,8 +45,17 @@
 		snapshot,
 		runId,
 		selectedAttemptId = null,
+		externalSelectedNodeId = null,
+		canvasOnly = false,
+		fillHeight = false,
+		highlightedNodeIds = null,
+		highlightedEdgeIds = null,
+		focusBounds = null,
+		focusKey = '',
+		onSelectNode,
 		onSelectAttempt,
 		onOpenTerminal,
+		onOpenMindmap,
 		onInspectStructured
 	}: Props = $props();
 
@@ -47,9 +71,9 @@
 
 	const dag = $derived(
 		buildRunTaskDag(snapshot, runId, {
-			showSupersededPlans,
-			collapsedPlanIds: collapsedPlansSet,
-			collapsedChangeIds: collapsedChangesSet
+			showSupersededPlans: canvasOnly ? true : showSupersededPlans,
+			collapsedPlanIds: canvasOnly ? new Set<string>() : collapsedPlansSet,
+			collapsedChangeIds: canvasOnly ? new Set<string>() : collapsedChangesSet
 		})
 	);
 
@@ -105,16 +129,20 @@
 
 	const selectedNode = $derived.by((): DagNode | null => {
 		if (!dag || dag.nodes.length === 0) return null;
-		if (selectedNodeId) {
-			const found = dag.nodes.find((n) => n.id === selectedNodeId);
+		const desiredId = externalSelectedNodeId ?? selectedNodeId;
+		if (desiredId) {
+			const found = dag.nodes.find((n) => n.id === desiredId);
 			if (found) return found;
 		}
-		// Default selection: latest active attempt node, else root node
+		// Default selection: latest active attempt node, else latest non-superseded attempt, else root
+		const liveAttempt = dag.nodes.find((n) => n.kind === 'attempt' && n.isActivelyExecuting);
+		if (liveAttempt) return liveAttempt;
 		const attempts = dag.nodes.filter((n) => n.kind === 'attempt' && !n.superseded);
 		return attempts[attempts.length - 1] ?? dag.nodes[dag.nodes.length - 1] ?? null;
 	});
 
 	$effect(() => {
+		if (canvasOnly) return;
 		const node = selectedNode;
 		if (!node || node.artifacts.length === 0) {
 			activeArtifactId = null;
@@ -136,6 +164,7 @@
 		if (node.artifacts.length > 0) {
 			activeArtifactId = node.artifacts[0].id;
 		}
+		onSelectNode?.(node);
 		// Item #6: Sync DAG attempt selection directly with Session History & Terminal!
 		if (node.attempt) {
 			onSelectAttempt?.(node.attempt.id);
@@ -196,11 +225,31 @@
 			}
 		}
 		if (node.kind === 'change') {
+			if (node.isActivelyExecuting) return 'LIVE CHANGE';
 			return node.change?.branch_strategy === 'stacked' ? 'STACKED' : 'CHANGE';
 		}
+		if (node.isController) return node.isActivelyExecuting ? 'LIVE CTRL' : 'CONTROLLER';
 		if (node.stageKind === 'human') return 'HUMAN GATE';
 		if (node.stageKind === 'wait') return 'EXTERNAL WAIT';
+		if (node.isActivelyExecuting) {
+			return node.status === 'paused_for_takeover' ? 'TAKEOVER' : 'LIVE AGENT';
+		}
 		return 'AI AGENT';
+	}
+
+	function handleRexClick(e: MouseEvent, node: DagNode) {
+		e.stopPropagation();
+		if (!node.attempt || !missionStore.canFocusRex) return;
+		void missionStore.focusRex(node.attempt.id);
+	}
+
+	function handleRexKeydown(e: KeyboardEvent, node: DagNode) {
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			e.stopPropagation();
+			if (!node.attempt || !missionStore.canFocusRex) return;
+			void missionStore.focusRex(node.attempt.id);
+		}
 	}
 
 	function edgeStroke(edge: DagEdge): string {
@@ -266,100 +315,131 @@
 </script>
 
 {#if dag}
-	<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden">
-		<!-- Toolbar & Legend -->
-		<div
-			class="px-4 py-3 border-b border-ctp-surface0 bg-ctp-base/70 flex flex-wrap items-center justify-between gap-3"
-		>
-			<div class="space-y-0.5">
-				<div class="flex flex-wrap items-center gap-2">
-					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
-						Task-History DAG Graph
-					</h2>
-					<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1">
-						{dag.stats.attemptCount} attempts
-					</span>
-					{#if dag.stats.planCount > 0}
-						<span class="rounded bg-ctp-lavender/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-lavender">
-							{dag.stats.planCount} plan{dag.stats.planCount === 1 ? '' : 's'}
+	<section
+		class={canvasOnly
+			? 'flex flex-col h-full min-h-0'
+			: 'rounded-xl border border-ctp-surface0 bg-ctp-mantle overflow-hidden'}
+	>
+		<!-- Toolbar & Legend (shown in full card mode) -->
+		{#if !canvasOnly}
+			<div
+				class="px-4 py-3 border-b border-ctp-surface0 bg-ctp-base/70 flex flex-wrap items-center justify-between gap-3"
+			>
+				<div class="space-y-0.5">
+					<div class="flex flex-wrap items-center gap-2">
+						<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
+							Task-History DAG Graph
+						</h2>
+						{#if dag.stats.activeAgentCount > 0}
+							<span
+								class="inline-flex items-center gap-1.5 rounded bg-ctp-blue/20 border border-ctp-blue/50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-ctp-blue"
+							>
+								<span class="h-1.5 w-1.5 rounded-full bg-ctp-blue motion-safe:animate-pulse"></span>
+								{dag.stats.activeAgentCount} active agent{dag.stats.activeAgentCount === 1 ? '' : 's'}
+							</span>
+						{/if}
+						<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 font-mono text-[10px] text-ctp-subtext1">
+							{dag.stats.attemptCount} attempts
 						</span>
+						{#if dag.stats.planCount > 0}
+							<span class="rounded bg-ctp-lavender/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-lavender">
+								{dag.stats.planCount} plan{dag.stats.planCount === 1 ? '' : 's'}
+							</span>
+						{/if}
+						{#if dag.stats.changeCount > 0}
+							<span class="rounded bg-ctp-teal/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-teal">
+								{dag.stats.changeCount} change{dag.stats.changeCount === 1 ? '' : 's'}
+							</span>
+						{/if}
+						{#if dag.stats.backtrackCount > 0}
+							<span class="rounded bg-ctp-peach/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-peach">
+								{dag.stats.backtrackCount} backtrack / retry
+							</span>
+						{/if}
+						{#if dag.stats.prCount > 0}
+							<span class="rounded bg-ctp-blue/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-status-blue">
+								{dag.stats.prCount} PR{dag.stats.prCount === 1 ? '' : 's'}
+							</span>
+						{/if}
+					</div>
+					<div class="flex flex-wrap items-center gap-3 text-[10px] text-ctp-subtext0">
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-blue"></span> Forward / Live Agent
+						</span>
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-peach"></span> Backtrack / Conflict
+						</span>
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR (Git)
+						</span>
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-status-blue"></span> Logical Depends On
+						</span>
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-yellow"></span> Human Gate
+						</span>
+						<span class="inline-flex items-center gap-1">
+							<span class="h-2 w-2 rounded-full bg-ctp-lavender"></span> External Wait / Replan
+						</span>
+					</div>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2.5">
+					{#if onOpenMindmap}
+						<button
+							type="button"
+							onclick={() => onOpenMindmap(selectedNode?.id ?? null)}
+							class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-mono text-[10.5px] font-semibold text-ctp-lavender transition cursor-pointer"
+							title="Open 40/60 auto-zooming DAG Mindmap split view"
+						>
+							Mindmap ⤢
+						</button>
 					{/if}
-					{#if dag.stats.changeCount > 0}
-						<span class="rounded bg-ctp-teal/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-teal">
-							{dag.stats.changeCount} change{dag.stats.changeCount === 1 ? '' : 's'}
-						</span>
+					{#if collapsibleChangeIds.length > 0 || collapsedPlanIds.length > 0}
+						<button
+							type="button"
+							onclick={toggleAllChangesCollapse}
+							class="rounded border border-ctp-teal/45 bg-ctp-teal/10 hover:bg-ctp-teal/18 px-2 py-0.5 font-mono text-[10px] text-ctp-teal transition cursor-pointer"
+						>
+							{bulkLaneAction.shouldExpandAll
+								? '▸ Expand all lanes'
+								: '▾ Collapse change attempts'}
+						</button>
 					{/if}
-					{#if dag.stats.backtrackCount > 0}
-						<span class="rounded bg-ctp-peach/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-peach">
-							{dag.stats.backtrackCount} backtrack / retry
-						</span>
-					{/if}
-					{#if dag.stats.prCount > 0}
-						<span class="rounded bg-ctp-blue/18 px-1.5 py-0.5 font-mono text-[10px] text-ctp-status-blue">
-							{dag.stats.prCount} PR{dag.stats.prCount === 1 ? '' : 's'}
-						</span>
+
+					{#if dag.stats.supersededPlanCount > 0}
+						<label class="inline-flex items-center gap-2 text-xs text-ctp-subtext1 cursor-pointer select-none">
+							<input
+								type="checkbox"
+								bind:checked={showSupersededPlans}
+								class="accent-ctp-lavender cursor-pointer"
+							/>
+							Show superseded plans ({dag.stats.supersededPlanCount})
+						</label>
 					{/if}
 				</div>
-				<div class="flex flex-wrap items-center gap-3 text-[10px] text-ctp-subtext0">
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-blue"></span> Forward
-					</span>
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-peach"></span> Backtrack / Conflict
-					</span>
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-teal"></span> Stacked PR (Git)
-					</span>
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-status-blue"></span> Logical Depends On
-					</span>
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-yellow"></span> Human Gate
-					</span>
-					<span class="inline-flex items-center gap-1">
-						<span class="h-2 w-2 rounded-full bg-ctp-lavender"></span> External Wait / Replan
-					</span>
-				</div>
 			</div>
+		{/if}
 
-			<div class="flex flex-wrap items-center gap-3">
-				{#if collapsibleChangeIds.length > 0 || collapsedPlanIds.length > 0}
-					<button
-						type="button"
-						onclick={toggleAllChangesCollapse}
-						class="rounded border border-ctp-teal/45 bg-ctp-teal/10 hover:bg-ctp-teal/18 px-2 py-0.5 font-mono text-[10px] text-ctp-teal transition cursor-pointer"
-					>
-						{bulkLaneAction.shouldExpandAll
-							? '▸ Expand all lanes'
-							: '▾ Collapse change attempts'}
-					</button>
-				{/if}
-
-				{#if dag.stats.supersededPlanCount > 0}
-					<label class="inline-flex items-center gap-2 text-xs text-ctp-subtext1 cursor-pointer select-none">
-						<input
-							type="checkbox"
-							bind:checked={showSupersededPlans}
-							class="accent-ctp-lavender cursor-pointer"
-						/>
-						Show superseded plans ({dag.stats.supersededPlanCount})
-					</label>
-				{/if}
-			</div>
-		</div>
-
-		<!-- Unified Zoomable, Drag-Pannable SVG Canvas (shared with WorkflowStepsDag) -->
-		<div class="p-3">
+		<!-- Unified Zoomable, Drag-Pannable SVG Canvas (shared with WorkflowStepsDag & Mindmap Popup) -->
+		<div class={canvasOnly ? 'flex-1 min-h-0 flex flex-col' : 'p-3'}>
 			<DagViewport
 				resetKey={runId}
 				contentWidth={dag.width}
 				contentHeight={dag.height}
+				{fillHeight}
+				{focusBounds}
+				{focusKey}
 				svgRole="group"
 				ariaLabel="Interactive Task-History DAG for run {runId}"
 			>
 				{#snippet toolbarLeft()}
 					<span class="font-mono text-[10px] text-ctp-subtext0">
-						Click any node to inspect · Collapse Plan/Change swimlanes to focus
+						{#if canvasOnly}
+							Click node or use ←/→/↑/↓ keys to step · Drag to pan
+						{:else}
+							Click any node to inspect · Collapse Plan/Change swimlanes to focus
+						{/if}
 					</span>
 				{/snippet}
 
@@ -432,9 +512,10 @@
 					</marker>
 				{/snippet}
 
-				<!-- Swimlane bands with inline Collapse/Expand controls & clipped header text (Phase D3 #5) -->
+				<!-- Swimlane bands with inline Collapse/Expand controls (disabled in canvasOnly Mindmap so coordinates stay 1:1!) -->
 				{#each dag.lanes as lane, laneIdx (lane.id)}
-					{@const titleX = lane.collapsible ? (lane.collapsed ? 160 : 108) : 22}
+					{@const laneCanToggle = Boolean(lane.collapsible && !canvasOnly)}
+					{@const titleX = laneCanToggle ? (lane.collapsed ? 160 : 108) : 22}
 					{@const hasSubtitle = Boolean(lane.subtitle?.trim())}
 					{@const subtitleReserve = hasSubtitle ? Math.min(240, Math.max(120, dag.width * 0.32)) : 0}
 					{@const titleMaxW = Math.max(80, dag.width - titleX - subtitleReserve - 32)}
@@ -466,7 +547,7 @@
 							stroke="var(--ctp-surface0)"
 							stroke-width="1"
 						/>
-						{#if lane.collapsible}
+						{#if laneCanToggle}
 							{@const noun = lane.entityKind === 'plan' ? 'changes' : 'attempts'}
 							{@const toggleLabel = lane.collapsed
 								? `▸ Expand ${lane.childCount ?? ''} ${noun}`
@@ -537,9 +618,10 @@
 					</g>
 				{/each}
 
-				<!-- Edges with subtle readable label pills (Phase D3 #5) -->
+				<!-- Edges with subtle readable label pills (Phase D3 #5) & Mindmap focus dimming -->
 				{#each dag.edges as edge (edge.id)}
-					<g>
+					{@const edgeInFocus = !highlightedEdgeIds || highlightedEdgeIds.has(edge.id)}
+					<g opacity={edgeInFocus ? 1 : 0.22}>
 						<path
 							d={edge.path}
 							fill="none"
@@ -585,21 +667,56 @@
 					</g>
 				{/each}
 
-				<!-- Interactive Nodes -->
+				<!-- Interactive Nodes with Active Harness/Controller Markers (`fb-f955bc6a`) -->
 				{#each dag.nodes as node (node.id)}
 					{@const isSelected = selectedNode?.id === node.id}
 					{@const stroke = nodeAccentStroke(node)}
+					{@const nodeInFocus = !highlightedNodeIds || highlightedNodeIds.has(node.id)}
+					{@const showLiveRexBtn =
+						node.kind === 'attempt' &&
+						node.isLive &&
+						node.hasRexHandle &&
+						missionStore.canFocusRex}
+					{@const harnessChip =
+						node.kind === 'attempt' && node.activeHarnessId
+							? node.isController
+								? `⚡ ctrl · ${node.activeHarnessId}`
+								: `⚙ ${node.activeHarnessId}`
+							: node.kind === 'change' && node.isActivelyExecuting && node.activeHarnessId
+								? `● ${node.activePersonaId ?? 'agent'} · ${node.activeHarnessId}`
+								: null}
 					<g
 						data-dag-interactive
 						role="button"
 						tabindex="0"
-						aria-label="{node.kind}: {node.label} ({node.status})"
+						aria-label="{node.kind}: {node.label} ({node.status}){node.isActivelyExecuting
+							? ', active harness ' + (node.activeHarnessId ?? '')
+							: ''}"
 						aria-pressed={isSelected}
 						onclick={() => selectNode(node)}
 						onkeydown={(e) => handleNodeKeydown(e, node)}
-						opacity={node.superseded ? 0.65 : 1}
+						opacity={node.superseded ? (nodeInFocus ? 0.62 : 0.24) : nodeInFocus ? 1 : 0.34}
 						class="cursor-pointer focus-visible:outline-2 focus-visible:outline-ctp-lavender focus-visible:outline-offset-2"
 					>
+						{#if node.isActivelyExecuting}
+							<!-- Live pulsing halo around actively executing harness / controller node -->
+							<rect
+								x={node.x - 4}
+								y={node.y - 4}
+								width={node.width + 8}
+								height={node.height + 8}
+								rx="12"
+								fill="none"
+								stroke={node.status === 'paused_for_takeover'
+									? 'var(--ctp-mauve)'
+									: node.isController
+										? 'var(--ctp-peach)'
+										: 'var(--ctp-blue)'}
+								stroke-width="2"
+								stroke-opacity="0.6"
+								class="dag-live-pulse"
+							/>
+						{/if}
 						{#if isSelected}
 							<rect
 								x={node.x - 3}
@@ -620,7 +737,7 @@
 							rx="8"
 							fill="var(--ctp-base)"
 							stroke={stroke}
-							stroke-width={isSelected ? 2 : 1.4}
+							stroke-width={isSelected || node.isActivelyExecuting ? 2 : 1.4}
 						/>
 						<!-- Left status bar -->
 						<rect
@@ -631,64 +748,157 @@
 							rx="2"
 							fill={stroke}
 						/>
-						<!-- Kind pill + artifact/gate counter -->
+						<!-- Pulsing live status dot + Kind pill -->
+						{#if node.isActivelyExecuting}
+							<circle
+								cx={node.x + 14}
+								cy={node.y + 12.5}
+								r="3.2"
+								fill={node.status === 'paused_for_takeover'
+									? 'var(--ctp-mauve)'
+									: node.isController
+										? 'var(--ctp-peach)'
+										: 'var(--ctp-blue)'}
+								class="dag-live-dot"
+							/>
+						{/if}
 						<text
-							x={node.x + 12}
-							y={node.y + 16}
-							fill={stroke}
-							font-size="9"
+							x={node.x + (node.isActivelyExecuting ? 22 : 12)}
+							y={node.y + 15.5}
+							fill={node.isController ? 'var(--ctp-peach)' : stroke}
+							font-size="8.8"
 							font-weight="700"
 							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 						>
 							{nodeBadgeText(node)}
 						</text>
-						<text
-							x={node.x + node.width - 10}
-							y={node.y + 16}
-							text-anchor="end"
-							fill="var(--ctp-overlay1)"
-							font-size="9"
-							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-						>
-							{#if node.hasPendingGate}
-								GATE
-							{:else if node.hasPendingWait}
-								WAIT
-							{:else if node.artifactCount > 0}
-								{node.artifactCount} art
-							{:else if node.prs.length > 0 && node.kind === 'change'}
-								{node.prs.length} PR
-							{:else}
-								{truncateLabel(node.status, 12)}
-							{/if}
-						</text>
+						<!-- Right top counter or direct live Rex jump pill (`fb-f955bc6a`) -->
+						{#if showLiveRexBtn}
+							<g
+								data-dag-interactive
+								role="button"
+								tabindex="0"
+								aria-label="Focus Rex pane for {node.label}"
+								class="cursor-pointer"
+								onclick={(e) => handleRexClick(e, node)}
+								onkeydown={(e) => handleRexKeydown(e, node)}
+							>
+								<title>Jump straight to live Rex pane</title>
+								<rect
+									x={node.x + node.width - 48}
+									y={node.y + 5}
+									width="42"
+									height="15"
+									rx="4"
+									fill="var(--ctp-lavender)"
+									fill-opacity="0.2"
+									stroke="var(--ctp-lavender)"
+									stroke-opacity="0.8"
+									stroke-width="0.9"
+								/>
+								<text
+									x={node.x + node.width - 27}
+									y={node.y + 15}
+									text-anchor="middle"
+									fill="var(--ctp-lavender)"
+									font-size="8.5"
+									font-weight="700"
+									font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+								>
+									Rex ↗
+								</text>
+							</g>
+						{:else}
+							<text
+								x={node.x + node.width - 10}
+								y={node.y + 15.5}
+								text-anchor="end"
+								fill="var(--ctp-overlay1)"
+								font-size="9"
+								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+							>
+								{#if node.hasPendingGate}
+									GATE
+								{:else if node.hasPendingWait}
+									WAIT
+								{:else if node.artifactCount > 0}
+									{node.artifactCount} art
+								{:else if node.prs.length > 0 && node.kind === 'change'}
+									{node.prs.length} PR
+								{:else}
+									{truncateLabel(node.status, 12)}
+								{/if}
+							</text>
+						{/if}
 						<!-- Primary label -->
 						<text
 							x={node.x + 12}
-							y={node.y + 36}
+							y={node.y + 34}
 							fill="var(--ctp-text)"
 							font-size="11.5"
 							font-weight="600"
 						>
-							{truncateLabel(node.label, 24)}
+							<title>{node.label}</title>
+							{truncateLabel(node.label, 25)}
 						</text>
 						<!-- Sublabel -->
 						<text
 							x={node.x + 12}
-							y={node.y + 54}
+							y={node.y + 50}
 							fill="var(--ctp-subtext0)"
-							font-size="9.5"
+							font-size="9.2"
 							font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
 						>
-							{truncateLabel(node.sublabel, 27)}
+							<title>{node.sublabel}</title>
+							{truncateLabel(node.sublabel, 28)}
 						</text>
+						<!-- Bottom active harness / controller badge chip (`fb-f955bc6a`) -->
+						{#if harnessChip}
+							{@const chipText = truncateLabel(harnessChip, 25)}
+							{@const chipW = Math.min(node.width - 20, Math.max(66, chipText.length * 5.6 + 14))}
+							<rect
+								x={node.x + 11}
+								y={node.y + 57}
+								width={chipW}
+								height="15"
+								rx="4"
+								fill={node.isActivelyExecuting
+									? node.isController
+										? 'var(--ctp-peach)'
+										: 'var(--ctp-blue)'
+									: 'var(--ctp-surface0)'}
+								fill-opacity={node.isActivelyExecuting ? 0.2 : 0.75}
+								stroke={node.isActivelyExecuting
+									? node.isController
+										? 'var(--ctp-peach)'
+										: 'var(--ctp-blue)'
+									: 'var(--ctp-surface1)'}
+								stroke-opacity="0.55"
+								stroke-width="0.7"
+							/>
+							<text
+								x={node.x + 16}
+								y={node.y + 67.3}
+								fill={node.isActivelyExecuting
+									? node.isController
+										? 'var(--ctp-peach)'
+										: 'var(--ctp-blue)'
+									: 'var(--ctp-subtext1)'}
+								font-size="8.5"
+								font-weight={node.isActivelyExecuting ? '700' : '500'}
+								font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+							>
+								<title>{harnessChip}</title>
+								{chipText}
+							</text>
+						{/if}
 					</g>
 				{/each}
 			</DagViewport>
 		</div>
 
-		<!-- Synchronized Node Inspector & Inline Artifact Viewer -->
-		{#if selectedNode}
+		<!-- Synchronized Node Inspector & Inline Artifact Viewer (hidden when embedded as canvasOnly) -->
+		{#if !canvasOnly && selectedNode}
 			<div class="border-t border-ctp-surface0 bg-ctp-base/60 p-4 space-y-3">
 				<div class="flex flex-wrap items-start justify-between gap-3">
 					<div class="space-y-1">
@@ -736,7 +946,7 @@
 								</button>
 							{/if}
 						{/if}
-						{#if selectedNode.attempt?.mux_handle}
+						{#if selectedNode.isLive && selectedNode.attempt?.mux_handle && missionStore.canFocusRex}
 							<button
 								type="button"
 								onclick={() => void missionStore.focusRex(selectedNode.attempt!.id)}
@@ -978,3 +1188,43 @@
 		{/if}
 	</section>
 {/if}
+
+<style>
+	@keyframes dagPulseRing {
+		0%,
+		100% {
+			stroke-opacity: 0.78;
+			stroke-width: 2.2;
+		}
+		50% {
+			stroke-opacity: 0.18;
+			stroke-width: 3.6;
+		}
+	}
+
+	@keyframes dagPulseDot {
+		0%,
+		100% {
+			opacity: 1;
+		}
+		50% {
+			opacity: 0.35;
+		}
+	}
+
+	:global(.dag-live-pulse) {
+		animation: dagPulseRing 1.9s ease-in-out infinite;
+	}
+
+	:global(.dag-live-dot) {
+		animation: dagPulseDot 1.4s ease-in-out infinite;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		:global(.dag-live-pulse),
+		:global(.dag-live-dot) {
+			animation: none;
+		}
+	}
+</style>
+

@@ -14,16 +14,20 @@
 		resolveModelsForPersonaOnHarness
 	} from '$lib/harnesses';
 	import { buildTaskDisplaySummary, formatFriendlyStageName } from '$lib/task-display';
+	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
 	import { canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
+	import DagMindmapPopupModal from './DagMindmapPopupModal.svelte';
 	import GateSubmittingBanner from './GateSubmittingBanner.svelte';
 	import MarkdownPopupModal from './MarkdownPopupModal.svelte';
 	import MarkdownView from './MarkdownView.svelte';
+	import PrSensorWarningBanner from './PrSensorWarningBanner.svelte';
 	import StructuredDataPopupModal from './StructuredDataPopupModal.svelte';
+	import TerminalPopupModal from './TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from './WorktreeInspectPanel.svelte';
 	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import type {
@@ -304,7 +308,8 @@
 
 	function handleWindowKeydown(ev: KeyboardEvent) {
 		if (ev.key !== 'Escape' || !runId) return;
-		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal) consume Escape first!
+		if (drawerMindmapOpen) return;
+		// Let nested modal `<dialog open>` (e.g. MarkdownPopupModal, DagMindmapPopupModal) consume Escape first!
 		if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) {
 			return;
 		}
@@ -511,6 +516,13 @@
 	// Phase D3 #2: Controlled briefing `<details>` state so SSE refreshes never collapse open chunks!
 	let briefChunkOpenState = $state<Record<string, boolean>>({});
 	let fullBriefReader = $state<{ title: string; subtitle: string; markdown: string } | null>(null);
+	let drawerMindmapOpen = $state(false);
+	let drawerTerminalAttemptId = $state<string | null>(null);
+	const drawerTerminalAttempt = $derived(
+		drawerTerminalAttemptId
+			? attempts.find((a) => a.id === drawerTerminalAttemptId) ?? null
+			: null
+	);
 	let drawerStructuredModal = $state<{
 		title: string;
 		subtitle: string;
@@ -665,7 +677,15 @@
 				>
 					Open full view →
 				</a>
-				{#if focusableAttempt?.mux_handle}
+				<button
+					type="button"
+					onclick={() => (drawerMindmapOpen = true)}
+					title="Open 40/60 auto-zooming DAG Mindmap split view"
+					class="rounded-md border border-ctp-lavender/55 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-medium text-ctp-lavender cursor-pointer"
+				>
+					DAG Mindmap ⤢
+				</button>
+				{#if focusableAttempt?.mux_handle && isLiveAttemptStatus(focusableAttempt.status) && missionStore.canFocusRex}
 					<button
 						type="button"
 						onclick={() => void missionStore.focusRex(focusableAttempt.id)}
@@ -778,6 +798,10 @@
 
 		<!-- Scrollable Drawer Body -->
 		<div class="flex-1 overflow-y-auto px-4 py-4 space-y-4 text-xs">
+			{#if isRunWaitingWithoutPrSensor(missionStore.snapshot, run)}
+				<PrSensorWarningBanner />
+			{/if}
+
 			<!-- Progress Bar -->
 			<div class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 space-y-1.5">
 				<div class="flex items-center justify-between text-[11px]">
@@ -1658,6 +1682,21 @@
 	{/if}
 </aside>
 
+{#if run}
+	<DagMindmapPopupModal
+		open={drawerMindmapOpen}
+		snapshot={missionStore.snapshot}
+		runId={run.id}
+		nestedModalOpen={drawerTerminalAttempt !== null ||
+			drawerStructuredModal !== null ||
+			fullBriefReader !== null}
+		onClose={() => (drawerMindmapOpen = false)}
+		onOpenTerminal={(id) => (drawerTerminalAttemptId = id)}
+		onInspectStructured={(title, subtitle, data) =>
+			(drawerStructuredModal = { title, subtitle, data })}
+	/>
+{/if}
+
 <MarkdownPopupModal
 	open={fullBriefReader !== null}
 	title={fullBriefReader?.title ?? 'Briefing'}
@@ -1672,4 +1711,10 @@
 	subtitle={drawerStructuredModal?.subtitle ?? ''}
 	data={drawerStructuredModal?.data ?? null}
 	onClose={() => (drawerStructuredModal = null)}
+/>
+
+<TerminalPopupModal
+	open={drawerTerminalAttempt !== null}
+	attempt={drawerTerminalAttempt}
+	onClose={() => (drawerTerminalAttemptId = null)}
 />

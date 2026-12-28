@@ -11,16 +11,19 @@
 		questionHasExplicitAnswer as sharedQuestionHasExplicitAnswer
 	} from '$lib/gate-answers';
 	import CopyPill from '$lib/components/CopyPill.svelte';
+	import DagMindmapPopupModal from '$lib/components/DagMindmapPopupModal.svelte';
 	import DecisionTrailPanel from '$lib/components/DecisionTrailPanel.svelte';
 	import GateSubmittingBanner from '$lib/components/GateSubmittingBanner.svelte';
 	import InitialPromptContextModal from '$lib/components/InitialPromptContextModal.svelte';
 	import MarkdownPopupModal from '$lib/components/MarkdownPopupModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
+	import PrSensorWarningBanner from '$lib/components/PrSensorWarningBanner.svelte';
 	import SessionChatViewer from '$lib/components/SessionChatViewer.svelte';
 	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
 	import TaskHistoryDag from '$lib/components/TaskHistoryDag.svelte';
 	import TerminalPopupModal from '$lib/components/TerminalPopupModal.svelte';
 	import WorktreeInspectPanel from '$lib/components/WorktreeInspectPanel.svelte';
+	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import {
 		buildDecisionTrail,
 		extractRunPrFeedbackEvents,
@@ -57,6 +60,8 @@
 	let interveneError = $state<string | null>(null);
 	let selectedSessionAttemptId = $state<string>('');
 	let terminalPopupOpen = $state<boolean>(false);
+	let dagMindmapOpen = $state<boolean>(false);
+	let dagMindmapFocusNodeId = $state<string | null>(null);
 	let initialPromptOpen = $state<boolean>(false);
 	let sessionTab = $state<'transcript' | 'decisions'>('transcript');
 	let structuredModal = $state<{
@@ -826,7 +831,7 @@
 					>
 						Initial Prompt &amp; Context
 					</button>
-					{#if selectedSessionAttempt?.mux_handle}
+					{#if selectedSessionAttempt?.mux_handle && isLiveAttemptStatus(selectedSessionAttempt.status) && missionStore.canFocusRex}
 						<button
 							type="button"
 							onclick={() => void missionStore.focusRex(selectedSessionAttempt!.id)}
@@ -994,6 +999,11 @@
 			{/if}
 		</header>
 
+		<!-- Phase D5: Explicit warning when waiting_for_external without an active PR sensor plugin -->
+		{#if isRunWaitingWithoutPrSensor(missionStore.snapshot, run)}
+			<PrSensorWarningBanner />
+		{/if}
+
 		<!-- Priority 1: Immediate Recovery Banner (promoted above secondary metadata!) -->
 		{#if run.status === 'needs_intervention'}
 			{@const reasonText =
@@ -1058,7 +1068,7 @@
 						>
 							{intervening === 'reingest_and_advance' ? 'Re-ingesting…' : 'Re-ingest Artifacts & Advance'}
 						</button>
-						{#if latestAttempt?.mux_handle}
+						{#if latestAttempt?.mux_handle && missionStore.canFocusRex}
 							<button
 								type="button"
 								onclick={() => void missionStore.focusRex(latestAttempt.id)}
@@ -2161,6 +2171,19 @@
 				<div class="flex items-center gap-1.5">
 					<button
 						type="button"
+						onclick={() => {
+							dagMindmapFocusNodeId = selectedSessionAttempt
+								? `att:${selectedSessionAttempt.id}`
+								: null;
+							dagMindmapOpen = true;
+						}}
+						class="rounded-md border border-ctp-lavender/60 bg-ctp-lavender/15 hover:bg-ctp-lavender/25 px-2.5 py-1 font-medium text-ctp-lavender cursor-pointer transition"
+						title="Open 40/60 auto-zooming DAG Mindmap split view"
+					>
+						Mindmap ⤢
+					</button>
+					<button
+						type="button"
 						onclick={() => (historyView = 'dag')}
 						class="rounded-md border px-2.5 py-1 font-medium cursor-pointer transition {historyView ===
 						'dag'
@@ -2193,6 +2216,10 @@
 					onOpenTerminal={(id) => {
 						selectedSessionAttemptId = id;
 						terminalPopupOpen = true;
+					}}
+					onOpenMindmap={(focusNodeId) => {
+						dagMindmapFocusNodeId = focusNodeId;
+						dagMindmapOpen = true;
 					}}
 					onInspectStructured={(title, subtitle, data) =>
 						openStructuredModal(title, subtitle, data)}
@@ -2330,7 +2357,7 @@
 				{/if}
 				<SessionChatViewer
 					attempt={selectedSessionAttempt}
-					active={sessionTab === 'transcript'}
+					active={sessionTab === 'transcript' && !dagMindmapOpen}
 					baseInitialPrompt={requirement
 						? {
 								title: requirement.title,
@@ -2355,6 +2382,25 @@
 					}}
 				/>
 			{/if}
+			<DagMindmapPopupModal
+				open={dagMindmapOpen}
+				snapshot={missionStore.snapshot}
+				{runId}
+				initialFocusNodeId={dagMindmapFocusNodeId}
+				nestedModalOpen={terminalPopupOpen ||
+					structuredModal !== null ||
+					fullBriefPopup !== null}
+				onClose={() => (dagMindmapOpen = false)}
+				onSelectAttempt={(id) => {
+					selectedSessionAttemptId = id;
+				}}
+				onOpenTerminal={(id) => {
+					selectedSessionAttemptId = id;
+					terminalPopupOpen = true;
+				}}
+				onInspectStructured={(title, subtitle, data) =>
+					openStructuredModal(title, subtitle, data)}
+			/>
 			<TerminalPopupModal
 				open={terminalPopupOpen}
 				attempt={selectedSessionAttempt}

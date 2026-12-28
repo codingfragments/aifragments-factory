@@ -203,6 +203,10 @@ export class FactoryMissionStore {
 	get canMutate(): boolean {
 		return this.staticMode || this.connected;
 	}
+	/** True only when connected to a live daemon (Static Demo Mode never exposes Rex jump actions). */
+	get canFocusRex(): boolean {
+		return !this.staticMode && this.connected;
+	}
 	runEvents = $state<Record<string, HarnessEvent[]>>({});
 	artifactContents = $state<Record<string, ArtifactContentResponse>>({});
 	notice = $state<ToastNotice | null>(null);

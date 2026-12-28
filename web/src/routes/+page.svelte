@@ -9,11 +9,13 @@
 		shouldShowSubtasksForRun,
 		type SubtaskDisplayMode
 	} from '$lib/board';
+	import PrSensorWarningBanner from '$lib/components/PrSensorWarningBanner.svelte';
 	import ProjectReadmeModal from '$lib/components/ProjectReadmeModal.svelte';
 	import TaskSideDrawer from '$lib/components/TaskSideDrawer.svelte';
 	import TestThisModal from '$lib/components/TestThisModal.svelte';
 	import WorkflowParamsPicker from '$lib/components/WorkflowParamsPicker.svelte';
 	import WorkflowStepsDag from '$lib/components/WorkflowStepsDag.svelte';
+	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import { isWorkflowExecutableHarness, resolveQueuedStartHarnessId } from '$lib/harnesses';
 	import { getAttemptTerminalState } from '$lib/task-display';
 	import type {
@@ -1221,6 +1223,12 @@
 									{/if}
 								</button>
 
+								{#if isRunWaitingWithoutPrSensor(missionStore.snapshot, card.run)}
+									<div class="pt-0.5">
+										<PrSensorWarningBanner compact />
+									</div>
+								{/if}
+
 								{#if card.run.parent_run_id || cardChildren.length > 0}
 									<div class="flex flex-wrap items-center gap-1 pt-0.5">
 										{#if card.run.parent_run_id}
@@ -1316,7 +1324,7 @@
 										>
 											Full →
 										</a>
-										{#if card.latestAttempt?.mux_handle}
+										{#if card.latestAttempt?.mux_handle && isLiveAttemptStatus(card.latestAttempt.status) && missionStore.canFocusRex}
 											<button
 												type="button"
 												onclick={() => void missionStore.focusRex(card.latestAttempt!.id)}
@@ -1368,7 +1376,7 @@
 								<div class="flex flex-wrap items-center justify-between gap-1 text-[10px]">
 									<span class="font-mono text-ctp-subtext0 truncate">{sub.stageLabel}</span>
 									<div class="flex items-center gap-1 shrink-0">
-										{#if liveSubAttempt}
+										{#if liveSubAttempt && missionStore.canFocusRex}
 											<button
 												type="button"
 												onclick={(e) => {

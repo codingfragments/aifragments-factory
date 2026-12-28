@@ -475,7 +475,17 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - On pass, the Coordinator deterministically appends an **Engine Verification Summary** footer (`engine-arch-check.json` + `docs-check.json`) onto `verification-report.md`, re-hashes atomically, and attaches it to `pr_signoff`.
 - **Zero-Inbound Bundle-Backed Worker Context Tools (`#14`):**
   - Every harness launch stages secret-free `inputs/stage-context.json` (`<= 128 KiB`) and latest verified scope artifacts (`inputs/prior-artifacts/`, `<= 256 KiB/file`, `1 MiB` total cap).
-  - `pi-factory-bridge` provides 4 read-only zero-network tools (`factory_get_run_context`, `factory_get_plan`, `factory_read_artifact`, `factory_get_feedback`) behind a transport-agnostic `ContextProvider` ready for optional coordinator-initiated outbound `ssh -R` two-way RPC in Phase D5.
+  - `pi-factory-bridge` provides 4 read-only zero-network tools (`factory_get_run_context`, `factory_get_plan`, `factory_read_artifact`, `factory_get_feedback`) behind a transport-agnostic `WorkerContextProvider` ready for optional coordinator-initiated outbound `ssh -R` two-way RPC in Track 4 (M2).
+
+### 3.18 Active Harness DAG Markers, 40/60 Auto-Zooming DAG Mindmap & PR Sensor Warning (Phase D5)
+- **Active Harness & Controller DAG Markers (`fb-f955bc6a`):**
+  - Actively executing nodes in `TaskHistoryDag` (including concurrent Change agents and offside `factory-controller` recovery runs) display a live pulsing halo/dot, active harness/persona badge chip, and a direct inline **Rex ↗** jump pill (hidden in Static Demo Mode).
+- **40/60 Auto-Zooming DAG Mindmap Popup (`fb-e7666c2e`):**
+  - Open **Mindmap ⤢** from `/runs/[id]` or **DAG Mindmap ⤢** from the Board `TaskSideDrawer` to inspect deep branching pipelines in a 40% / 60% split modal:
+    - **Left 40%:** Interactive auto-zooming DAG with **`1-Step (1)`**, **`2-Step (2)`**, and **`Full (F)`** focus presets, live agent quick-jump pills, and full keyboard cursor traversal (`←`/`→` parent/child, `↑`/`↓` adjacent swimlanes, `Esc` close).
+    - **Right 60%:** Synchronized step detail inspector with tabbed **Chat Session**, **Artifacts** (Markdown + JSON/YAML tree viewer + Cross-Arch verdict), **Gates & Waits**, and on-demand **Live Terminal ⤢** popup.
+- **Missing PR Sensor Warning (`waiting_for_external`):**
+  - Whenever a non-terminal Run or Change enters `waiting_for_external` (or holds a pending `ExternalWait`) while `factoryd` has no active `pr.poll` sensor plugin attached, an explicit amber warning appears on `/runs/[id]`, `TaskSideDrawer`, the Mindmap inspector, and Board cards (`⚠ No PR sensor`).
 
 ---
 
