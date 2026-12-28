@@ -166,6 +166,8 @@ impl PluginEnvResolver {
         let mut command = {
             let mut c = Command::new("sh");
             c.arg("-c").arg(cmd_str);
+            // Isolate into its own process group so timeout kills BOTH the shell AND all descendants!
+            c.process_group(0);
             c
         };
         #[cfg(windows)]
@@ -185,6 +187,7 @@ impl PluginEnvResolver {
                 plugin_id: plugin_id.to_string(),
                 reason: format!("failed to spawn `!command` resolver for env `{env_key}`: {e}"),
             })?;
+        let child_pid = child.id();
 
         let mut stdout = child.stdout.take().ok_or_else(|| PluginError::Protocol {
             plugin_id: plugin_id.to_string(),
@@ -195,24 +198,39 @@ impl PluginEnvResolver {
             reason: format!("`!command` resolver stderr unavailable for env `{env_key}`"),
         })?;
 
+        let stderr_task = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                if sink.len() < 4096 {
+                    let take = (4096 - sink.len()).min(n);
+                    sink.extend_from_slice(&chunk[..take]);
+                }
+            }
+            sink.len()
+        });
+        let stderr_abort = stderr_task.abort_handle();
+
+        let kill_process_group = |pid_opt: Option<u32>| {
+            #[cfg(unix)]
+            if let Some(pid) = pid_opt
+                && pid > 0
+            {
+                // SAFETY: `pid` is the process-group leader created via `process_group(0)`.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = pid_opt;
+        };
+
         let pid_owned = plugin_id.to_string();
         let key_owned = env_key.to_string();
         let run_fut = async {
-            let stderr_task = tokio::spawn(async move {
-                let mut sink = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(n) = stderr.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if sink.len() < 4096 {
-                        let take = (4096 - sink.len()).min(n);
-                        sink.extend_from_slice(&chunk[..take]);
-                    }
-                }
-                sink.len()
-            });
-
             let mut out = Vec::new();
             let mut chunk = [0u8; 1024];
             let mut overflowed = false;
@@ -237,9 +255,10 @@ impl PluginEnvResolver {
             }
 
             if overflowed {
+                kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stderr_task.abort();
+                stderr_abort.abort();
                 return Err(PluginError::Protocol {
                     plugin_id: pid_owned,
                     reason: format!(
@@ -291,12 +310,22 @@ impl PluginEnvResolver {
             Ok(trimmed)
         };
 
-        tokio::time::timeout(self.cmd_timeout, run_fut)
-            .await
-            .map_err(|_| PluginError::Timeout {
-                plugin_id: plugin_id.to_string(),
-                timeout_ms: self.cmd_timeout.as_millis() as u64,
-            })?
+        match tokio::time::timeout(self.cmd_timeout, run_fut).await {
+            Ok(res) => {
+                stderr_abort.abort();
+                res
+            }
+            Err(_) => {
+                stderr_abort.abort();
+                kill_process_group(child_pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err(PluginError::Timeout {
+                    plugin_id: plugin_id.to_string(),
+                    timeout_ms: self.cmd_timeout.as_millis() as u64,
+                })
+            }
+        }
     }
 }
 
@@ -382,12 +411,36 @@ mod tests {
             .to_string();
         assert!(big_err.contains("stdout cap"));
 
-        // 3. Timeout kills slow command cleanly
-        let slow_specs = BTreeMap::from([("GH_TOKEN".to_string(), "!sleep 5".to_string())]);
-        let slow_err = resolver
-            .resolve_all("p1", &slow_specs, false)
-            .await
-            .unwrap_err();
-        assert!(matches!(slow_err, PluginError::Timeout { .. }));
+        // 3. Timeout kills the entire subprocess group (shell + descendant `sleep`) cleanly!
+        #[cfg(unix)]
+        {
+            let pid_file = std::env::temp_dir().join(format!(
+                "factory-env-pgid-{}.pid",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let slow_specs = BTreeMap::from([(
+                "GH_TOKEN".to_string(),
+                format!("!sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            )]);
+            let slow_err = resolver
+                .resolve_all("p1", &slow_specs, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(slow_err, PluginError::Timeout { .. }));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
+                && let Ok(desc_pid) = pid_str.trim().parse::<libc::pid_t>()
+            {
+                let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
+                assert!(
+                    !alive,
+                    "descendant process {desc_pid} must be terminated on resolver timeout!"
+                );
+            }
+            let _ = std::fs::remove_file(&pid_file);
+        }
     }
 }

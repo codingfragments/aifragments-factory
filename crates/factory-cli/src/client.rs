@@ -739,6 +739,7 @@ impl FactoryClient {
         let resp = self
             .http
             .post(self.endpoint(&["api", "plugins", plugin_id, "test"])?)
+            .json(&serde_json::json!({}))
             .send()
             .await?;
         Self::decode_json(resp).await

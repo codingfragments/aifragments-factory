@@ -58,27 +58,69 @@ impl PrPluginRegistry {
     }
 
     /// Replace all profiles originating from `PluginProfileSource::ConfigDir` while keeping
-    /// explicit CLI flag / env var overrides intact (Phase D6).
+    /// explicit CLI flag / env var overrides intact and preserving deterministic default selection!
     pub fn replace_config_dir_profiles(&mut self, entries: Vec<RegisteredPrPlugin>) {
         self.profiles
             .retain(|_, v| v.source != PluginProfileSource::ConfigDir);
-        let has_config_default = entries.iter().any(|e| e.enabled && e.is_default);
-        if has_config_default {
+
+        // First discard incoming YAML entries shadowed by an explicit CLI flag with the same ID!
+        let effective_entries: Vec<RegisteredPrPlugin> = entries
+            .into_iter()
+            .filter(|entry| {
+                !self
+                    .profiles
+                    .get(&entry.id)
+                    .is_some_and(|existing| existing.source == PluginProfileSource::CliFlag)
+            })
+            .collect();
+
+        // Only clear non-ConfigDir defaults when a NON-SHADOWED enabled YAML profile declares `default: true`!
+        let has_effective_config_default =
+            effective_entries.iter().any(|e| e.enabled && e.is_default);
+        if has_effective_config_default {
             for existing in self.profiles.values_mut() {
                 if existing.source != PluginProfileSource::ConfigDir {
                     existing.is_default = false;
                 }
             }
         }
-        for entry in entries {
-            // CLI flag explicitly passed for the same ID takes precedence over config_dir YAML
-            if let Some(existing) = self.profiles.get(&entry.id)
-                && existing.source == PluginProfileSource::CliFlag
-            {
-                continue;
-            }
+        for entry in effective_entries {
             self.profiles.insert(entry.id.clone(), entry);
         }
+    }
+
+    /// True only when resolving `(project, repo)` actually needs an origin remote URL probe:
+    /// no explicit repo/project binding, `repo.git_url` is unset, AND at least one enabled profile
+    /// defines non-empty `match_repos` rules!
+    pub fn needs_remote_probe(&self, project: Option<&Project>, repo: Option<&Repository>) -> bool {
+        let Some(r) = repo else {
+            return false;
+        };
+        if r.pr_plugin_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return false;
+        }
+        if let Some(p) = project
+            && p.pr_plugin_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return false;
+        }
+        if r.git_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return false;
+        }
+        self.profiles
+            .values()
+            .any(|e| e.enabled && !e.match_repos.is_empty())
     }
 
     /// Convenience helper for legacy single-plugin tests and `--pr-plugin` flags.

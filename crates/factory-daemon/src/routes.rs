@@ -370,10 +370,56 @@ async fn get_state(State(state): State<Arc<AppState>>) -> ApiResult<Json<Factory
     Ok(Json(snapshot))
 }
 
+fn is_trusted_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 async fn post_test_plugin(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Path(plugin_id): Path<String>,
 ) -> ApiResult<Json<PluginHealthTestResponse>> {
+    // Phase D6 P1 CSRF guard: because testing a plugin triggers fresh `!command` resolver
+    // execution, reject simple cross-site browser POSTs by requiring `application/json`
+    // (non-simple CORS preflighted content type) AND rejecting any non-loopback `Origin` header!
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json")
+    {
+        return Err(ApiError::BadRequest(
+            "POST /api/plugins/{id}/test requires `Content-Type: application/json`".into(),
+        ));
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !is_trusted_loopback_origin(origin)
+    {
+        return Err(ApiError::Forbidden(format!(
+            "untrusted Origin `{origin}` rejected for plugin health check"
+        )));
+    }
     validate_safe_id(&plugin_id, "plugin_id")?;
     if state.demo_mode {
         return Err(ApiError::Conflict(

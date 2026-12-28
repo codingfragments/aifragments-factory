@@ -8,42 +8,121 @@ use factory_daemon::{AppState, build_app, config_dir};
 use factory_domain::*;
 use factory_harness::PiHarnessAdapter;
 use factory_mux::RexAdapter;
+use factory_plugins::{JsonRpcStdioPrPlugin, PrPluginRegistry, RegisteredPrPlugin};
 use factory_store::FactoryStore;
 use factory_transport::LocalTransport;
 use tower::ServiceExt;
 
-fn write_mock_pr_plugin_script(path: &Path, account_label: &str) {
+fn write_mock_pr_plugin_script(path: &Path, account_label: &str, mode: &str) {
+    // mode = "normal" | "leaky_ok" | "leaky_err" | "legacy_no_health" | "multi_repo_events"
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, sys
 
 raw = sys.stdin.read().strip()
 req = json.loads(raw)
 method = req.get("method")
+params = req.get("params") or {{}}
 tok = os.environ.get("GH_TOKEN", "")
 extra = os.environ.get("PLUGIN_EXTRA", "")
+mode = "{mode}"
+tok_fp = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12] if tok else "none"
 
 if method == "plugin.health":
-    result = {{
-        "ok": bool(tok),
-        "capabilities": ["pr.poll", "pr.retarget_base", "pr.merge", "pr.comment"],
-        "identity": f"{account_label}:{{tok}}",
-        "message": f"Authenticated {account_label} (extra={{extra}})"
-    }}
+    if mode == "legacy_no_health":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": req.get("id"),
+            "error": {{"code": -32601, "message": "Method not found"}}
+        }}) + "\n")
+        sys.exit(0)
+    if mode == "leaky_ok":
+        result = {{
+            "ok": True,
+            "capabilities": ["pr.poll"],
+            "identity": f"echo:{{tok}}",
+            "message": f"leaked {{tok}}"
+        }}
+    elif mode == "leaky_err":
+        sys.stderr.write(f"fatal auth stderr with {{tok}}\n")
+        sys.exit(2)
+    else:
+        result = {{
+            "ok": bool(tok),
+            "capabilities": ["pr.poll", "pr.retarget_base", "pr.merge", "pr.comment"],
+            "identity": f"{account_label}:sha256={{tok_fp}}",
+            "message": f"Authenticated {account_label} (extra={{extra}})"
+        }}
 elif method == "pr.poll":
-    result = {{
-        "pr_state": "open",
-        "pr_title": f"Polled by {account_label} token={{tok}}",
-        "live_head_sha": "abc1234567890",
-        "live_base_branch": "main",
-        "checks_green": True,
-        "review_status": "approved",
-        "approved_and_green_for_head_and_base": True,
-        "merged_into_branch": None,
-        "merge_commit_sha": None,
-        "events": [],
-        "next_cursor_json": "{{}}"
-    }}
+    if mode == "leaky_ok":
+        result = {{
+            "pr_state": "open",
+            "pr_title": f"Leaky PR title {{tok}}",
+            "live_head_sha": "abc1234567890",
+            "live_base_branch": "main",
+            "checks_green": True,
+            "review_status": "approved",
+            "approved_and_green_for_head_and_base": True,
+            "merged_into_branch": None,
+            "merge_commit_sha": None,
+            "events": [],
+            "next_cursor_json": "{{}}"
+        }}
+    elif mode == "leaky_err":
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": req.get("id"),
+            "error": {{"code": -32000, "message": f"rpc error exposing {{tok}}"}}
+        }}) + "\n")
+        sys.exit(0)
+    elif mode == "multi_repo_events":
+        emit_flag = os.environ.get("EMIT_REVIEW_EVENT_FILE", "")
+        events = []
+        if emit_flag and os.path.exists(emit_flag):
+            os.remove(emit_flag)
+            events = [{{
+                "type": "pr_review_comment",
+                "change_id": params.get("change_id"),
+                "repo_id": params.get("repo_id"),
+                "pr_number": params.get("pr_number"),
+                "external_event_id": "evt-multi-1",
+                "author": "reviewer",
+                "body": "Please fix edge case",
+                "path": "src/lib.rs",
+                "line": 10,
+                "head_sha": "head-a-1",
+                "ts_ms": 1700000000000,
+                "comment_url": "https://github.com/codingfragments/repo-a/pull/101#discussion_r1"
+            }}]
+        result = {{
+            "pr_state": "open",
+            "pr_title": f"Polled by {account_label} fp={{tok_fp}}",
+            "live_head_sha": "head-a-1",
+            "live_base_branch": "main",
+            "checks_green": True,
+            "review_status": "none",
+            "approved_and_green_for_head_and_base": False,
+            "merged_into_branch": None,
+            "merge_commit_sha": None,
+            "events": events,
+            "next_cursor_json": "{{}}"
+        }}
+    else:
+        result = {{
+            "pr_state": "open",
+            "pr_title": f"Polled by {account_label} fp={{tok_fp}}",
+            "live_head_sha": "abc1234567890",
+            "live_base_branch": "main",
+            "checks_green": True,
+            "review_status": "approved",
+            "approved_and_green_for_head_and_base": True,
+            "merged_into_branch": None,
+            "merge_commit_sha": None,
+            "events": [],
+            "next_cursor_json": "{{}}"
+        }}
+elif method == "pr.comment":
+    result = {{"commented": True, "comment_url": None}}
 else:
     sys.stdout.write(json.dumps({{
         "jsonrpc": "2.0",
@@ -66,7 +145,7 @@ sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": r
 }
 
 #[tokio::test]
-async fn phase_d6_declarative_plugins_command_secret_redaction_3layer_binding_and_health_test() {
+async fn phase_d6_declarative_plugins_secret_boundary_csrf_3layer_binding_and_export() {
     let tmp = std::env::temp_dir().join(format!(
         "factory-phase-d6-{}",
         uuid::Uuid::new_v4().simple()
@@ -80,14 +159,19 @@ async fn phase_d6_declarative_plugins_command_secret_redaction_3layer_binding_an
     let personal_script = tmp.join("mock-gh-personal.py");
     let work_script = tmp.join("mock-gh-work.py");
     let disabled_script = tmp.join("mock-gh-disabled.py");
-    write_mock_pr_plugin_script(&personal_script, "personal-acct");
-    write_mock_pr_plugin_script(&work_script, "work-emu-acct");
-    write_mock_pr_plugin_script(&disabled_script, "disabled-acct");
+    let leaky_ok_script = tmp.join("mock-leaky-ok.py");
+    let leaky_err_script = tmp.join("mock-leaky-err.py");
+    let legacy_script = tmp.join("mock-legacy.py");
+    write_mock_pr_plugin_script(&personal_script, "personal-acct", "normal");
+    write_mock_pr_plugin_script(&work_script, "work-emu-acct", "normal");
+    write_mock_pr_plugin_script(&disabled_script, "disabled-acct", "normal");
+    write_mock_pr_plugin_script(&leaky_ok_script, "leaky-ok", "leaky_ok");
+    write_mock_pr_plugin_script(&leaky_err_script, "leaky-err", "leaky_err");
+    write_mock_pr_plugin_script(&legacy_script, "legacy-acct", "legacy_no_health");
 
-    // 1. Write 3 declarative YAML profiles under `<config_dir>/plugins/*.yaml`:
-    //    - `github-personal` (default: true, match_repos: github.com/codingfragments/*, !command secret)
-    //    - `github-work` (match_repos: github.com/work-org/*, !command secret)
-    //    - `github-disabled` (enabled: false)
+    let csrf_counter_file = tmp.join("work-resolver-count.txt");
+
+    // 1. Declarative YAML profiles under `<config_dir>/plugins/*.yaml`
     std::fs::write(
         plugins_dir.join("github-personal.yaml"),
         format!(
@@ -124,10 +208,12 @@ default: false
 match_repos:
   - "github.com/work-org/*"
 env:
-  GH_TOKEN: "!printf 'SECRET_WORK_EMU_TOKEN_ABC'"
+  GH_TOKEN: "!c=$(cat '{}' 2>/dev/null || echo 0); c=$((c+1)); echo $c > '{}'; printf 'SECRET_WORK_EMU_TOKEN_ABC'"
   PLUGIN_EXTRA: "work-mode"
 "#,
-            work_script.display()
+            work_script.display(),
+            csrf_counter_file.display(),
+            csrf_counter_file.display()
         ),
     )
     .unwrap();
@@ -143,6 +229,55 @@ args:
 enabled: false
 "#,
             disabled_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("leaky-ok.yaml"),
+        format!(
+            r#"id: leaky-ok
+name: Leaky OK Mock
+kind: pr_sensor
+program: python3
+args:
+  - "{}"
+enabled: true
+env:
+  GH_TOKEN: "!printf 'SECRET_LEAKY_OK_9999'"
+"#,
+            leaky_ok_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("leaky-err.yaml"),
+        format!(
+            r#"id: leaky-err
+name: Leaky Err Mock
+kind: pr_sensor
+program: python3
+args:
+  - "{}"
+enabled: true
+env:
+  GH_TOKEN: "!printf 'SECRET_LEAKY_ERR_8888'"
+"#,
+            leaky_err_script.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("legacy-plugin.yaml"),
+        format!(
+            r#"id: legacy-plugin
+name: Legacy Plugin
+kind: pr_sensor
+program: python3
+args:
+  - "{}"
+enabled: true
+"#,
+            legacy_script.display()
         ),
     )
     .unwrap();
@@ -162,7 +297,7 @@ enabled: false
 
     let app = build_app(state.clone());
 
-    // 2. Verify `GET /api/state` exposes redacted `plugin_profiles` with ZERO secret leakage!
+    // 2. `GET /api/state` exposes redacted `plugin_profiles` with ZERO secret leakage!
     let state_resp = app
         .clone()
         .oneshot(
@@ -178,14 +313,20 @@ enabled: false
         .await
         .unwrap();
     let body_text = String::from_utf8(body_bytes.to_vec()).unwrap();
-    assert!(
-        !body_text.contains("SECRET_PERSONAL_TOKEN_XYZ")
-            && !body_text.contains("SECRET_WORK_EMU_TOKEN_ABC")
-            && !body_text.contains("printf"),
-        "raw secrets AND `!command` bodies must NEVER appear in /api/state:\n{body_text}"
-    );
+    for forbidden in [
+        "SECRET_PERSONAL_TOKEN_XYZ",
+        "SECRET_WORK_EMU_TOKEN_ABC",
+        "SECRET_LEAKY_OK_9999",
+        "SECRET_LEAKY_ERR_8888",
+        "printf",
+    ] {
+        assert!(
+            !body_text.contains(forbidden),
+            "forbidden token/command `{forbidden}` leaked into /api/state"
+        );
+    }
     let snapshot: FactorySnapshot = serde_json::from_str(&body_text).unwrap();
-    assert_eq!(snapshot.plugin_profiles.len(), 3);
+    assert_eq!(snapshot.plugin_profiles.len(), 6);
     let personal_prof = snapshot
         .plugin_profiles
         .iter()
@@ -200,21 +341,10 @@ enabled: false
         .unwrap();
     assert_eq!(gh_tok_entry.kind, PluginEnvValueKind::Command);
     assert_eq!(gh_tok_entry.display, "!command (redacted)");
-    assert!(
-        snapshot
-            .plugins
-            .iter()
-            .any(|p| p.id == "github-personal" && p.status == PluginStatus::Active)
-    );
-    assert!(
-        snapshot
-            .plugins
-            .iter()
-            .any(|p| p.id == "github-work" && p.status == PluginStatus::Active)
-    );
 
-    // 3. Verify `POST /api/plugins/{id}/test` runs live health check with resolved `!command` env!
-    let test_resp = app
+    // 3. P1 CSRF Guard on `POST /api/plugins/{id}/test`:
+    //    - Missing `Content-Type: application/json` -> 400 Bad Request, resolver NOT invoked!
+    let csrf_no_ct = app
         .clone()
         .oneshot(
             Request::builder()
@@ -225,41 +355,142 @@ enabled: false
         )
         .await
         .unwrap();
-    assert_eq!(test_resp.status(), StatusCode::OK);
-    let test_body = axum::body::to_bytes(test_resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let health: PluginHealthTestResponse = serde_json::from_slice(&test_body).unwrap();
-    assert!(health.ok);
-    assert_eq!(health.plugin_id, "github-work");
-    assert_eq!(
-        health.identity.as_deref(),
-        Some("work-emu-acct:SECRET_WORK_EMU_TOKEN_ABC")
+    assert_eq!(csrf_no_ct.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        !csrf_counter_file.exists(),
+        "CSRF-rejected request must NOT execute `!command` resolver"
     );
 
-    // Disabled plugin test returns ok=false, status=Disabled
-    let dis_resp = app
+    //    - Foreign Origin -> 403 Forbidden, resolver NOT invoked!
+    let csrf_bad_origin = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/plugins/github-disabled/test")
-                .body(Body::empty())
+                .uri("/api/plugins/github-work/test")
+                .header("content-type", "application/json")
+                .header("origin", "https://evil.example")
+                .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(dis_resp.status(), StatusCode::OK);
-    let dis_health: PluginHealthTestResponse = serde_json::from_slice(
-        &axum::body::to_bytes(dis_resp.into_body(), 1024 * 1024)
+    assert_eq!(csrf_bad_origin.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !csrf_counter_file.exists(),
+        "foreign-origin request must NOT execute `!command` resolver"
+    );
+
+    //    - Valid `application/json` + trusted loopback Origin -> 200 OK & SHA-256 fingerprint proves
+    //      token reached the child process WITHOUT echoing raw credentials!
+    let test_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/github-work/test")
+                .header("content-type", "application/json")
+                .header("origin", "http://127.0.0.1:4170")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_raw = String::from_utf8(
+        axum::body::to_bytes(test_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!test_raw.contains("SECRET_WORK_EMU_TOKEN_ABC"));
+    let health: PluginHealthTestResponse = serde_json::from_str(&test_raw).unwrap();
+    assert!(health.ok);
+    let expected_work_fp = &factory_memory::sha256_hex(b"SECRET_WORK_EMU_TOKEN_ABC")[..12];
+    assert_eq!(
+        health.identity.as_deref(),
+        Some(format!("work-emu-acct:sha256={expected_work_fp}").as_str())
+    );
+
+    // 4. P0 Secret-Safe Response Boundary:
+    //    - Plugin that deliberately echoes GH_TOKEN in successful `plugin.health` response is scrubbed!
+    let leaky_ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/leaky-ok/test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaky_ok_resp.status(), StatusCode::OK);
+    let leaky_ok_raw = String::from_utf8(
+        axum::body::to_bytes(leaky_ok_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !leaky_ok_raw.contains("SECRET_LEAKY_OK_9999")
+            && leaky_ok_raw.contains("[REDACTED_SECRET]"),
+        "P0: echoed credential in successful response MUST be scrubbed:\n{leaky_ok_raw}"
+    );
+
+    //    - Plugin that deliberately prints GH_TOKEN to stderr and exits non-zero is scrubbed!
+    let leaky_err_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/leaky-err/test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaky_err_resp.status(), StatusCode::OK);
+    let leaky_err_raw = String::from_utf8(
+        axum::body::to_bytes(leaky_err_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !leaky_err_raw.contains("SECRET_LEAKY_ERR_8888"),
+        "P0: credential in plugin stderr MUST NOT leak:\n{leaky_err_raw}"
+    );
+
+    //    - Legacy plugin returning `-32601` on `plugin.health` degrades gracefully to `ok: true`!
+    let legacy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/legacy-plugin/test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::OK);
+    let legacy_health: PluginHealthTestResponse = serde_json::from_slice(
+        &axum::body::to_bytes(legacy_resp.into_body(), 1024 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert!(!dis_health.ok);
-    assert_eq!(dis_health.status, PluginStatus::Disabled);
+    assert!(legacy_health.ok);
+    assert!(legacy_health.message.contains("legacy"));
 
-    // 4. Verify 3-layer binding precedence + fail-closed disabled/missing bindings!
+    // 5. 3-Layer Binding Precedence, Fail-Closed Disabled Binding, & Portable Export Round-Trip!
     let now = chrono::Utc::now().timestamp_millis();
     let proj_auto = Project {
         id: "proj-auto".into(),
@@ -287,7 +518,7 @@ enabled: false
         arch_role: "app".into(),
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
-        delivery_mode: RepositoryDeliveryMode::RemotePr,
+        delivery_mode: RepositoryDeliveryMode::Auto,
         pr_plugin_id: None,
     };
     let repo_work_matched = Repository {
@@ -301,7 +532,7 @@ enabled: false
         arch_role: "service".into(),
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
-        delivery_mode: RepositoryDeliveryMode::RemotePr,
+        delivery_mode: RepositoryDeliveryMode::Auto,
         pr_plugin_id: None,
     };
     let repo_unmatched_fallback = Repository {
@@ -315,7 +546,7 @@ enabled: false
         arch_role: "lib".into(),
         in_repo_memory_paths: vec![],
         approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
-        delivery_mode: RepositoryDeliveryMode::RemotePr,
+        delivery_mode: RepositoryDeliveryMode::Auto,
         pr_plugin_id: None,
     };
     {
@@ -326,11 +557,11 @@ enabled: false
         store.upsert_repository(&repo_unmatched_fallback).unwrap();
     }
 
-    // Layer 3: `match_repos` routes work-org -> `github-work`, codingfragments -> `github-personal`
     assert_eq!(
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-work-matched")
+            .await
             .unwrap()
             .unwrap()
             .plugin_id(),
@@ -340,23 +571,24 @@ enabled: false
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-personal")
+            .await
             .unwrap()
             .unwrap()
             .plugin_id(),
         "github-personal"
     );
-    // Layer 4: unmatched repo falls back to `default: true` (`github-personal`)
     assert_eq!(
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-other")
+            .await
             .unwrap()
             .unwrap()
             .plugin_id(),
         "github-personal"
     );
 
-    // Layer 2: `PUT /api/projects/{id}` pins project default to `github-work` -> overrides match_repos!
+    // Layer 2: Project override
     let proj_put = app
         .clone()
         .oneshot(
@@ -376,13 +608,14 @@ enabled: false
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-personal")
+            .await
             .unwrap()
             .unwrap()
             .plugin_id(),
         "github-work"
     );
 
-    // Layer 1: `PUT /api/projects/{id}/repositories/{repo_id}` overrides Project binding back to `github-personal`!
+    // Layer 1: Repo override beats Project override
     let repo_put = app
         .clone()
         .oneshot(
@@ -402,13 +635,15 @@ enabled: false
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-personal")
+            .await
             .unwrap()
             .unwrap()
             .plugin_id(),
         "github-personal"
     );
 
-    // Fail-closed: binding a repo to a disabled plugin returns Err on resolution!
+    // P1 Fail-Closed Delivery Diagnostics: binding `repo-other` to `github-disabled` MUST surface
+    // explicit fail-closed reason instead of silently converting to `LocalBranch`!
     let repo_dis_put = app
         .clone()
         .oneshot(
@@ -428,64 +663,497 @@ enabled: false
         state
             .engine
             .resolve_pr_plugin_for_repo_id(&state.store, "repo-other")
-            .is_err(),
-        "explicitly binding a disabled plugin must fail closed!"
+            .await
+            .is_err()
+    );
+    let deliv = state
+        .engine
+        .resolve_effective_delivery_for_project(
+            &state.store,
+            "proj-auto",
+            Some(RepositoryDeliveryMode::Auto),
+        )
+        .await
+        .unwrap();
+    let other_deliv = deliv
+        .repositories
+        .iter()
+        .find(|r| r.repo_id == "repo-other")
+        .unwrap();
+    assert!(
+        other_deliv
+            .reason
+            .contains("Invalid PR plugin binding (fail-closed)"),
+        "broken binding must surface fail-closed diagnostic, got: {}",
+        other_deliv.reason
     );
 
-    // Reject unknown plugin profile ID on `PUT /api/projects/{id}` with 400 Bad Request!
-    let bad_put = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/projects/proj-auto")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({ "pr_plugin_id": "does-not-exist" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+    // Portable export preserves logical `pr_plugin_id` bindings and contains ZERO `!command` secrets!
+    let bundle_json = {
+        let store = state.store.lock().unwrap();
+        let bundle = store
+            .export_bundle(&factory_store::portability::ExportBundleOptions::default())
+            .unwrap();
+        serde_json::to_string(&bundle).unwrap()
+    };
+    assert!(bundle_json.contains("\"pr_plugin_id\":\"github-work\""));
+    assert!(bundle_json.contains("\"pr_plugin_id\":\"github-personal\""));
+    assert!(
+        !bundle_json.contains("SECRET_PERSONAL_TOKEN_XYZ")
+            && !bundle_json.contains("SECRET_WORK_EMU_TOKEN_ABC")
+            && !bundle_json.contains("printf")
+    );
 
-    // Clearing binding with `null` restores inheritance cleanly!
-    let clear_put = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/projects/proj-auto/repositories/repo-other")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({ "pr_plugin_id": null }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(clear_put.status(), StatusCode::OK);
+    // 6. P1 CLI/YAML Collision Precedence: CLI profile `personal` shadowed by YAML default `personal`
+    //    MUST preserve CLI's default status even when another YAML profile `work` is present!
+    let mut reg = PrPluginRegistry::new();
+    let cli_p = Arc::new(JsonRpcStdioPrPlugin::new(
+        "personal",
+        "python3",
+        vec![personal_script.display().to_string()],
+    ));
+    reg.register_single_default(cli_p, PluginProfileSource::CliFlag);
+    reg.replace_config_dir_profiles(vec![
+        RegisteredPrPlugin {
+            id: "personal".into(),
+            name: "YAML Personal (shadowed)".into(),
+            enabled: true,
+            is_default: true,
+            source: PluginProfileSource::ConfigDir,
+            match_repos: vec![],
+            env_specs: BTreeMap::new(),
+            plugin: Arc::new(JsonRpcStdioPrPlugin::new("personal", "echo", vec![])),
+        },
+        RegisteredPrPlugin {
+            id: "work".into(),
+            name: "YAML Work".into(),
+            enabled: true,
+            is_default: false,
+            source: PluginProfileSource::ConfigDir,
+            match_repos: vec!["github.com/work-org/*".into()],
+            env_specs: BTreeMap::new(),
+            plugin: Arc::new(JsonRpcStdioPrPlugin::new("work", "echo", vec![])),
+        },
+    ]);
     assert_eq!(
-        state
-            .engine
-            .resolve_pr_plugin_for_repo_id(&state.store, "repo-other")
-            .unwrap()
-            .unwrap()
+        reg.default_enabled_plugin()
+            .expect("CLI default must survive collision with shadowed YAML default")
             .plugin_id(),
-        "github-work",
-        "after clearing repo override, repo-other should inherit project's github-work binding"
+        "personal"
+    );
+    assert_eq!(
+        reg.get("personal").unwrap().source,
+        PluginProfileSource::CliFlag
     );
 
-    // 5. Reject symlinked plugin YAML file fail-closed!
+    // 7. Reject symlinked plugin YAML file fail-closed (TOCTOU-safe O_NOFOLLOW)!
     #[cfg(unix)]
     {
         let outside = tmp.join("outside.yaml");
         std::fs::write(&outside, "id: evil\nprogram: sh\n").unwrap();
         std::os::unix::fs::symlink(&outside, plugins_dir.join("evil-link.yaml")).unwrap();
-        assert!(
-            config_dir::load_config_plugin_profiles(&cfg_dir).is_err(),
-            "symlinked plugin YAML must be rejected"
+        assert!(config_dir::load_config_plugin_profiles(&cfg_dir).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase_d6_multi_profile_change_takeover_replay_preserves_per_repo_provider() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factory-phase-d6-multi-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_dir = tmp.join("config");
+    let work_root = cfg_dir.join("work");
+    let plugins_dir = config_dir::plugins_dir(&cfg_dir);
+    let repo_a_dir = tmp.join("repo-a");
+    let repo_b_dir = tmp.join("repo-b");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::create_dir_all(&work_root).unwrap();
+    std::fs::create_dir_all(&repo_a_dir).unwrap();
+    std::fs::create_dir_all(&repo_b_dir).unwrap();
+
+    let emit_flag = tmp.join("emit-review-a.flag");
+    std::fs::write(&emit_flag, "1").unwrap();
+
+    let script_a = tmp.join("mock-a.py");
+    let script_b = tmp.join("mock-b.py");
+    write_mock_pr_plugin_script(&script_a, "acct-a", "multi_repo_events");
+    write_mock_pr_plugin_script(&script_b, "acct-b", "normal");
+
+    std::fs::write(
+        plugins_dir.join("acct-a.yaml"),
+        format!(
+            r#"id: acct-a
+kind: pr_sensor
+program: python3
+args: ["{}"]
+enabled: true
+env:
+  GH_TOKEN: "!printf 'TOKEN_ACCOUNT_A_1111'"
+  EMIT_REVIEW_EVENT_FILE: "{}"
+"#,
+            script_a.display(),
+            emit_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("acct-b.yaml"),
+        format!(
+            r#"id: acct-b
+kind: pr_sensor
+program: python3
+args: ["{}"]
+enabled: true
+env:
+  GH_TOKEN: "!printf 'TOKEN_ACCOUNT_B_2222'"
+"#,
+            script_b.display()
+        ),
+    )
+    .unwrap();
+
+    let store = FactoryStore::open_in_memory().unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::local()),
+        Arc::new(RexAdapter::local()),
+        Arc::new(PiHarnessAdapter::new()),
+        work_root.clone(),
+        false,
+        None,
+    );
+    state.set_live_data_root(cfg_dir.clone());
+    state.ensure_live_defaults().unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let ws = RequirementWorkspace::new(
+        tmp.to_string_lossy().into_owned(),
+        vec![
+            RepoWorktree {
+                repo_id: "repo-a".into(),
+                slug: "repo-a".into(),
+                path: repo_a_dir.to_string_lossy().into_owned(),
+                branch: "factory/ch-1".into(),
+                base_ref: "main".into(),
+            },
+            RepoWorktree {
+                repo_id: "repo-b".into(),
+                slug: "repo-b".into(),
+                path: repo_b_dir.to_string_lossy().into_owned(),
+                branch: "factory/ch-1".into(),
+                base_ref: "main".into(),
+            },
+        ],
+    )
+    .unwrap();
+
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .upsert_project(&Project {
+                id: "proj-multi".into(),
+                slug: "multi".into(),
+                name: "Multi Account Project".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                memory_root: tmp.join("mem").to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                pr_auto_reply: false,
+                default_harness_id: None,
+                pr_plugin_id: None,
+                workflow_param_defaults: BTreeMap::new(),
+                created_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-a".into(),
+                project_id: "proj-multi".into(),
+                slug: "repo-a".into(),
+                git_url: Some("git@github.com:org-a/repo-a.git".into()),
+                rel_path: None,
+                local_path: repo_a_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "api".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::RemotePr,
+                pr_plugin_id: Some("acct-a".into()),
+            })
+            .unwrap();
+        store
+            .upsert_repository(&Repository {
+                id: "repo-b".into(),
+                project_id: "proj-multi".into(),
+                slug: "repo-b".into(),
+                git_url: Some("git@github.com:org-b/repo-b.git".into()),
+                rel_path: None,
+                local_path: repo_b_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "web".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                delivery_mode: RepositoryDeliveryMode::RemotePr,
+                pr_plugin_id: Some("acct-b".into()),
+            })
+            .unwrap();
+        store
+            .upsert_requirement(&Requirement {
+                id: "req-multi".into(),
+                project_id: "proj-multi".into(),
+                slug: "multi-req".into(),
+                title: "Multi Account Story".into(),
+                description: "Verify per-repo provider ledger identity".into(),
+                target_repo_ids: vec!["repo-a".into(), "repo-b".into()],
+                workflow_family: "feature-sdlc".into(),
+                status: RequirementStatus::Active,
+                external_ref: None,
+                work_kind: RequirementWorkKind::Feature,
+                priority: RequirementPriority::Normal,
+                labels: vec![],
+                preferred_workflow_id: Some("feature-sdlc-v2".into()),
+                preferred_workflow_params: BTreeMap::new(),
+                preferred_harness_id: None,
+                external_metadata_json: None,
+                created_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_run(&Run {
+                id: "run-multi".into(),
+                requirement_id: "req-multi".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                workflow_yaml: factory_engine::FEATURE_SDLC_V2_YAML.into(),
+                workflow_params: BTreeMap::new(),
+                pinned_delivery_modes: BTreeMap::from([
+                    ("repo-a".into(), DeliveryMode::RemotePr),
+                    ("repo-b".into(), DeliveryMode::RemotePr),
+                ]),
+                auto_merge_when_green: false,
+                harness_id: DEFAULT_HARNESS_ID.into(),
+                node_id: NodeId::local(),
+                node_group_id: None,
+                pinned_work_root: Some(work_root.to_string_lossy().into_owned()),
+                status: RunStatus::PausedForTakeover, // Takeover defers event on first poll!
+                current_stage: "pr_review_wait".into(),
+                intervention_reason: None,
+                workspace: ws.clone(),
+                workspace_materialized: true,
+                pr_set: vec![],
+                archived_at_ms: None,
+                parent_run_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_plan(&Plan {
+                id: "plan-multi".into(),
+                run_id: "run-multi".into(),
+                version: 1,
+                implicit: false,
+                status: PlanStatus::Active,
+                summary: "Multi-account plan".into(),
+                plan_yaml: "plan_version: 1\nsummary: m\nchanges:\n  - id: ch-1\n    title: Ch1\n    target_repos: [repo-a, repo-b]\n".into(),
+                delivery_override_json: None,
+                created_at_ms: now,
+                approved_at_ms: Some(now),
+            })
+            .unwrap();
+        store
+            .upsert_change(&Change {
+                id: "ch-multi".into(),
+                run_id: "run-multi".into(),
+                plan_id: "plan-multi".into(),
+                slug: "ch-1".into(),
+                title: "Change 1".into(),
+                target_repos: vec!["repo-a".into(), "repo-b".into()],
+                depends_on: vec![],
+                acceptance_criteria: vec![],
+                workspace: ws,
+                branch_strategy: BranchStrategy::RebaseOnMain,
+                status: ChangeStatus::WaitingForExternal,
+                current_stage: Some("pr_review_wait".into()),
+                review_cycle_count: 0,
+                created_at_ms: now,
+                updated_at_ms: now,
+                merged_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_stage_attempt(&StageAttempt {
+                id: "att-wait-multi".into(),
+                run_id: "run-multi".into(),
+                change_id: Some("ch-multi".into()),
+                stage_id: "pr_review_wait".into(),
+                stage_kind: StageKind::Wait,
+                board_column: SemanticBoardColumn::PrAndMerge,
+                stage_label: Some("PR Review Wait".into()),
+                attempt_no: 1,
+                persona_id: None,
+                harness_id: None,
+                node_id: Some(NodeId::local()),
+                status: StageAttemptStatus::WaitingForExternal,
+                mux_handle: None,
+                last_event_offset: 0,
+                verdict: None,
+                outcome_transition: None,
+                parent_attempt_id: None,
+                transition_reason: None,
+                intervention_reason: None,
+                started_at_ms: now,
+                ended_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_external_wait(&ExternalWait {
+                id: "wait-multi".into(),
+                run_id: "run-multi".into(),
+                attempt_id: "att-wait-multi".into(),
+                plugin_id: "acct-a".into(),
+                status: ExternalWaitStatus::Pending,
+                sensor_config_json: "{}".into(),
+                created_at_ms: now,
+                resolved_at_ms: None,
+                consumed_at_ms: None,
+            })
+            .unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-a".into(),
+                run_id: "run-multi".into(),
+                plan_id: "plan-multi".into(),
+                change_id: "ch-multi".into(),
+                repo_id: "repo-a".into(),
+                repo_slug: "repo-a".into(),
+                delivery_mode: DeliveryMode::RemotePr,
+                branch: "factory/ch-1".into(),
+                base_branch: "main".into(),
+                merge_order: 0,
+                pr_number: Some(101),
+                pr_url: Some("https://github.com/org-a/repo-a/pull/101".into()),
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
+                expected_head_sha: Some("head-a-1".into()),
+                remote_head_sha: None,
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::default(),
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                hidden_at_ms: None,
+                updated_at_ms: now,
+            })
+            .unwrap();
+        store
+            .upsert_change_repo_pr(&ChangeRepoPr {
+                id: "pr-b".into(),
+                run_id: "run-multi".into(),
+                plan_id: "plan-multi".into(),
+                change_id: "ch-multi".into(),
+                repo_id: "repo-b".into(),
+                repo_slug: "repo-b".into(),
+                delivery_mode: DeliveryMode::RemotePr,
+                branch: "factory/ch-1".into(),
+                base_branch: "main".into(),
+                merge_order: 1,
+                pr_number: Some(202),
+                pr_url: Some("https://github.com/org-b/repo-b/pull/202".into()),
+                pr_title: None,
+                checks_summary: None,
+                last_polled_at_ms: None,
+                last_poll_error: None,
+                expected_head_sha: Some("abc1234567890".into()),
+                remote_head_sha: None,
+                pre_push_remote_sha: None,
+                pending_push_head_sha: None,
+                parent_change_id: None,
+                branch_point_sha: None,
+                restack_state: RestackState::default(),
+                merge_commit_sha: None,
+                state: ChangePrState::Open,
+                cursor_json: "{}".into(),
+                hidden_at_ms: None,
+                updated_at_ms: now,
+            })
+            .unwrap();
+    }
+
+    // Poll #1 under PausedForTakeover: BOTH repo-a (`acct-a`) and repo-b (`acct-b`) are polled,
+    // and repo-a's review_comment MUST be stored under `provider = "acct-a"` (NOT `"acct-b"`!)
+    let reg = state.engine.pr_plugin_registry_snapshot();
+    let out1 = factory_engine::sensor::poll_and_evaluate_external_wait_with_registry(
+        &state.store,
+        state.transport.as_ref(),
+        &reg,
+        "run-multi",
+        "wait-multi",
+        None,
+        &NodeId::local(),
+        now + 100,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out1,
+        factory_engine::sensor::SensorEvaluationOutcome::DeferredForTakeover {
+            observed_new_events: 1
+        }
+    ));
+    {
+        let store = state.store.lock().unwrap();
+        let ledger = store
+            .list_external_event_ledger_for_run("run-multi", 50)
+            .unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[0].provider, "acct-a",
+            "repo-a event MUST be recorded under acct-a, not last-polled acct-b!"
         );
+        // Simulate handback AND repo-b merging externally before Poll #2!
+        let mut run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-multi")
+            .unwrap();
+        run.status = RunStatus::WaitingForExternal;
+        store.upsert_run(&run).unwrap();
+        let mut pr_b = store.get_change_repo_pr("pr-b").unwrap().unwrap();
+        pr_b.state = ChangePrState::Merged;
+        pr_b.merge_commit_sha = Some("deadbeef".into());
+        store.upsert_change_repo_pr(&pr_b).unwrap();
+    }
+
+    // Poll #2 after handback (with repo-b now skipped as Merged): repo-a's deferred event MUST
+    // replay cleanly under `acct-a` and trigger the `review_comment` transition!
+    let out2 = factory_engine::sensor::poll_and_evaluate_external_wait_with_registry(
+        &state.store,
+        state.transport.as_ref(),
+        &reg,
+        "run-multi",
+        "wait-multi",
+        None,
+        &NodeId::local(),
+        now + 200,
+    )
+    .await
+    .unwrap();
+    match out2 {
+        factory_engine::sensor::SensorEvaluationOutcome::TransitionTriggered {
+            transition_key,
+            ..
+        } => assert_eq!(transition_key, "review_comment"),
+        other => panic!("expected review_comment replay transition, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&tmp);

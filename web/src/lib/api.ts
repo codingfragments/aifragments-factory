@@ -1253,6 +1253,7 @@ export const factoryApi = {
 			`${base}/api/plugins/${encodeURIComponent(pluginId)}/test`,
 			{
 				method: 'POST',
+				body: JSON.stringify({}),
 				signal
 			}
 		);

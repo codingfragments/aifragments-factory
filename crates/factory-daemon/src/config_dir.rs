@@ -316,10 +316,18 @@ pub fn plugins_dir(config_dir: &Path) -> PathBuf {
 /// - Validates IDs, env variable names (forbidding `LD_PRELOAD`/`DYLD_*`/`NODE_OPTIONS`/etc.),
 ///   and rejects duplicate IDs or multiple `default: true` profiles of the same `PluginKind`.
 pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfileConfig>, String> {
+    use std::io::Read;
     const MAX_PLUGIN_YAML_BYTES: u64 = 64 * 1024;
     let dir = plugins_dir(config_dir);
-    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
-        return Ok(Vec::new());
+    let dir_meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect plugin directory `{}`: {err}",
+                dir.display()
+            ));
+        }
     };
     if dir_meta.file_type().is_symlink() {
         return Err(format!(
@@ -328,7 +336,10 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
         ));
     }
     if !dir_meta.is_dir() {
-        return Ok(Vec::new());
+        return Err(format!(
+            "plugin config path `{}` exists and is not a directory",
+            dir.display()
+        ));
     }
 
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -355,12 +366,6 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
         if !is_yaml {
             continue;
         }
-        if meta.len() > MAX_PLUGIN_YAML_BYTES {
-            return Err(format!(
-                "plugin profile `{}` exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
-                path.display()
-            ));
-        }
         paths.push(path);
     }
     paths.sort();
@@ -371,8 +376,42 @@ pub fn load_config_plugin_profiles(config_dir: &Path) -> Result<Vec<PluginProfil
     let mut default_tracker_id: Option<String> = None;
 
     for path in paths {
-        let raw = fs::read_to_string(&path)
+        // TOCTOU-safe open (`O_NOFOLLOW | O_NONBLOCK`), descriptor-based regular-file verification,
+        // and strict bounded read (`MAX_PLUGIN_YAML_BYTES + 1` bytes) (Phase D6 P1)!
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&path).map_err(|e| {
+            format!(
+                "failed to open plugin profile `{}` without following symlinks: {e}",
+                path.display()
+            )
+        })?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed to fstat plugin profile `{}`: {e}", path.display()))?;
+        if !fd_meta.is_file() {
+            return Err(format!(
+                "refusing non-regular plugin profile `{}`",
+                path.display()
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_PLUGIN_YAML_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("failed to read plugin profile `{}`: {e}", path.display()))?;
+        if (bytes.len() as u64) > MAX_PLUGIN_YAML_BYTES {
+            return Err(format!(
+                "plugin profile `{}` exceeds {MAX_PLUGIN_YAML_BYTES}-byte limit",
+                path.display()
+            ));
+        }
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| format!("plugin profile `{}` is not valid UTF-8", path.display()))?;
         let cfg: PluginProfileConfig = serde_yaml::from_str(&raw)
             .map_err(|e| format!("invalid YAML in plugin profile `{}`: {e}", path.display()))?;
         validate_plugin_profile_config(&cfg)

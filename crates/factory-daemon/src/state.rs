@@ -177,7 +177,7 @@ impl AppState {
         } else {
             discover_configured_pr_plugin()
         };
-        Self::new_with_pr_plugin(
+        Self::new_with_pr_plugin_source(
             store,
             transport,
             mux,
@@ -185,6 +185,7 @@ impl AppState {
             work_root,
             demo_mode,
             default_plugin,
+            PluginProfileSource::EnvVar,
         )
     }
 
@@ -197,6 +198,29 @@ impl AppState {
         demo_mode: bool,
         pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
     ) -> Arc<Self> {
+        Self::new_with_pr_plugin_source(
+            store,
+            transport,
+            mux,
+            harness,
+            work_root,
+            demo_mode,
+            pr_plugin,
+            PluginProfileSource::CliFlag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_pr_plugin_source(
+        store: FactoryStore,
+        transport: Arc<dyn NodeTransport>,
+        mux: Arc<dyn MultiplexerAdapter>,
+        harness: Arc<PiHarnessAdapter>,
+        work_root: PathBuf,
+        demo_mode: bool,
+        pr_plugin: Option<Arc<dyn PrSensorPlugin>>,
+        pr_plugin_source: PluginProfileSource,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
         let mut engine = FactoryEngine::new(
@@ -207,7 +231,7 @@ impl AppState {
             None,
         );
         if let Some(plugin) = pr_plugin {
-            engine = engine.with_pr_plugin(plugin);
+            engine = engine.with_pr_plugin_with_source(plugin, pr_plugin_source);
         }
         let engine = Arc::new(engine);
         let discovered_trackers = if demo_mode {

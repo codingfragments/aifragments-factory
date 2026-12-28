@@ -125,21 +125,21 @@ pub struct PluginHealthTestResponse {
     pub message: String,
 }
 
-/// Forbidden dynamic-linker / shell-injection env var names that a plugin YAML may never set.
+/// Forbidden dynamic-linker / shell-injection env var names and prefixes that a plugin YAML may never set.
 pub const FORBIDDEN_PLUGIN_ENV_KEYS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FORCE_FLAT_NAMESPACE",
     "IFS",
     "BASH_ENV",
     "ENV",
     "ZDOTDIR",
     "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PERL5OPT",
+    "RUBYOPT",
+    "GCONV_PATH",
 ];
+
+pub const FORBIDDEN_PLUGIN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 
 pub fn is_valid_plugin_env_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
@@ -156,7 +156,12 @@ pub fn is_valid_plugin_env_key(key: &str) -> bool {
         return false;
     }
     let upper = key.to_ascii_uppercase();
-    !FORBIDDEN_PLUGIN_ENV_KEYS.contains(&upper.as_str())
+    if FORBIDDEN_PLUGIN_ENV_KEYS.contains(&upper.as_str()) {
+        return false;
+    }
+    !FORBIDDEN_PLUGIN_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
 }
 
 pub fn is_sensitive_env_key(key: &str) -> bool {
@@ -204,8 +209,9 @@ pub fn redact_plugin_env_entries(env: &BTreeMap<String, String>) -> Vec<Redacted
                 PluginEnvValueKind::Literal => {
                     if is_sensitive_env_key(k) {
                         "<redacted>".to_string()
-                    } else if v.len() > 64 {
-                        format!("{}…", &v[..64])
+                    } else if v.chars().count() > 64 {
+                        let prefix: String = v.chars().take(64).collect();
+                        format!("{prefix}…")
                     } else {
                         v.clone()
                     }
@@ -222,8 +228,9 @@ pub fn redact_plugin_env_entries(env: &BTreeMap<String, String>) -> Vec<Redacted
 
 /// Validate a declarative `PluginProfileConfig` loaded from local config YAML.
 pub fn validate_plugin_profile_config(cfg: &PluginProfileConfig) -> Result<(), String> {
-    let id = cfg.id.trim();
-    if id.is_empty()
+    let id = cfg.id.as_str();
+    if id != id.trim()
+        || id.is_empty()
         || id.len() > 64
         || !id
             .bytes()
@@ -231,7 +238,7 @@ pub fn validate_plugin_profile_config(cfg: &PluginProfileConfig) -> Result<(), S
         || id.starts_with('-')
     {
         return Err(format!(
-            "invalid plugin profile id `{}` (expected 1..=64 ASCII alphanumeric/`-`/`_` chars, not starting with `-`)",
+            "invalid plugin profile id `{}` (expected 1..=64 canonical ASCII alphanumeric/`-`/`_` chars with no leading/trailing whitespace and not starting with `-`)",
             cfg.id
         ));
     }
@@ -451,19 +458,50 @@ mod tests {
     }
 
     #[test]
-    fn rejects_forbidden_loader_env_keys() {
-        let cfg = PluginProfileConfig {
-            id: "bad-plugin".into(),
+    fn rejects_forbidden_loader_env_keys_noncanonical_ids_and_truncates_utf8_safely() {
+        // 1. Any DYLD_* or LD_* prefix must be rejected case-insensitively!
+        for forbidden in [
+            "LD_PRELOAD",
+            "ld_debug",
+            "DYLD_SHARED_REGION",
+            "dyld_root_path",
+        ] {
+            let cfg = PluginProfileConfig {
+                id: "bad-plugin".into(),
+                name: None,
+                kind: PluginKind::PrSensor,
+                program: "node".into(),
+                args: vec!["plugin.mjs".into()],
+                enabled: true,
+                match_repos: vec![],
+                env: BTreeMap::from([(forbidden.into(), "/tmp/evil".into())]),
+                timeout_ms: None,
+                default: false,
+            };
+            assert!(
+                validate_plugin_profile_config(&cfg).is_err(),
+                "expected `{forbidden}` to be rejected"
+            );
+        }
+
+        // 2. Whitespace-padded IDs must be rejected so validation/dedup/registration never disagree!
+        let padded = PluginProfileConfig {
+            id: " personal ".into(),
             name: None,
             kind: PluginKind::PrSensor,
             program: "node".into(),
-            args: vec!["plugin.mjs".into()],
+            args: vec![],
             enabled: true,
             match_repos: vec![],
-            env: BTreeMap::from([("LD_PRELOAD".into(), "/tmp/evil.so".into())]),
+            env: BTreeMap::new(),
             timeout_ms: None,
             default: false,
         };
-        assert!(validate_plugin_profile_config(&cfg).is_err());
+        assert!(validate_plugin_profile_config(&padded).is_err());
+
+        // 3. Literal truncation across a multibyte UTF-8 boundary (63 ASCII + 'é' + 'x') must not panic!
+        let tricky = format!("{}éx", "a".repeat(63));
+        let red = redact_plugin_env_entries(&BTreeMap::from([("DISPLAY_LABEL".into(), tricky)]));
+        assert_eq!(red[0].display, format!("{}é…", "a".repeat(63)));
     }
 }

@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use factory_domain::{
-    ChangePrState, ExternalEvent, MergeMode, PrChecksSummary, PrReviewStatus, RequirementPriority,
+    ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrReviewStatus,
+    RequirementPriority, classify_plugin_env_value, is_sensitive_env_key,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -416,25 +417,54 @@ impl JsonRpcStdioPrPlugin {
             }
         };
 
+        // Collect resolved secret values (`!command`, `env:VAR`, or sensitive key names) so we
+        // enforce a strict secret-free response & error boundary (Phase D6 P0)!
+        let secret_values: Vec<String> = resolved_env
+            .iter()
+            .filter_map(|(k, v)| {
+                let raw_spec = self.env_specs.get(k).map(String::as_str).unwrap_or("");
+                let is_secret = matches!(
+                    classify_plugin_env_value(raw_spec),
+                    PluginEnvValueKind::Command | PluginEnvValueKind::EnvPassthrough
+                ) || is_sensitive_env_key(k);
+                if is_secret && v.len() >= 4 {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         if !status.success() {
+            let raw_stderr = String::from_utf8_lossy(&err_buf).trim().to_string();
+            let safe_stderr = if !secret_values.is_empty() {
+                // Never propagate raw stderr from credential-bearing plugin runs!
+                "(stderr redacted for credential-bearing plugin)".to_string()
+            } else {
+                scrub_secrets_from_str(&raw_stderr, &secret_values)
+            };
             return Err(PluginError::ProcessFailed {
                 plugin_id: self.plugin_id.clone(),
                 code: status.code(),
-                stderr: String::from_utf8_lossy(&err_buf).trim().to_string(),
+                stderr: safe_stderr,
             });
         }
 
         let rpc: JsonRpcResponse =
             serde_json::from_slice(&out_buf).map_err(|e| PluginError::Protocol {
                 plugin_id: self.plugin_id.clone(),
-                reason: format!("malformed JSON-RPC response: {e}"),
+                reason: scrub_secrets_from_str(
+                    &format!("malformed JSON-RPC response: {e}"),
+                    &secret_values,
+                ),
             })?;
         if rpc.jsonrpc != "2.0" || rpc.id != Some(req_id) {
             return Err(PluginError::Protocol {
                 plugin_id: self.plugin_id.clone(),
                 reason: format!(
                     "mismatched JSON-RPC envelope (jsonrpc={}, id={:?}, expected={req_id})",
-                    rpc.jsonrpc, rpc.id
+                    scrub_secrets_from_str(&rpc.jsonrpc, &secret_values),
+                    rpc.id
                 ),
             });
         }
@@ -449,17 +479,56 @@ impl JsonRpcStdioPrPlugin {
             return Err(PluginError::RpcError {
                 plugin_id: self.plugin_id.clone(),
                 code: err.code,
-                message: err.message,
+                message: scrub_secrets_from_str(&err.message, &secret_values),
             });
         }
-        let result_val = rpc.result.ok_or_else(|| PluginError::Protocol {
+        let mut result_val = rpc.result.ok_or_else(|| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
             reason: "JSON-RPC response missing both result and error".into(),
         })?;
+        // Scrub any accidentally echoed resolved credentials recursively before deserializing!
+        if !secret_values.is_empty() {
+            scrub_secrets_in_json(&mut result_val, &secret_values);
+        }
         serde_json::from_value(result_val).map_err(|e| PluginError::Protocol {
             plugin_id: self.plugin_id.clone(),
-            reason: format!("failed decoding method `{method}` result: {e}"),
+            reason: scrub_secrets_from_str(
+                &format!("failed decoding method `{method}` result: {e}"),
+                &secret_values,
+            ),
         })
+    }
+}
+
+fn scrub_secrets_from_str(input: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for secret in secrets {
+        if !secret.is_empty() && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED_SECRET]");
+        }
+    }
+    out
+}
+
+fn scrub_secrets_in_json(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = scrub_secrets_from_str(s, secrets);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_secrets_in_json(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_secrets_in_json(val, secrets);
+            }
+        }
+        _ => {}
     }
 }
 
