@@ -377,12 +377,15 @@ enabled: true
     assert_eq!(csrf_bad_ct.status(), StatusCode::BAD_REQUEST);
     assert!(!csrf_counter_file.exists());
 
-    //    - Foreign Origin & malformed Origin with path/host spoofing -> 403, resolver NOT invoked!
+    //    - Foreign Origin & malformed Origin authority/port/non-UTF-8 -> 403, resolver NOT invoked!
     for bad_origin in [
         "https://evil.example",
         "http://127.0.0.1.evil.example",
         "http://127.0.0.1:4170/extra-path",
         "http://user@127.0.0.1:4170",
+        "http://[localhost]",
+        "http://[127.0.0.1]:4170",
+        "http://127.0.0.1:+4170",
     ] {
         let csrf_bad_origin = app
             .clone()
@@ -407,6 +410,24 @@ enabled: true
             "rejected origin `{bad_origin}` must NOT execute `!command` resolver"
         );
     }
+    let csrf_non_utf8_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plugins/github-work/test")
+                .header("content-type", "application/json")
+                .header(
+                    "origin",
+                    axum::http::HeaderValue::from_bytes(b"http://127.0.0.1\xff").unwrap(),
+                )
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_non_utf8_origin.status(), StatusCode::FORBIDDEN);
+    assert!(!csrf_counter_file.exists());
 
     //    - Valid `application/json` + trusted loopback Origin -> 200 OK & SHA-256 fingerprint proves
     //      token reached the child process WITHOUT echoing raw credentials!
@@ -957,6 +978,7 @@ enabled: true
         )
         .await
         .unwrap();
+    assert_eq!(post_state_resp.status(), StatusCode::OK);
     let post_state_text = String::from_utf8(
         axum::body::to_bytes(post_state_resp.into_body(), 4 * 1024 * 1024)
             .await
@@ -989,6 +1011,8 @@ enabled: true
         "SECRET_LEAKY_ERR_8888",
         "printf",
     ] {
+        assert!(!poll_ok_body.contains(secret));
+        assert!(!poll_err_body.contains(secret));
         assert!(!stored_ok_title.contains(secret));
         assert!(!stored_err_msg.contains(secret));
         assert!(

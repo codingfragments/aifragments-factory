@@ -306,7 +306,6 @@ impl PluginEnvResolver {
                 reason: format!("`!command` wait failed for env `{key_owned}`: {e}"),
             })?;
             let _stderr_len = stderr_task.await.unwrap_or(0);
-            proc_guard.disarm();
 
             if !status.success() {
                 // Intentionally omit command text and stderr content so secrets/tokens are never echoed!
@@ -342,6 +341,7 @@ impl PluginEnvResolver {
                     ),
                 });
             }
+            proc_guard.disarm();
             Ok(trimmed)
         };
 
@@ -522,6 +522,43 @@ mod tests {
             assert!(
                 !alive,
                 "descendant process {desc_pid} must be terminated when resolver future is cancelled!"
+            );
+            let _ = std::fs::remove_file(&pid_file);
+        }
+
+        // 5. Non-zero exit AFTER spawning a detached-stdio descendant ALSO kills the process group!
+        #[cfg(unix)]
+        {
+            let pid_file = std::env::temp_dir().join(format!(
+                "factory-env-err-exit-{}.pid",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let err_specs = BTreeMap::from([(
+                "GH_TOKEN".to_string(),
+                format!(
+                    "!sleep 30 >/dev/null 2>&1 </dev/null & echo $! > '{}'; exit 3",
+                    pid_file.display()
+                ),
+            )]);
+            let err_res = PluginEnvResolver::new()
+                .with_cmd_timeout(Duration::from_secs(2))
+                .resolve_all("p-err-exit", &err_specs, false)
+                .await;
+            assert!(err_res.is_err());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let pid_str = std::fs::read_to_string(&pid_file)
+                .expect("descendant PID file must exist after non-zero exit");
+            let desc_pid: libc::pid_t = pid_str
+                .trim()
+                .parse()
+                .expect("descendant PID must parse as integer");
+            let alive = unsafe { libc::kill(desc_pid, 0) } == 0;
+            assert!(
+                !alive,
+                "descendant process {desc_pid} must be terminated on non-zero resolver exit!"
             );
             let _ = std::fs::remove_file(&pid_file);
         }

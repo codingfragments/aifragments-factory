@@ -393,28 +393,33 @@ fn is_trusted_loopback_origin(origin: &str) -> bool {
     if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
         return false;
     }
-    let (host, port_opt) = if let Some(after_lbrack) = rest.strip_prefix('[') {
+    let (host_ok, port_opt) = if let Some(after_lbrack) = rest.strip_prefix('[') {
         let Some((ipv6, tail)) = after_lbrack.split_once(']') else {
             return false;
         };
-        if tail.is_empty() {
-            (ipv6, None)
+        let port_opt = if tail.is_empty() {
+            None
         } else if let Some(port_str) = tail.strip_prefix(':') {
-            (ipv6, Some(port_str))
+            Some(port_str)
         } else {
             return false;
-        }
+        };
+        // Bracketed IPv6 literal strictly accepts `[::1]` only (rejects `[localhost]` / `[127.0.0.1]`)!
+        (ipv6 == "::1", port_opt)
     } else if let Some((h, port_str)) = rest.split_once(':') {
-        (h, Some(port_str))
+        (matches!(h, "127.0.0.1" | "localhost"), Some(port_str))
     } else {
-        (rest, None)
+        (matches!(rest, "127.0.0.1" | "localhost"), None)
     };
+    if !host_ok {
+        return false;
+    }
     if let Some(p) = port_opt
-        && (p.is_empty() || p.parse::<u16>().is_err())
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
     {
         return false;
     }
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    true
 }
 
 async fn post_test_plugin(
