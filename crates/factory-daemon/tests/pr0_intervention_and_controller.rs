@@ -1366,14 +1366,13 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
     assert_eq!(parsed_arch.verdict, ArchCheckVerdict::Pass);
     assert_eq!(parsed_arch.violations.len(), 1);
 
-    let mem_ex = factory_engine::render_canonical_memory_proposals_example("todoapp");
+    let mem_ex = factory_engine::render_canonical_memory_proposals_example("alpha", "todoapp");
     let parsed_mem = factory_engine::parse_memory_proposals(&mem_ex, "run-1", "att-1", 1000)
         .expect("canonical memory-proposals.json must parse cleanly");
     assert_eq!(parsed_mem.len(), 1);
-    assert!(
-        parsed_mem[0].target_path.starts_with("repos/todoapp/"),
-        "canonical repository memory proposal must use promotable repos/<slug>/... prefix: {}",
-        parsed_mem[0].target_path
+    assert_eq!(
+        parsed_mem[0].target_path, "repos/alpha/todoapp/conventions.md",
+        "canonical repository memory proposal must use project-qualified repos/<project_slug>/<repo_slug>/... path"
     );
     // Verify canonical memory example actually promotes through real MemoryRepository validation!
     {
@@ -1385,7 +1384,7 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
         let mem_repo = factory_memory::MemoryRepository::open(&promo_tmp).unwrap();
         let mut accepted = parsed_mem[0].clone();
         accepted.status = MemoryProposalStatus::Accepted;
-        factory_memory::apply_memory_promotion(&mem_repo, &accepted, "todoapp").expect(
+        factory_memory::apply_memory_promotion(&mem_repo, &accepted, "alpha/todoapp").expect(
             "canonical memory-proposals.json example MUST pass real apply_memory_promotion",
         );
         let _ = std::fs::remove_dir_all(&promo_tmp);

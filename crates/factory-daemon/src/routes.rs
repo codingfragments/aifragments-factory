@@ -5029,7 +5029,7 @@ async fn post_accept_memory_proposal(
     // target context so a concurrent settings update can never shift the target root mid-promotion!
     let _sync_read = state.memory_sync_lock.read().await;
 
-    let (proposal, project_memory_root, target_slug, scope_owner_id) = {
+    let (proposal, project_memory_root, target_slug, scope_owner_id, effective_target_path) = {
         let proposal = {
             let store = state
                 .store
@@ -5047,16 +5047,18 @@ async fn post_accept_memory_proposal(
             }
             proposal
         };
-        let (mem_root, slug, owner_id) = state.resolve_memory_target_context(
-            &proposal.run_id,
-            proposal.target_layer,
-            &proposal.scope_id,
-            &proposal.target_path,
-        )?;
-        (proposal, mem_root, slug, owner_id)
+        let (mem_root, slug, owner_id, effective_target_path) = state
+            .resolve_memory_target_context(
+                &proposal.run_id,
+                proposal.target_layer,
+                &proposal.scope_id,
+                &proposal.target_path,
+            )?;
+        (proposal, mem_root, slug, owner_id, effective_target_path)
     };
 
     let mut accepted = proposal.clone();
+    accepted.target_path = effective_target_path.clone();
     accepted.status = MemoryProposalStatus::Accepted;
 
     let updated_doc = if state.demo_mode {
@@ -5088,7 +5090,7 @@ async fn post_accept_memory_proposal(
             &canonical_root,
             proposal.target_layer,
             &target_slug,
-            &proposal.target_path,
+            &effective_target_path,
         );
         let target_lock = state.memory_target_lock(&target_key)?;
         let _target_guard = target_lock.lock().await;

@@ -4003,6 +4003,214 @@ mod tests {
             "durable awareness promotion MUST reject legacy repo path colliding with project namespace"
         );
 
+        // Regression: Single-repo project where `project.slug == repo.slug` (e.g. `aifactory-todoapp`)
+        // accepting a legacy `repos/<slug>/conventions.md` proposal MUST cleanly auto-canonicalize to
+        // `repos/<slug>/<slug>/conventions.md` so both Accept and strict memory scan succeed!
+        let solo_proj_id = "proj-solo-todo".to_string();
+        let solo_repo_id = "repo-solo-todo".to_string();
+        let solo_run_id = "run-solo-todo".to_string();
+        {
+            let store = state2.store.lock().unwrap();
+            let template_req = store.list_requirements().unwrap()[0].clone();
+            let template_run = store.list_runs().unwrap()[0].clone();
+            store
+                .upsert_project(&Project {
+                    id: solo_proj_id.clone(),
+                    slug: "aifactory-todoapp".into(),
+                    name: "Todo App".into(),
+                    workflow_id: "feature-sdlc-v2".into(),
+                    memory_root: mem_root.to_string_lossy().into_owned(),
+                    trust_project_pi: false,
+                    trust_project_workflows: false,
+                    strict_arch_blocking: false,
+                    pr_auto_reply: true,
+                    default_harness_id: None,
+                    pr_plugin_id: None,
+                    created_at_ms: 700,
+                    workflow_param_defaults: Default::default(),
+                })
+                .unwrap();
+            store
+                .upsert_repository(&Repository {
+                    id: solo_repo_id.clone(),
+                    project_id: solo_proj_id.clone(),
+                    slug: "aifactory-todoapp".into(),
+                    git_url: None,
+                    rel_path: None,
+                    local_path: repo_dir.to_string_lossy().into_owned(),
+                    default_branch: "main".into(),
+                    arch_role: "app".into(),
+                    in_repo_memory_paths: vec![],
+                    approval_policy: Default::default(),
+                    delivery_mode: Default::default(),
+                    pr_plugin_id: None,
+                })
+                .unwrap();
+            store
+                .upsert_requirement(&Requirement {
+                    id: "req-solo-todo".into(),
+                    project_id: solo_proj_id.clone(),
+                    slug: "req-solo-todo".into(),
+                    title: "Solo todo".into(),
+                    description: "Solo todo".into(),
+                    target_repo_ids: vec![solo_repo_id.clone()],
+                    ..template_req
+                })
+                .unwrap();
+            store
+                .upsert_run(&Run {
+                    id: solo_run_id.clone(),
+                    requirement_id: "req-solo-todo".into(),
+                    workspace: RequirementWorkspace::new(
+                        tmp.to_string_lossy(),
+                        vec![RepoWorktree {
+                            repo_id: solo_repo_id.clone(),
+                            slug: "aifactory-todoapp".into(),
+                            path: repo_dir.to_string_lossy().into_owned(),
+                            branch: "main".into(),
+                            base_ref: "main".into(),
+                        }],
+                    )
+                    .unwrap(),
+                    ..template_run
+                })
+                .unwrap();
+            store
+                .upsert_memory_proposal(&MemoryProposal {
+                    id: "mp-solo-legacy-path".into(),
+                    run_id: solo_run_id.clone(),
+                    target_layer: MemoryLayer::Repository,
+                    scope_id: "aifactory-todoapp".into(),
+                    target_path: "repos/aifactory-todoapp/conventions.md".into(),
+                    rationale: "single-repo legacy path should auto-qualify".into(),
+                    diff_markdown: "## Conventions\n- Use strict types.".into(),
+                    status: MemoryProposalStatus::Pending,
+                    created_at_ms: 703,
+                })
+                .unwrap();
+        }
+        let app_solo = build_app(state2.clone());
+        let accept_solo = app_solo
+            .oneshot(
+                Request::post("/api/memory/proposals/mp-solo-legacy-path/accept")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            accept_solo.status(),
+            StatusCode::OK,
+            "accepting legacy repos/<slug>/conventions.md on single-repo project MUST auto-qualify and succeed!"
+        );
+        let accept_body = axum::body::to_bytes(accept_solo.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let accepted_resp: MemoryProposalDecisionResponse =
+            serde_json::from_slice(&accept_body).unwrap();
+        let doc = accepted_resp.updated_doc.expect("updated_doc");
+        assert_eq!(
+            doc.rel_path,
+            "repos/aifactory-todoapp/aifactory-todoapp/conventions.md"
+        );
+        assert!(
+            mem_root
+                .join("repos/aifactory-todoapp/aifactory-todoapp/conventions.md")
+                .is_file()
+        );
+        assert!(
+            !mem_root
+                .join("repos/aifactory-todoapp/conventions.md")
+                .exists(),
+            "must NOT write an ambiguous direct file under repos/<project_slug>/"
+        );
+        // Strict memory root scan MUST succeed cleanly on the updated directory!
+        let (projs_after, repos_after) = {
+            let s = state2.store.lock().unwrap();
+            (s.list_projects().unwrap(), s.list_repositories().unwrap())
+        };
+        let hints = AppState::collect_owner_hints_for_root(&projs_after, &repos_after, &mem_root);
+        factory_memory::MemoryRepository::open(&mem_root)
+            .unwrap()
+            .scan_all_with_owners(&hints)
+            .expect("strict memory scan must succeed after single-repo auto-qualified promotion");
+
+        // P1 Regression: A legacy `PendingWrite` awareness event carrying `repos/<slug>/...` on a
+        // same-slug single-repo project MUST recover cleanly, persist its canonicalized `rel_path`
+        // atomically at finalization, AND revert cleanly via `revert_awareness_event`!
+        let legacy_aw_prop = MemoryProposal {
+            id: "mp-solo-legacy-aw".into(),
+            run_id: solo_run_id.clone(),
+            target_layer: MemoryLayer::Repository,
+            scope_id: "aifactory-todoapp".into(),
+            target_path: "repos/aifactory-todoapp/notes.md".into(),
+            rationale: "legacy awareness recovery + revert test".into(),
+            diff_markdown: "## Recovery\n- Verified legacy PendingWrite recovery.".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 705,
+        };
+        let real_mem_repo = factory_memory::MemoryRepository::open(&mem_root).unwrap();
+        let mut canon_for_prep = legacy_aw_prop.clone();
+        canon_for_prep.target_path = "repos/aifactory-todoapp/aifactory-todoapp/notes.md".into();
+        let prepped_for_hash = factory_memory::prepare_awareness_promotion(
+            &real_mem_repo,
+            &canon_for_prep,
+            "aifactory-todoapp/aifactory-todoapp",
+            &solo_repo_id,
+            "op-solo-legacy-pending",
+            MemoryGovernancePolicy::AutoWithAwareness,
+        )
+        .unwrap();
+        let legacy_aw_ev = MemoryAwarenessEvent {
+            id: "aw-solo-legacy-pending".into(),
+            operation_id: "op-solo-legacy-pending".into(),
+            revert_operation_id: None,
+            proposal_id: legacy_aw_prop.id.clone(),
+            run_id: solo_run_id.clone(),
+            change_id: None,
+            persona_id: None,
+            target_layer: MemoryLayer::Repository,
+            scope_id: solo_repo_id.clone(),
+            rel_path: "repos/aifactory-todoapp/notes.md".into(),
+            before_file_sha256: prepped_for_hash.before_file_sha256.clone(),
+            after_file_sha256: None,
+            revert_expected_file_sha256: None,
+            promoted_block_sha256: prepped_for_hash.promoted_block_sha256.clone(),
+            edited_block_sha256: None,
+            commit_sha: None,
+            revert_commit_sha: None,
+            diff_markdown: legacy_aw_prop.diff_markdown.clone(),
+            status: MemoryAwarenessStatus::PendingWrite,
+            created_at_ms: 706,
+            acknowledged_at_ms: None,
+            reverted_at_ms: None,
+        };
+        {
+            let s = state2.store.lock().unwrap();
+            s.upsert_memory_proposal(&legacy_aw_prop).unwrap();
+            s.upsert_memory_awareness_event(&legacy_aw_ev).unwrap();
+        }
+        state2.reconcile_pending_awareness_events().await.unwrap();
+        let recovered_ev = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-solo-legacy-pending")
+            .expect("recovered awareness event");
+        assert_eq!(recovered_ev.status, MemoryAwarenessStatus::Indexed);
+        assert_eq!(
+            recovered_ev.rel_path, "repos/aifactory-todoapp/aifactory-todoapp/notes.md",
+            "recovery finalization MUST persist the canonicalized rel_path"
+        );
+        let reverted_ev = state2
+            .revert_awareness_event_durable("aw-solo-legacy-pending")
+            .await
+            .expect("reconciled legacy awareness event MUST revert cleanly");
+        assert_eq!(reverted_ev.status, MemoryAwarenessStatus::Reverted);
+
         // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
         // (NOT prematurely mark `Failed`), and succeed once Git is available again!
         let prop_retryable = MemoryProposal {

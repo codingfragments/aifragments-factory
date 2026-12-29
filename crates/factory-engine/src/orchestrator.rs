@@ -2926,7 +2926,13 @@ impl FactoryEngine {
         };
 
         if let Some(persona) = first_persona_opt {
-            let prompt = build_v2_stage_prompt(&requirement, &first_stage, None, &run.workspace);
+            let prompt = build_v2_stage_prompt(
+                &project.slug,
+                &requirement,
+                &first_stage,
+                None,
+                &run.workspace,
+            );
             let (finalized_attempt, bundle_hash) = self
                 .launch_stage_attempt(
                     store,
@@ -4376,6 +4382,7 @@ impl FactoryEngine {
             let rec_prompts: Vec<(String, String)> = match operator_note.as_deref() {
                 Some(note_text) => {
                     let base = build_v2_stage_prompt(
+                        &project.slug,
                         &requirement,
                         push_stage,
                         Some("human:resolved_repush"),
@@ -5086,6 +5093,7 @@ impl FactoryEngine {
                 match next_stage.kind {
                     StageKind::Harness => {
                         let base_prompt = build_v2_stage_prompt(
+                            &project.slug,
                             &requirement,
                             next_stage,
                             Some(&format!("human:{chosen_transition}")),
@@ -5331,6 +5339,7 @@ impl FactoryEngine {
                             .await?;
 
                         let fanout_prompts = build_fanout_gate_steering_prompts(
+                            &project.slug,
                             &requirement,
                             &run,
                             &workflow,
@@ -5540,6 +5549,7 @@ impl FactoryEngine {
                         )));
                     }
                     let fanout_prompts = build_fanout_gate_steering_prompts(
+                        &project.slug,
                         &requirement,
                         &run,
                         &workflow,
@@ -8517,6 +8527,7 @@ impl FactoryEngine {
                 find_stage_v2(&wf_v2, &attempt.stage_id, attempt.change_id.is_some())
         {
             build_v2_stage_prompt(
+                &project.slug,
                 &requirement,
                 stage_spec,
                 attempt.transition_reason.as_deref(),
@@ -9217,6 +9228,7 @@ impl FactoryEngine {
                 let rec_prompts: Vec<(String, String)> = match operator_steering {
                     Some((gate_stage, decision, note_text)) => {
                         let base = build_v2_stage_prompt(
+                            &project.slug,
                             requirement,
                             push_stage,
                             Some("local_delivery_mixed_remote"),
@@ -9418,8 +9430,13 @@ impl FactoryEngine {
                     )?;
                 }
 
-                let prompt =
-                    build_v2_stage_prompt(requirement, next_stage, Some(reason), &run.workspace);
+                let prompt = build_v2_stage_prompt(
+                    &project.slug,
+                    requirement,
+                    next_stage,
+                    Some(reason),
+                    &run.workspace,
+                );
                 let (launched, _) = self
                     .launch_stage_attempt(
                         store,
@@ -10497,6 +10514,7 @@ impl FactoryEngine {
 
         let fanout_prompts = match operator_steering {
             Some((gate_stage, decision, note_text)) => build_fanout_gate_steering_prompts(
+                &project.slug,
                 requirement,
                 run,
                 workflow,
@@ -10851,9 +10869,10 @@ impl FactoryEngine {
                                 match (operator_steering, &ctx_opt) {
                                     (
                                         Some((gate_stage, decision, note_text)),
-                                        Some(((_, req), run_rec)),
+                                        Some(((proj, req), run_rec)),
                                     ) => {
                                         let base = build_v2_stage_prompt(
+                                            &proj.slug,
                                             req,
                                             outer_stage,
                                             Some("all_changes_merged"),
@@ -11094,6 +11113,7 @@ impl FactoryEngine {
                 match operator_steering {
                     Some((gate_stage, decision, note_text)) => {
                         let base = build_v2_stage_prompt(
+                            &project.slug,
                             requirement,
                             outer_stage,
                             Some("all_changes_merged"),
@@ -11161,6 +11181,7 @@ impl FactoryEngine {
             .await?;
         let fanout_prompts = match operator_steering {
             Some((gate_stage, decision, note_text)) => build_fanout_gate_steering_prompts(
+                &project.slug,
                 requirement,
                 run,
                 workflow,
@@ -13227,7 +13248,12 @@ impl FactoryEngine {
         if !expected_outputs.is_empty() {
             prompt.push_str("\n## Stuck Stage Expected Artifacts\n");
             prompt.push_str(&expected_outputs.join(", "));
-            append_expected_artifact_schemas(&mut prompt, &expected_outputs, &run.workspace);
+            append_expected_artifact_schemas(
+                &mut prompt,
+                &expected_outputs,
+                &project.slug,
+                &run.workspace,
+            );
         }
         if !artifact_summary.is_empty() {
             prompt.push_str("\n## Existing Artifacts from Stuck Stage\n");
@@ -14800,6 +14826,14 @@ impl FactoryEngine {
             .unwrap_or(0)
             + 1;
 
+        let project_slug: String = with_store(store, |s| {
+            Ok(s.list_projects()?
+                .into_iter()
+                .find(|p| p.id == requirement.project_id)
+                .map(|p| p.slug)
+                .unwrap_or_else(|| "project".into()))
+        })?;
+
         let (persona_id, max_retries, stage_label, board_column, base_prompt) =
             if !is_legacy_v1_yaml(&run.workflow_yaml)
                 && let Ok(wf_v2) = parse_and_validate_workflow_v2(&run.workflow_yaml)
@@ -14820,6 +14854,7 @@ impl FactoryEngine {
                         ))
                     })?;
                 let prompt = build_v2_stage_prompt(
+                    &project_slug,
                     requirement,
                     stage_spec,
                     Some(transition_reason),
@@ -15682,7 +15717,9 @@ fn append_operator_gate_guidance(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_fanout_gate_steering_prompts(
+    project_slug: &str,
     requirement: &Requirement,
     run: &Run,
     workflow: &WorkflowSpecV2,
@@ -15699,6 +15736,7 @@ fn build_fanout_gate_steering_prompts(
         let base =
             if let Ok(st_spec) = find_stage_v2(workflow, &att.stage_id, att.change_id.is_some()) {
                 build_v2_stage_prompt(
+                    project_slug,
                     requirement,
                     st_spec,
                     att.transition_reason.as_deref(),
@@ -15890,13 +15928,14 @@ pub fn render_canonical_arch_check_example(repo_slug: &str) -> String {
 }
 
 /// Render a canonical, parser- and promotion-verified `memory-proposals.json` example matching
-/// `parse_memory_proposals` and `factory-memory` promotion path rules (`repos/<repo_slug>/...`).
-pub fn render_canonical_memory_proposals_example(repo_slug: &str) -> String {
+/// `parse_memory_proposals` and `factory-memory` project-qualified promotion path rules
+/// (`repos/<project_slug>/<repo_slug>/...`).
+pub fn render_canonical_memory_proposals_example(project_slug: &str, repo_slug: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!([
         {
             "target_layer": "repository",
             "scope_id": repo_slug,
-            "target_path": format!("repos/{repo_slug}/conventions.md"),
+            "target_path": format!("repos/{project_slug}/{repo_slug}/conventions.md"),
             "rationale": "Capture durable repo convention learned during this run (or emit `[]` when none).",
             "diff_markdown": "## Notes\n- Keep shared types in canonical module."
         }
@@ -15907,6 +15946,7 @@ pub fn render_canonical_memory_proposals_example(repo_slug: &str) -> String {
 fn append_expected_artifact_schemas(
     out: &mut String,
     outputs: &[String],
+    project_slug: &str,
     workspace: &RequirementWorkspace,
 ) {
     let repo_slugs: Vec<&str> = workspace.repos.iter().map(|r| r.slug.as_str()).collect();
@@ -15993,12 +16033,12 @@ fn append_expected_artifact_schemas(
         .iter()
         .any(|o| o.trim().trim_start_matches("artifacts/") == "memory-proposals.json")
     {
-        let example = render_canonical_memory_proposals_example(sample_repo_slug);
+        let example = render_canonical_memory_proposals_example(project_slug, sample_repo_slug);
         out.push_str(
             "\n\n## Required `memory-proposals.json` Schema (strictly validated by coordinator)\n",
         );
         out.push_str(
-            "Emit `memory-proposals.json` via `factory_emit_artifact(name=\"memory-proposals.json\", content=...)` as a JSON array (`[]` if no durable memory updates). Allowed `target_layer` values: `\"global\" | \"project\" | \"repository\" | \"workflow_type\" | \"persona\"` (never `\"task\"`):\n```json\n",
+            "Emit `memory-proposals.json` via `factory_emit_artifact(name=\"memory-proposals.json\", content=...)` as a JSON array (`[]` if no durable memory updates). Allowed `target_layer` values: `\"global\" | \"project\" | \"repository\" | \"workflow_type\" | \"persona\"` (never `\"task\"`). Always use project-qualified `repos/<project_slug>/<repo_slug>/<file>.md` paths for `repository` proposals:\n```json\n",
         );
         out.push_str(&example);
         out.push_str("\n```");
@@ -16038,6 +16078,7 @@ fn resolve_reingest_transition_repair(
 }
 
 fn build_v2_stage_prompt(
+    project_slug: &str,
     req: &Requirement,
     stage: &WorkflowStageSpecV2,
     reason: Option<&str>,
@@ -16104,7 +16145,7 @@ fn build_v2_stage_prompt(
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        append_expected_artifact_schemas(&mut out, &stage.outputs, workspace);
+        append_expected_artifact_schemas(&mut out, &stage.outputs, project_slug, workspace);
     }
     if !stage.interactive_tools.is_empty() {
         out.push_str("\n\n## Interactive Tools\nEnabled human gate tools: ");
