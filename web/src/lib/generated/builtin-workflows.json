@@ -144,7 +144,8 @@
         "restack_timing": "on_parent_merge",
         "retarget_base": true,
         "push_mode": "force_with_lease_expected_sha",
-        "verify_after_restack": false
+        "verify_after_restack": false,
+        "restack_verifier_persona": "test-verifier"
       },
       "rebase_on_main": {
         "auto_rebase_before_pr": true,
@@ -359,7 +360,7 @@
         "persona": "staff-architect",
         "harness": null,
         "prompt": null,
-        "instructions": "Decompose the work into small, clean, independently reviewable Changes with accurate `depends_on` and `acceptance_criteria`. Emit both a concise narrative `plan.md` and strictly schema-valid `plan.yaml` via `factory_emit_artifact`.",
+        "instructions": "Decompose the work into small, clean, independently reviewable Changes with accurate `depends_on` and `acceptance_criteria`. For greenfield projects or repositories without an existing automated test/smoke command, require Change 1 to wire a canonical reusable verification command (e.g. `pnpm test` or `pnpm smoke`) that subsequent Changes extend instead of creating throwaway `/tmp` scripts. Emit both a concise narrative `plan.md` and strictly schema-valid `plan.yaml` via `factory_emit_artifact`.",
         "max_retries": 4,
         "max_cycles": null,
         "interactive_tools": [],
@@ -489,13 +490,12 @@
             "persona": "careful-implementer",
             "harness": null,
             "prompt": null,
-            "instructions": "Implement strictly the current Change's scope in the isolated worktree following project and repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback` and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and targeted tests in batched commands, saving their output as evidence artifacts: `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint, and test output). Before completing, self-audit the diff against every declared project-scope memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing Changes run one headless browser smoke pass covering the touched flows and record the observed behavior as a textual `smoke-report.md` (with screenshot file paths referenced as plain strings). Emit `evidence-manifest.json` capturing each evidence artifact (path, command, outcome claim) so verification can consume your evidence instead of re-deriving it.",
+            "instructions": "Implement strictly the current Change's scope in the isolated worktree following project and repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback` and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and targeted tests in batched commands, saving their raw command output and HEAD SHA as `check-output.txt`; ONLY when dependency manifests or lockfiles changed (e.g. `package.json`, `pnpm-lock.yaml`, `Cargo.toml`/`Cargo.lock`), also run a fresh-clone dependency install smoke and save `install-log.txt`. Before completing, self-audit the diff against every declared project-scope memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing Changes run one headless browser smoke pass covering the touched flows (extending the repo's reusable smoke script when present) and record observed behavior in a textual `smoke-report.md` (screenshot paths as plain strings). Emit `evidence-manifest.json` capturing HEAD SHA and each emitted evidence artifact (path, command, exit status) so verification can reuse deterministic check logs without re-running them.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
             "checks": [],
             "outputs": [
-              "install-log.txt",
               "check-output.txt",
               "evidence-manifest.json"
             ],
@@ -561,7 +561,7 @@
             "persona": "adversarial-reviewer",
             "harness": null,
             "prompt": null,
-            "instructions": "Consume the implementer's evidence: read `evidence-manifest.json` (task memory `change.evidence`) via `factory_read_artifact` and treat the attached `install-log.txt`, `check-output.txt`, and the optional textual `smoke-report.md` (with its referenced screenshot file paths) as primary evidence — spot-check their claims only where evidence is missing, stale, or suspect, and re-run full install/build/test cycles solely when the evidence does not cover the acceptance criteria. Focus adversarial effort on the full Change diff against project/repo memory rules and acceptance criteria: edge cases, cross-architecture impact, and runtime behavior that static checks cannot prove (independent headless verification for UI-facing acceptance criteria remains in scope). On retry or remediation cycles, read the prior `verification-report.md` via `factory_read_artifact` and emit an updated cumulative `verification-report.md` preserving prior-cycle findings and their resolution status. Do not emit `memory-proposals.json` in this stage.",
+            "instructions": "Read `evidence-manifest.json` (task memory `change.evidence`) via `factory_read_artifact`. Skip re-running deterministic static/build/install commands when `check-output.txt` (and `install-log.txt` if manifests/lockfiles changed) is fresh for the current HEAD SHA and clean; re-run directly only when evidence is missing, stale, or suspect. NEVER rubber-stamp prose runtime claims (`smoke-report.md`): independently verify logic edge cases, declared project/repo memory invariants, data round-trips, cross-architecture boundaries, and UI layout/geometry/touch behavior against the acceptance criteria. On remediation cycles (`attempt_no > 1`), read the prior `verification-report.md` via `factory_read_artifact`, review the delta commit and full modified files of the fix, re-verify every prior open blocker, and re-run build/test checks without re-auditing untouched files from attempt 1. Keep `verification-report.md` concise (verdict, 1-line-per-check table, blockers with exact `file:line` + fix, 1-line advisories; cumulative across cycles). Keep `arch-check.json` minimal: emit `{\"verdict\":\"pass\",\"violations\":[]}` when clean, and on failure include only hard blockers and declared-rule violations with terse one-sentence `summary`/`suggested_fix`. Do not emit `memory-proposals.json` in this stage.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -572,7 +572,6 @@
             ],
             "outputs": [
               "verification-report.md",
-              "test-report.json",
               "arch-check.json"
             ],
             "artifact_inputs": [],
@@ -913,7 +912,7 @@
         "persona": "docs-curator",
         "harness": null,
         "prompt": null,
-        "instructions": "Synthesize merged Change outcomes into `docs-summary.md` and emit high-signal durable `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls only). Never edit repository files outside an open Change PR.",
+        "instructions": "Synthesize merged Change outcomes into `docs-summary.md` and emit high-signal durable `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls, and any reusable verification commands or local tool/browser paths discovered during the run so future stories do not rediscover them). Never edit repository files outside an open Change PR.",
         "max_retries": 2,
         "max_cycles": null,
         "interactive_tools": [],
@@ -1305,7 +1304,8 @@
         "restack_timing": "on_parent_merge",
         "retarget_base": true,
         "push_mode": "force_with_lease_expected_sha",
-        "verify_after_restack": false
+        "verify_after_restack": false,
+        "restack_verifier_persona": "test-verifier"
       },
       "rebase_on_main": {
         "auto_rebase_before_pr": true,
@@ -1485,7 +1485,7 @@
             "persona": "adversarial-reviewer",
             "harness": null,
             "prompt": null,
-            "instructions": "Verify tests, strict cross-architecture boundaries, and refactor safety against project/repo conventions; emit cumulative `verification-report.md` preserving prior-cycle findings.",
+            "instructions": "Verify tests, strict cross-architecture boundaries, and refactor safety against project/repo conventions; emit a concise cumulative `verification-report.md` preserving prior-cycle findings and a minimal `arch-check.json` (`{\"verdict\":\"pass\",\"violations\":[]}` when clean).",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -1496,7 +1496,6 @@
             ],
             "outputs": [
               "verification-report.md",
-              "test-report.json",
               "arch-check.json"
             ],
             "artifact_inputs": [],
@@ -2188,7 +2187,8 @@
         "restack_timing": "on_parent_merge",
         "retarget_base": true,
         "push_mode": "force_with_lease_expected_sha",
-        "verify_after_restack": false
+        "verify_after_restack": false,
+        "restack_verifier_persona": "test-verifier"
       },
       "rebase_on_main": {
         "auto_rebase_before_pr": true,

@@ -121,6 +121,7 @@ delivery:
     restack_timing: on_parent_merge
     retarget_base: true
     push_mode: force_with_lease_expected_sha
+    restack_verifier_persona: test-verifier
   rebase_on_main:
     auto_rebase_before_pr: true
     auto_rebase_on_main_drift: on_merge
@@ -202,8 +203,11 @@ stages:
     max_retries: 4
     instructions: >-
       Decompose the work into small, clean, independently reviewable Changes with accurate `depends_on`
-      and `acceptance_criteria`. Emit both a concise narrative `plan.md` and strictly schema-valid
-      `plan.yaml` via `factory_emit_artifact`.
+      and `acceptance_criteria`. For greenfield projects or repositories without an existing automated
+      test/smoke command, require Change 1 to wire a canonical reusable verification command (e.g.
+      `pnpm test` or `pnpm smoke`) that subsequent Changes extend instead of creating throwaway `/tmp`
+      scripts. Emit both a concise narrative `plan.md` and strictly schema-valid `plan.yaml` via
+      `factory_emit_artifact`.
     memory:
       read:
         - { scope: global, max_bytes: 8192 }
@@ -248,14 +252,16 @@ stages:
           Implement strictly the current Change's scope in the isolated worktree following project and
           repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback`
           and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and
-          targeted tests in batched commands, saving their output as evidence artifacts:
-          `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint,
-          and test output). Before completing, self-audit the diff against every declared project-scope
-          memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing
-          Changes run one headless browser smoke pass covering the touched flows and record the
-          observed behavior as a textual `smoke-report.md` (with screenshot file paths referenced as
-          plain strings). Emit `evidence-manifest.json` capturing each evidence artifact (path,
-          command, outcome claim) so verification can consume your evidence instead of re-deriving it.
+          targeted tests in batched commands, saving their raw command output and HEAD SHA as
+          `check-output.txt`; ONLY when dependency manifests or lockfiles changed (e.g. `package.json`,
+          `pnpm-lock.yaml`, `Cargo.toml`/`Cargo.lock`), also run a fresh-clone dependency install smoke
+          and save `install-log.txt`. Before completing, self-audit the diff against every declared
+          project-scope memory invariant (naming, test-id, and convention rules) and fix violations now;
+          for UI-facing Changes run one headless browser smoke pass covering the touched flows (extending
+          the repo's reusable smoke script when present) and record observed behavior in a textual
+          `smoke-report.md` (screenshot paths as plain strings). Emit `evidence-manifest.json` capturing
+          HEAD SHA and each emitted evidence artifact (path, command, exit status) so verification can
+          reuse deterministic check logs without re-running them.
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
@@ -265,7 +271,7 @@ stages:
             - { scope: task, keys: [initiative.plan_spec, change.review_comments], max_bytes: 12288 }
           write: [task.change.impl_notes, task.change.evidence]
           in_repo_memory_editable: true
-        outputs: [install-log.txt, check-output.txt, evidence-manifest.json]
+        outputs: [check-output.txt, evidence-manifest.json]
         transitions:
           pass: test_review
           plan_broken: $replan
@@ -277,26 +283,28 @@ stages:
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
         instructions: >-
-          Consume the implementer's evidence: read `evidence-manifest.json` (task memory
-          `change.evidence`) via `factory_read_artifact` and treat the attached `install-log.txt`,
-          `check-output.txt`, and the optional textual `smoke-report.md` (with its referenced
-          screenshot file paths) as primary evidence — spot-check their claims
-          only where evidence is missing, stale, or suspect, and re-run full install/build/test
-          cycles solely when the evidence does not cover the acceptance criteria. Focus adversarial
-          effort on the full Change diff against project/repo memory rules and acceptance criteria:
-          edge cases, cross-architecture impact, and runtime behavior that static checks cannot
-          prove (independent headless verification for UI-facing acceptance criteria remains in
-          scope). On retry or remediation cycles, read the prior `verification-report.md` via
-          `factory_read_artifact` and emit an updated cumulative `verification-report.md`
-          preserving prior-cycle findings and their resolution status. Do not emit
-          `memory-proposals.json` in this stage.
+          Read `evidence-manifest.json` (task memory `change.evidence`) via `factory_read_artifact`.
+          Skip re-running deterministic static/build/install commands when `check-output.txt` (and
+          `install-log.txt` if manifests/lockfiles changed) is fresh for the current HEAD SHA and clean;
+          re-run directly only when evidence is missing, stale, or suspect. NEVER rubber-stamp prose
+          runtime claims (`smoke-report.md`): independently verify logic edge cases, declared
+          project/repo memory invariants, data round-trips, cross-architecture boundaries, and UI
+          layout/geometry/touch behavior against the acceptance criteria. On remediation cycles
+          (`attempt_no > 1`), read the prior `verification-report.md` via `factory_read_artifact`,
+          review the delta commit and full modified files of the fix, re-verify every prior open
+          blocker, and re-run build/test checks without re-auditing untouched files from attempt 1.
+          Keep `verification-report.md` concise (verdict, 1-line-per-check table, blockers with exact
+          `file:line` + fix, 1-line advisories; cumulative across cycles). Keep `arch-check.json`
+          minimal: emit `{"verdict":"pass","violations":[]}` when clean, and on failure include only
+          hard blockers and declared-rule violations with terse one-sentence `summary`/`suggested_fix`.
+          Do not emit `memory-proposals.json` in this stage.
         memory:
           read:
             - { scope: project, max_bytes: 12288 }
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
             - { scope: task, keys: [initiative.plan_spec, change.impl_notes, change.evidence], max_bytes: 10240 }
-        outputs: [verification-report.md, test-report.json, arch-check.json]
+        outputs: [verification-report.md, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -394,8 +402,9 @@ stages:
     max_retries: 2
     instructions: >-
       Synthesize merged Change outcomes into `docs-summary.md` and emit high-signal durable
-      `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls only).
-      Never edit repository files outside an open Change PR.
+      `memory-proposals.json` (conventions, architecture invariants, recurring pitfalls, and any
+      reusable verification commands or local tool/browser paths discovered during the run so future
+      stories do not rediscover them). Never edit repository files outside an open Change PR.
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -548,6 +557,8 @@ delivery:
   branch_strategy: stacked
   on_plan_invalidated: auto_replan_v2
   max_plan_revisions: 3
+  stacked:
+    restack_verifier_persona: test-verifier
 stages:
   - id: discover
     label: "Refactor Discovery"
@@ -606,13 +617,14 @@ stages:
         checks: [tests, cross-arch, living-docs]
         instructions: >-
           Verify tests, strict cross-architecture boundaries, and refactor safety against project/repo
-          conventions; emit cumulative `verification-report.md` preserving prior-cycle findings.
+          conventions; emit a concise cumulative `verification-report.md` preserving prior-cycle
+          findings and a minimal `arch-check.json` (`{"verdict":"pass","violations":[]}` when clean).
         memory:
           read:
             - { scope: project, max_bytes: 12288 }
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
-        outputs: [verification-report.md, test-report.json, arch-check.json]
+        outputs: [verification-report.md, arch-check.json]
         transitions:
           pass: pr_signoff
           backtrack_implement: implement
@@ -834,6 +846,7 @@ delivery:
     restack_timing: on_parent_merge
     retarget_base: true
     push_mode: force_with_lease_expected_sha
+    restack_verifier_persona: test-verifier
   rebase_on_main:
     auto_rebase_before_pr: true
     auto_rebase_on_main_drift: on_merge
@@ -2151,6 +2164,12 @@ pub fn referenced_persona_ids(spec: &WorkflowSpecV2) -> std::collections::BTreeS
     if !verifier.is_empty() {
         out.insert(verifier.to_string());
     }
+    if let Some(ref restack_verifier) = spec.delivery.stacked.restack_verifier_persona {
+        let trimmed = restack_verifier.trim();
+        if !trimmed.is_empty() {
+            out.insert(trimmed.to_string());
+        }
+    }
     out
 }
 
@@ -2345,6 +2364,16 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         return Err(EngineError::InvalidWorkflow {
             workflow_id: spec.id.clone(),
             reason: "workflow must contain at least one stage".into(),
+        });
+    }
+
+    if let Some(ref restack_verifier) = spec.delivery.stacked.restack_verifier_persona
+        && restack_verifier.trim().is_empty()
+    {
+        return Err(EngineError::InvalidWorkflow {
+            workflow_id: spec.id.clone(),
+            reason: "delivery.stacked.restack_verifier_persona must not be blank when specified"
+                .into(),
         });
     }
 
@@ -3769,6 +3798,10 @@ stages:
                 .any(|o| o == "evidence-manifest.json"),
             "implement stage must declare evidence-manifest.json as an output"
         );
+        assert!(
+            !implement.outputs.iter().any(|o| o == "install-log.txt"),
+            "install-log.txt is conditional on lockfile/manifest changes and must not be an unconditional expected output"
+        );
         // ...and read by the adversarial verify stage.
         assert!(
             test_review
@@ -3780,6 +3813,19 @@ stages:
                     .any(|r| r.keys.iter().any(|k| k == "change.evidence")))
                 .unwrap_or(false),
             "test_review stage must read change.evidence task memory"
+        );
+        // Unused `test-report.json` must not waste reviewer output tokens.
+        assert!(
+            !test_review.outputs.iter().any(|o| o == "test-report.json"),
+            "test_review must not declare unused test-report.json"
+        );
+        assert!(
+            test_review
+                .outputs
+                .iter()
+                .any(|o| o == "verification-report.md")
+                && test_review.outputs.iter().any(|o| o == "arch-check.json"),
+            "test_review must still declare verification-report.md and arch-check.json"
         );
         // The verify stage must NOT use `artifact_inputs` (conflict-specific pinned-manifest
         // machinery) for evidence hand-off.
@@ -3800,6 +3846,44 @@ stages:
                 .values()
                 .all(|p| !p.values.contains_key("ask_gate_timeout_secs")),
             "no shipped preset may enable the ask-gate timeout"
+        );
+
+        // All 3 stacked built-in workflows route post_restack_verify to `test-verifier` and expose
+        // it in `referenced_persona_ids`.
+        for (name, yaml) in [
+            ("feature-sdlc-v2", FEATURE_SDLC_V2_YAML),
+            ("refactor-stacked-v2", REFACTOR_STACKED_V2_YAML),
+            ("gsd-waves-v2", GSD_WAVES_V2_YAML),
+        ] {
+            let parsed = parse_and_validate_workflow_v2(yaml)
+                .unwrap_or_else(|e| panic!("{name} must parse: {e}"));
+            assert_eq!(
+                parsed.delivery.stacked.restack_verifier_persona.as_deref(),
+                Some("test-verifier"),
+                "{name} must set delivery.stacked.restack_verifier_persona = test-verifier"
+            );
+            assert!(
+                referenced_persona_ids(&parsed).contains("test-verifier"),
+                "{name} referenced_persona_ids must include restack_verifier_persona"
+            );
+        }
+
+        // Blank restack_verifier_persona must be rejected; omitted must default to None.
+        let blank_restack_persona = FEATURE_SDLC_V2_YAML.replace(
+            "restack_verifier_persona: test-verifier",
+            "restack_verifier_persona: \"   \"",
+        );
+        assert!(
+            parse_and_validate_workflow_v2(&blank_restack_persona).is_err(),
+            "blank restack_verifier_persona must fail validation"
+        );
+        let omitted_restack_persona =
+            FEATURE_SDLC_V2_YAML.replace("    restack_verifier_persona: test-verifier\n", "");
+        let parsed_omitted = parse_and_validate_workflow_v2(&omitted_restack_persona)
+            .expect("omitted restack_verifier_persona must remain backward-compatible");
+        assert_eq!(
+            parsed_omitted.delivery.stacked.restack_verifier_persona,
+            None
         );
     }
 
