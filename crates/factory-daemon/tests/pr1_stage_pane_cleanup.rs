@@ -698,3 +698,343 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[derive(Default)]
+struct SessionTrackingMux {
+    killed_blocks: Arc<Mutex<Vec<String>>>,
+    killed_sessions: Arc<Mutex<Vec<String>>>,
+    fail_kill_session: Arc<Mutex<bool>>,
+}
+
+#[async_trait]
+impl MultiplexerAdapter for SessionTrackingMux {
+    fn kind(&self) -> MuxKind {
+        MuxKind::Rex
+    }
+    async fn check_available(&self) -> MuxResult<MuxHealth> {
+        Ok(MuxHealth {
+            kind: MuxKind::Rex,
+            available: true,
+            version: Some("1.0.2".into()),
+            message: None,
+        })
+    }
+    async fn ensure_session(&self, label: &str, _cwd: &str) -> MuxResult<String> {
+        Ok(format!("sess-{label}"))
+    }
+    async fn spawn_block(&self, session_id: &str, spec: SpawnSpec) -> MuxResult<MuxHandle> {
+        Ok(MuxHandle {
+            node_id: NodeId::local(),
+            mux_kind: MuxKind::Rex,
+            session_id: session_id.to_string(),
+            session_label: spec.session_label,
+            window_id: "win-1".into(),
+            block_id: format!("blk-{}", uuid::Uuid::new_v4().simple()),
+        })
+    }
+    async fn block_status(&self, _handle: &MuxHandle) -> MuxResult<BlockStatus> {
+        Ok(BlockStatus::Exited { exit_code: Some(0) })
+    }
+    async fn capture(
+        &self,
+        _handle: &MuxHandle,
+        _format: CaptureFormat,
+        _trim: bool,
+    ) -> MuxResult<String> {
+        Ok("captured terminal output\n".into())
+    }
+    async fn send_input(&self, _handle: &MuxHandle, _text: &str, _submit: bool) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn send_key(&self, _handle: &MuxHandle, _key: &str) -> MuxResult<()> {
+        Ok(())
+    }
+    async fn kill_block(&self, handle: &MuxHandle) -> MuxResult<()> {
+        self.killed_blocks
+            .lock()
+            .unwrap()
+            .push(handle.block_id.clone());
+        Ok(())
+    }
+    async fn kill_session(&self, session_id: &str) -> MuxResult<()> {
+        if *self.fail_kill_session.lock().unwrap() {
+            return Err(factory_mux::MuxError::CommandFailed {
+                command: "rex kill".into(),
+                exit_code: 1,
+                stderr: "transient rex kill error".into(),
+            });
+        }
+        self.killed_sessions
+            .lock()
+            .unwrap()
+            .push(session_id.to_string());
+        Ok(())
+    }
+    async fn focus_client(
+        &self,
+        client_id: Option<&str>,
+        _handle: &MuxHandle,
+    ) -> MuxResult<FocusOutcome> {
+        Ok(FocusOutcome::Focused {
+            client_id: client_id.unwrap_or("c1").into(),
+        })
+    }
+    async fn list_clients(&self) -> MuxResult<Vec<MuxClientInfo>> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_and_retry_guards() {
+    let tmp = std::env::temp_dir().join(format!(
+        "factoryd-rex-session-cleanup-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let repo_dir = tmp.join("repo");
+    let mem_dir = tmp.join("memory");
+    let work_dir = tmp.join("work");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let store = FactoryStore::open_in_memory().unwrap();
+    let mux = Arc::new(SessionTrackingMux::default());
+    let killed_sessions = mux.killed_sessions.clone();
+    let fail_kill_session = mux.fail_kill_session.clone();
+
+    let state = AppState::new(
+        store,
+        Arc::new(LocalTransport::local()),
+        mux,
+        Arc::new(PiHarnessAdapter::new()),
+        work_dir.clone(),
+        false,
+    );
+    state.ensure_live_defaults().unwrap();
+    let app = build_app(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "slug": "sess-proj",
+                        "name": "Session Proj",
+                        "memory_root": mem_dir.to_string_lossy(),
+                        "repositories": [{
+                            "slug": "app",
+                            "local_path": repo_dir.to_string_lossy(),
+                            "default_branch": "main",
+                            "arch_role": "app"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: CreateProjectResponse = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": created.project.id,
+                        "title": "Cleanup session test",
+                        "description": "Verify Rex session teardown when Run completes",
+                        "target_repo_ids": [created.repositories[0].id],
+                        "workflow_id": "default-sdlc-v1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let started: StartRequirementResponse = serde_json::from_slice(
+        &axum::body::to_bytes(start_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let session_id = {
+        let s = state.store.lock().unwrap();
+        let att = s
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        att.mux_handle.unwrap().session_id
+    };
+
+    // 1. Non-terminal Run (`Running`) -> MUST NOT kill enclosing Rex session even after attempt pane exits!
+    {
+        let s = state.store.lock().unwrap();
+        let mut att = s
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        att.status = StageAttemptStatus::Succeeded;
+        att.verdict = Some(StageVerdict::Pass);
+        att.ended_at_ms = Some(1000);
+        s.upsert_stage_attempt(&att).unwrap();
+        s.transition_completed_attempt_terminal(
+            &started.run_id,
+            &att.id,
+            RunStatus::Running,
+            RequirementStatus::Active,
+            None,
+            &[],
+            &[],
+            1001,
+        )
+        .unwrap();
+    }
+    assert!(
+        state
+            .engine
+            .cleanup_completed_stage_pane(&state.store, &started.attempt_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        killed_sessions.lock().unwrap().is_empty(),
+        "non-terminal Running run MUST NOT tear down its Rex session"
+    );
+
+    // 2. Mark Run Completed while a sibling non-terminal Run shares the same requirement_id -> MUST block kill_session!
+    let sibling_run_id = "run-sibling-active".to_string();
+    {
+        let s = state.store.lock().unwrap();
+        let mut run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        let sibling = Run {
+            id: sibling_run_id.clone(),
+            status: RunStatus::Running,
+            ..run.clone()
+        };
+        run.status = RunStatus::Completed;
+        s.upsert_run(&run).unwrap();
+        s.upsert_run(&sibling).unwrap();
+    }
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        killed_sessions.lock().unwrap().is_empty(),
+        "sibling non-terminal Run sharing requirement_id MUST block Rex session teardown"
+    );
+
+    // Mark sibling terminal too, then test `bridge-cursor.json` takeover guard!
+    {
+        let s = state.store.lock().unwrap();
+        let mut sib = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == sibling_run_id)
+            .unwrap();
+        sib.status = RunStatus::Completed;
+        s.upsert_run(&sib).unwrap();
+    }
+    let stage_dir = work_dir.join("stages").join(&started.attempt_id);
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("bridge-cursor.json"),
+        serde_json::json!({
+            "lastSeq": 1,
+            "takeoverActive": true,
+            "seenCmdIds": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        killed_sessions.lock().unwrap().is_empty(),
+        "bridge-cursor takeoverActive=true MUST block Rex session teardown"
+    );
+    let _ = std::fs::remove_file(stage_dir.join("bridge-cursor.json"));
+
+    // 3. Transient `kill_session` failure MUST NOT mark run closed -> allows retry!
+    *fail_kill_session.lock().unwrap() = true;
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !state
+            .store
+            .lock()
+            .unwrap()
+            .is_run_mux_session_closed(&started.run_id)
+            .unwrap(),
+        "transient kill_session error must keep mux_session_closed_at_ms NULL for retry"
+    );
+
+    // 4. Once `kill_session` succeeds, session is killed ONCE and subsequent sweeps are no-ops!
+    *fail_kill_session.lock().unwrap() = false;
+    assert!(
+        state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(killed_sessions.lock().unwrap().as_slice(), &[session_id]);
+    assert!(
+        state
+            .store
+            .lock()
+            .unwrap()
+            .is_run_mux_session_closed(&started.run_id)
+            .unwrap()
+    );
+
+    // Second call is an idempotent no-op!
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(killed_sessions.lock().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

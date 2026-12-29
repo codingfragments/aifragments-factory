@@ -337,6 +337,33 @@ pub async fn reconcile_completed_stage_panes(state: &AppState) -> Result<usize, 
             ),
         }
     }
+
+    // Tear down enclosing Rex sessions for finished (terminal) Runs whose stage panes are all
+    // archived & closed so the idle initial shell tab from `rex new` does not linger forever.
+    let terminal_run_ids = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_terminal_runs_needing_mux_session_cleanup()
+            .map_err(|e| e.to_string())?
+    };
+    for run_id in terminal_run_ids {
+        let Ok(run_lock) = state.run_lock(&run_id) else {
+            continue;
+        };
+        let _guard = run_lock.lock().await;
+        match state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &run_id)
+            .await
+        {
+            Ok(true) => cleaned += 1,
+            Ok(false) => {}
+            Err(err) => warn!("finished-run mux session cleanup skipped for {run_id}: {err}"),
+        }
+    }
     Ok(cleaned)
 }
 

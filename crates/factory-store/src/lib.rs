@@ -222,6 +222,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0020_phase_d6_plugin_bindings.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 21,
+        sql: include_str!("../migrations/0021_run_mux_session_cleanup.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -2938,6 +2943,51 @@ impl FactoryStore {
             .into_iter()
             .filter(|a| id_set.contains(a.id.as_str()))
             .collect())
+    }
+
+    /// True if this terminal Run's enclosing Rex/multiplexer session has already been torn down.
+    pub fn is_run_mux_session_closed(&self, run_id: &str) -> StoreResult<bool> {
+        let closed: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT mux_session_closed_at_ms FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(closed.flatten().is_some())
+    }
+
+    /// Mark a terminal Run's enclosing Rex/multiplexer session as torn down (idempotent).
+    /// Returns `Ok(true)` if the row matched a terminal Run and was updated.
+    pub fn mark_run_mux_session_closed(
+        &self,
+        run_id: &str,
+        closed_at_ms: i64,
+    ) -> StoreResult<bool> {
+        let updated = self.conn.execute(
+            "UPDATE runs
+             SET mux_session_closed_at_ms = COALESCE(mux_session_closed_at_ms, ?1)
+             WHERE id = ?2
+               AND status IN ('completed', 'failed', 'cancelled')",
+            params![closed_at_ms, run_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// List terminal Run IDs whose enclosing Rex/multiplexer session has not yet been torn down.
+    pub fn list_terminal_runs_needing_mux_session_cleanup(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id
+             FROM runs
+             WHERE status IN ('completed', 'failed', 'cancelled')
+               AND mux_session_closed_at_ms IS NULL
+             ORDER BY updated_at_ms ASC, rowid ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
     }
 
     /// Record `process_exited_at_ms` on an attempt after its non-takeover Rex block has been

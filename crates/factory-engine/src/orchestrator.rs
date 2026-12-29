@@ -12982,6 +12982,9 @@ impl FactoryEngine {
                         s.mark_attempt_process_exited_only(&att.id, now_ms)?;
                         Ok(())
                     })?;
+                    let _ = self
+                        .cleanup_finished_run_mux_sessions(store, &att.run_id)
+                        .await;
                     return Ok(true);
                 }
                 _ => return Err(EngineError::Mux(capture_err)),
@@ -13017,7 +13020,219 @@ impl FactoryEngine {
             s.mark_attempt_process_exited_only(&att.id, now_ms)?;
             Ok(())
         })?;
+        // Best-effort immediate session teardown once the final pane of a terminal Run is closed;
+        // transient `kill_session` errors leave `mux_session_closed_at_ms` NULL for watcher retry.
+        let _ = self
+            .cleanup_finished_run_mux_sessions(store, &att.run_id)
+            .await;
         Ok(true)
+    }
+
+    /// Inspect whether a finished (terminal) Run is eligible to tear down its enclosing Rex /
+    /// multiplexer session(s) on this node.
+    ///
+    /// Strict fail-closed invariants:
+    /// - Run must be terminal (`Completed` | `Failed` | `Cancelled`) and not already marked closed.
+    /// - Zero attempts or Changes of the Run may be in `PausedForTakeover` (SQLite OR `bridge-cursor.json`).
+    /// - Every attempt of the Run with a `mux_handle` must already be terminal AND `process_exited`
+    ///   (so every stage's `terminal.ansi` scrollback is archived and its block is closed first).
+    /// - No other non-terminal Run may share `requirement_id`, `session_id`, or `session_label`,
+    ///   and no attempt of another Run referencing the same `session_id`/`session_label` may still
+    ///   be non-exited or in `PausedForTakeover`.
+    async fn check_finished_run_session_cleanup_eligible(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+    ) -> EngineResult<Option<Vec<String>>> {
+        let local_node_id = self.transport.node_id().clone();
+        let pre = with_store(store, |s| {
+            let all_runs = s.list_runs()?;
+            let Some(run) = all_runs.iter().find(|r| r.id == run_id) else {
+                return Ok(None);
+            };
+            let is_terminal = matches!(
+                run.status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            );
+            if !is_terminal || s.is_run_mux_session_closed(run_id)? {
+                return Ok(None);
+            }
+
+            let run_attempts = s.list_stage_attempts(Some(run_id))?;
+            if run_attempts
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+            {
+                return Ok(None);
+            }
+            if s.list_changes(Some(run_id), None)?
+                .iter()
+                .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Ok(None);
+            }
+
+            // Every attempt with a mux handle must have finished pane archival & block exit first.
+            let mut local_sessions: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut has_any_mux_handle = false;
+            let mut has_remote_mux_handle = false;
+            let mut attempt_ids_with_mux: Vec<String> = Vec::new();
+            for att in &run_attempts {
+                let Some(ref handle) = att.mux_handle else {
+                    continue;
+                };
+                has_any_mux_handle = true;
+                attempt_ids_with_mux.push(att.id.clone());
+                let att_terminal = matches!(
+                    att.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                );
+                if !att_terminal || !s.is_attempt_process_exited(&att.id)? {
+                    return Ok(None);
+                }
+                if handle.node_id == local_node_id {
+                    local_sessions
+                        .entry(handle.session_id.clone())
+                        .or_insert_with(|| handle.session_label.clone());
+                } else {
+                    has_remote_mux_handle = true;
+                }
+            }
+
+            if !has_any_mux_handle {
+                // Zero mux handles ever spawned for this terminal Run -> mark closed cleanly.
+                return Ok(Some((Vec::new(), Vec::new())));
+            }
+            if has_remote_mux_handle || local_sessions.is_empty() {
+                return Ok(None);
+            }
+
+            // Shared-session safety: NEVER kill a Rex session while another non-terminal Run shares
+            // the same Requirement (and thus session label `<project>-<req>`) or while any other Run
+            // has an active / un-exited / takeover attempt referencing the same session_id or label!
+            let non_terminal_other_runs: std::collections::BTreeSet<String> = all_runs
+                .iter()
+                .filter(|other| {
+                    other.id != run_id
+                        && !matches!(
+                            other.status,
+                            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                        )
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            if all_runs.iter().any(|other| {
+                other.id != run_id
+                    && other.requirement_id == run.requirement_id
+                    && non_terminal_other_runs.contains(&other.id)
+            }) {
+                return Ok(None);
+            }
+
+            let session_ids_set: std::collections::BTreeSet<&str> =
+                local_sessions.keys().map(String::as_str).collect();
+            let session_labels_set: std::collections::BTreeSet<&str> = local_sessions
+                .values()
+                .map(String::as_str)
+                .filter(|lbl| !lbl.is_empty())
+                .collect();
+
+            let all_attempts = s.list_stage_attempts(None)?;
+            for other_att in &all_attempts {
+                if other_att.run_id == run_id {
+                    continue;
+                }
+                let Some(ref other_h) = other_att.mux_handle else {
+                    continue;
+                };
+                if other_h.node_id != local_node_id {
+                    continue;
+                }
+                let matches_session = session_ids_set.contains(other_h.session_id.as_str())
+                    || (!other_h.session_label.is_empty()
+                        && session_labels_set.contains(other_h.session_label.as_str()));
+                if !matches_session {
+                    continue;
+                }
+                let other_run_active = non_terminal_other_runs.contains(&other_att.run_id);
+                let other_att_takeover = other_att.status == StageAttemptStatus::PausedForTakeover;
+                let other_att_live = !s.is_attempt_process_exited(&other_att.id)?;
+                if other_run_active || other_att_takeover || other_att_live {
+                    return Ok(None);
+                }
+            }
+
+            let session_ids: Vec<String> = local_sessions.into_keys().collect();
+            Ok(Some((session_ids, attempt_ids_with_mux)))
+        })?;
+
+        let Some((session_ids, attempt_ids_with_mux)) = pre else {
+            return Ok(None);
+        };
+        for att_id in &attempt_ids_with_mux {
+            if self
+                .assert_bridge_cursor_not_takeover(store, att_id)
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(session_ids))
+    }
+
+    /// Tear down the enclosing Rex/multiplexer session(s) for a terminal Run once all of its stage
+    /// panes have archived `terminal.ansi` and exited — removing the idle default shell tab left
+    /// behind by `rex new`. Returns `Ok(true)` if at least one session was killed (or confirmed
+    /// absent) and the Run was marked closed.
+    pub async fn cleanup_finished_run_mux_sessions(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+    ) -> EngineResult<bool> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(session_ids) = self
+            .check_finished_run_session_cleanup_eligible(store, run_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        if session_ids.is_empty() {
+            with_store(store, |s| {
+                s.mark_run_mux_session_closed(run_id, now_ms)?;
+                Ok(())
+            })?;
+            return Ok(false);
+        }
+
+        // Revalidate eligibility immediately before calling `kill_session` so a concurrent
+        // resubmission or takeover arriving between cursor checks and teardown is never clobbered!
+        let Some(revalidated_ids) = self
+            .check_finished_run_session_cleanup_eligible(store, run_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let mut all_killed = true;
+        for session_id in &revalidated_ids {
+            if self.mux.kill_session(session_id).await.is_err() {
+                all_killed = false;
+            }
+        }
+        if !all_killed {
+            return Ok(false);
+        }
+
+        with_store(store, |s| {
+            s.mark_run_mux_session_closed(run_id, now_ms)?;
+            Ok(())
+        })?;
+        Ok(!revalidated_ids.is_empty())
     }
 
     async fn teardown_stuck_attempt_pane_safe(
