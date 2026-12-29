@@ -8,7 +8,7 @@ use factory_store::{EventLifecycleTransition, StoreError};
 use factory_transport::{StageWatchEvent, read_complete_lf_lines};
 use serde::Deserialize;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::state::{AppState, is_terminal_attempt_status, validate_safe_id};
 
@@ -42,6 +42,7 @@ pub async fn run_startup_reconciliation(state: &AppState) {
         let _ = state.update_local_node_health(health);
     }
     let _ = reconcile_undelivered_gates(state).await;
+    let _ = timeout_expired_ask_gates(state).await;
     for attempt_id in list_active_attempt_ids(state) {
         if let Err(err) = reconcile_stage_dir(state, &attempt_id, true).await {
             debug!("startup reconcile error for {attempt_id}: {err}");
@@ -107,6 +108,7 @@ pub fn spawn_stage_watcher(state: Arc<AppState>) -> Option<JoinHandle<()>> {
                 }
                 StageWatchEvent::ReconcileTick => {
                     let _ = reconcile_undelivered_gates(&state).await;
+                    let _ = timeout_expired_ask_gates(&state).await;
                     for attempt_id in list_active_attempt_ids(&state) {
                         if let Err(err) = reconcile_stage_dir(&state, &attempt_id, true).await {
                             debug!("periodic reconcile error for {attempt_id}: {err}");
@@ -1175,6 +1177,163 @@ pub async fn reconcile_undelivered_gates(state: &AppState) -> Result<usize, Stri
     }
 
     Ok(repaired)
+}
+
+/// Auto-resolve expired pending `ask` gates when the Run's resolved workflow params set
+/// `ask_gate_timeout_secs > 0` (workflow-level default `0` = disabled; projects may set a default
+/// via `workflow_param_defaults_json`, and Run-start params override both). The synthetic response
+/// follows the canonical UI ask-answer shape (`{answers: {qid: {selected, custom}}}`) so the
+/// worker's pending `factory_ask` tool call unblocks with an explicit proceed-on-defaults
+/// instruction. Human-agency invariant: attempts in `PausedForTakeover` are NEVER auto-resolved.
+pub async fn timeout_expired_ask_gates(state: &AppState) -> Result<usize, String> {
+    if state.demo_mode {
+        return Ok(0);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let pending_asks: Vec<GateRecord> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_gates(false)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|g| g.gate_type == GateType::Ask && g.status == GateStatus::Pending)
+            .collect()
+    };
+    if pending_asks.is_empty() {
+        return Ok(0);
+    }
+
+    // Human Takeover freezes auto-advance: never auto-resolve gates on a paused attempt.
+    let paused_attempt_ids: BTreeSet<String> = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_string())?;
+        store
+            .list_stage_attempts(None)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|a| a.status == StageAttemptStatus::PausedForTakeover)
+            .map(|a| a.id)
+            .collect()
+    };
+
+    let mut timed_out = 0usize;
+    for gate in pending_asks {
+        if paused_attempt_ids.contains(&gate.attempt_id) {
+            continue;
+        }
+        let timeout_secs = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            store
+                .list_runs()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.id == gate.run_id)
+                .and_then(|r| {
+                    r.workflow_params
+                        .get("ask_gate_timeout_secs")
+                        .and_then(|v| match v {
+                            WorkflowParamValue::Int(secs) if *secs > 0 => Some(*secs),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(0)
+        };
+        if timeout_secs == 0 {
+            continue;
+        }
+        let deadline_ms = gate
+            .created_at_ms
+            .saturating_add(timeout_secs.saturating_mul(1000));
+        if now_ms < deadline_ms {
+            continue;
+        }
+
+        let GatePayload::Ask { questions } = &gate.request else {
+            continue;
+        };
+        let mut answers = serde_json::Map::new();
+        for question in questions {
+            answers.insert(
+                question.id.clone(),
+                serde_json::json!({
+                    "selected": [],
+                    "custom": format!(
+                        "TIMEOUT: no operator answer within {timeout_secs}s. Proceed with the recommended defaults and record the assumption explicitly in decisions.md."
+                    ),
+                }),
+            );
+        }
+        let response = serde_json::json!({
+            "answers": answers,
+            "timeout": true,
+            "timeout_secs": timeout_secs,
+        });
+
+        let transitioned = {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            store
+                .resolve_gate_returning_transitioned(&gate.id, &response, now_ms)
+                .map_err(|e| e.to_string())?
+        };
+        if !transitioned {
+            continue;
+        }
+        // Deliver the response to the worker exactly like a human answer does (best-effort write;
+        // reconcile_undelivered_gates repairs any interrupted delivery on later passes).
+        if let Ok(res_path) = state.gate_response_path(&gate.attempt_id, &gate.id) {
+            match serde_json::to_vec_pretty(&response) {
+                Ok(bytes) => {
+                    if let Err(err) = state.transport.write_file_atomic(&res_path, &bytes).await {
+                        warn!(
+                            "ask-gate timeout: failed to write response file for {}: {err}",
+                            gate.id
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "ask-gate timeout: failed to serialize response for {}: {err}",
+                        gate.id
+                    );
+                }
+            }
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| "store mutex poisoned".to_string())?;
+            if let Err(err) = store.mark_gate_delivered(&gate.id, now_ms) {
+                warn!(
+                    "ask-gate timeout: failed to mark {} delivered: {err}",
+                    gate.id
+                );
+            }
+        }
+        timed_out += 1;
+        info!(
+            "ask gate {} timed out after {timeout_secs}s; auto-resolved with proceed-on-defaults",
+            gate.id
+        );
+        state.broadcast(DaemonSseEvent::GateResolved {
+            run_id: gate.run_id.clone(),
+            gate_id: gate.id.clone(),
+        });
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "ask_gate_timeout".into(),
+            ts_ms: now_ms,
+        });
+    }
+    Ok(timed_out)
 }
 
 /// Reconcile `events.jsonl`, `gates/*.req.json`, and (when `check_mux_liveness`) `mux.block_status()`
