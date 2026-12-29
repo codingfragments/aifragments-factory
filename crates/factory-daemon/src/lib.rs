@@ -4135,6 +4135,82 @@ mod tests {
             .scan_all_with_owners(&hints)
             .expect("strict memory scan must succeed after single-repo auto-qualified promotion");
 
+        // P1 Regression: A legacy `PendingWrite` awareness event carrying `repos/<slug>/...` on a
+        // same-slug single-repo project MUST recover cleanly, persist its canonicalized `rel_path`
+        // atomically at finalization, AND revert cleanly via `revert_awareness_event`!
+        let legacy_aw_prop = MemoryProposal {
+            id: "mp-solo-legacy-aw".into(),
+            run_id: solo_run_id.clone(),
+            target_layer: MemoryLayer::Repository,
+            scope_id: "aifactory-todoapp".into(),
+            target_path: "repos/aifactory-todoapp/notes.md".into(),
+            rationale: "legacy awareness recovery + revert test".into(),
+            diff_markdown: "## Recovery\n- Verified legacy PendingWrite recovery.".into(),
+            status: MemoryProposalStatus::Pending,
+            created_at_ms: 705,
+        };
+        let real_mem_repo = factory_memory::MemoryRepository::open(&mem_root).unwrap();
+        let mut canon_for_prep = legacy_aw_prop.clone();
+        canon_for_prep.target_path = "repos/aifactory-todoapp/aifactory-todoapp/notes.md".into();
+        let prepped_for_hash = factory_memory::prepare_awareness_promotion(
+            &real_mem_repo,
+            &canon_for_prep,
+            "aifactory-todoapp/aifactory-todoapp",
+            &solo_repo_id,
+            "op-solo-legacy-pending",
+            MemoryGovernancePolicy::AutoWithAwareness,
+        )
+        .unwrap();
+        let legacy_aw_ev = MemoryAwarenessEvent {
+            id: "aw-solo-legacy-pending".into(),
+            operation_id: "op-solo-legacy-pending".into(),
+            revert_operation_id: None,
+            proposal_id: legacy_aw_prop.id.clone(),
+            run_id: solo_run_id.clone(),
+            change_id: None,
+            persona_id: None,
+            target_layer: MemoryLayer::Repository,
+            scope_id: solo_repo_id.clone(),
+            rel_path: "repos/aifactory-todoapp/notes.md".into(),
+            before_file_sha256: prepped_for_hash.before_file_sha256.clone(),
+            after_file_sha256: None,
+            revert_expected_file_sha256: None,
+            promoted_block_sha256: prepped_for_hash.promoted_block_sha256.clone(),
+            edited_block_sha256: None,
+            commit_sha: None,
+            revert_commit_sha: None,
+            diff_markdown: legacy_aw_prop.diff_markdown.clone(),
+            status: MemoryAwarenessStatus::PendingWrite,
+            created_at_ms: 706,
+            acknowledged_at_ms: None,
+            reverted_at_ms: None,
+        };
+        {
+            let s = state2.store.lock().unwrap();
+            s.upsert_memory_proposal(&legacy_aw_prop).unwrap();
+            s.upsert_memory_awareness_event(&legacy_aw_ev).unwrap();
+        }
+        state2.reconcile_pending_awareness_events().await.unwrap();
+        let recovered_ev = state2
+            .store
+            .lock()
+            .unwrap()
+            .list_memory_awareness_events()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "aw-solo-legacy-pending")
+            .expect("recovered awareness event");
+        assert_eq!(recovered_ev.status, MemoryAwarenessStatus::Indexed);
+        assert_eq!(
+            recovered_ev.rel_path, "repos/aifactory-todoapp/aifactory-todoapp/notes.md",
+            "recovery finalization MUST persist the canonicalized rel_path"
+        );
+        let reverted_ev = state2
+            .revert_awareness_event_durable("aw-solo-legacy-pending")
+            .await
+            .expect("reconciled legacy awareness event MUST revert cleanly");
+        assert_eq!(reverted_ev.status, MemoryAwarenessStatus::Reverted);
+
         // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
         // (NOT prematurely mark `Failed`), and succeed once Git is available again!
         let prop_retryable = MemoryProposal {

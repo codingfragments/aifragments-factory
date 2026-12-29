@@ -1012,6 +1012,9 @@ impl AppState {
         if ev.status == MemoryAwarenessStatus::Reverted {
             return Ok(ev);
         }
+        // Keep reloaded event's `rel_path` aligned with the canonicalized effective path so a
+        // pre-existing legacy journal row can always revert cleanly against `target_slug` (P1)!
+        ev.rel_path = effective_rel_path.clone();
 
         if ev.status != MemoryAwarenessStatus::Reverting || ev.revert_operation_id.is_none() {
             let rev_op_id = ev

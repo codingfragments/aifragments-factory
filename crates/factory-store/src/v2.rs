@@ -1041,9 +1041,15 @@ impl FactoryStore {
             };
             tx.execute(
                 "UPDATE memory_awareness_events
-                 SET status = ?1, commit_sha = ?2, after_file_sha256 = ?3
-                 WHERE id = ?4",
-                params![indexed_s, commit_sha, after_file_sha256, event_id],
+                 SET status = ?1, commit_sha = ?2, after_file_sha256 = ?3, rel_path = ?4
+                 WHERE id = ?5",
+                params![
+                    indexed_s,
+                    commit_sha,
+                    after_file_sha256,
+                    doc.rel_path,
+                    event_id
+                ],
             )?;
             tx.execute(
                 "UPDATE memory_proposals SET status = ?1 WHERE id = ?2",
