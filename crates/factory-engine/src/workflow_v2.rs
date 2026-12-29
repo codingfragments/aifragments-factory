@@ -46,6 +46,15 @@ parameters:
     label: Auto-push PR (skip Pre-PR Sign-Off gate)
     description: When true, skips the human pr_signoff gate after test_review passes.
     default: false
+  ask_gate_timeout_secs:
+    type: int
+    label: Ask-Gate Timeout (seconds, 0 = off)
+    description: >-
+      When greater than 0, interactive `ask` gates auto-resolve after this many seconds without an
+      operator answer, telling the stage persona no answer arrived and to proceed with its
+      recommended defaults while recording the assumption in `decisions.md`. 0 disables the timeout
+      (default). Recommended value when enabled: 86400 (24 hours).
+    default: 0
   skip_plan_signoff:
     type: bool
     label: Skip Plan Sign-Off gate
@@ -128,6 +137,7 @@ task_memory:
     - { key: plan_spec, file: plan.yaml }
   change:
     - { key: impl_notes, file: impl-notes.md }
+    - { key: evidence, file: evidence-manifest.json }
     - { key: review_comments, file: review-comments.json }
     - { key: conflict_summary, file: conflict-summary.md }
 stages:
@@ -171,7 +181,9 @@ stages:
     instructions: >-
       Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`,
       `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is
-      already crystal clear. Emit `decisions.md` capturing locked decisions and non-goals.
+      already crystal clear. Batch every clarifying question into ONE `factory_ask` call per stage
+      (a single interactive round-trip); only re-engage interactively when a genuinely new fork
+      emerges from the operator's answers. Emit `decisions.md` capturing locked decisions and non-goals.
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -236,7 +248,14 @@ stages:
           Implement strictly the current Change's scope in the isolated worktree following project and
           repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback`
           and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and
-          targeted tests in batched commands before completing.
+          targeted tests in batched commands, saving their output as evidence artifacts:
+          `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint,
+          and test output). Before completing, self-audit the diff against every declared project-scope
+          memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing
+          Changes run one headless browser smoke pass covering the touched flows and screenshot key
+          states so verification can trust runtime behavior without re-deriving it. Emit
+          `evidence-manifest.json` capturing each evidence artifact (path, command, outcome claim)
+          so verification can consume your evidence instead of re-deriving it.
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
@@ -246,6 +265,7 @@ stages:
             - { scope: task, keys: [initiative.plan_spec, change.review_comments], max_bytes: 12288 }
           write: [task.change.impl_notes]
           in_repo_memory_editable: true
+        outputs: [install-log.txt, check-output.txt, evidence-manifest.json]
         transitions:
           pass: test_review
           plan_broken: $replan
@@ -257,17 +277,24 @@ stages:
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
         instructions: >-
-          Verify builds, linters, and test suites directly, then perform an adversarial review of the
-          full Change diff against project/repo memory rules and acceptance criteria. On retry or
-          remediation cycles, read the prior `verification-report.md` via `factory_read_artifact` and
-          emit an updated cumulative `verification-report.md` preserving prior-cycle findings and their
-          resolution status. Do not emit `memory-proposals.json` in this stage.
+          Consume the implementer's evidence: read `evidence-manifest.json` (task memory
+          `change.evidence`) via `factory_read_artifact` and treat the attached `install-log.txt`,
+          `check-output.txt`, and screenshot artifacts as primary evidence — spot-check their claims
+          only where evidence is missing, stale, or suspect, and re-run full install/build/test
+          cycles solely when the evidence does not cover the acceptance criteria. Focus adversarial
+          effort on the full Change diff against project/repo memory rules and acceptance criteria:
+          edge cases, cross-architecture impact, and runtime behavior that static checks cannot
+          prove (independent headless verification for UI-facing acceptance criteria remains in
+          scope). On retry or remediation cycles, read the prior `verification-report.md` via
+          `factory_read_artifact` and emit an updated cumulative `verification-report.md`
+          preserving prior-cycle findings and their resolution status. Do not emit
+          `memory-proposals.json` in this stage.
         memory:
           read:
             - { scope: project, max_bytes: 12288 }
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
-            - { scope: task, keys: [initiative.plan_spec, change.impl_notes], max_bytes: 10240 }
+            - { scope: task, keys: [initiative.plan_spec, change.impl_notes, change.evidence], max_bytes: 10240 }
         outputs: [verification-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
