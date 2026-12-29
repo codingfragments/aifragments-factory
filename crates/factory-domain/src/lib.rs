@@ -719,6 +719,9 @@ mod tests {
         PluginHealthTestResponse::export_all_to(&out_dir).expect("export PluginHealthTestResponse");
         RemoteRepoCandidate::export_all_to(&out_dir).expect("export RemoteRepoCandidate");
         PluginReposListResponse::export_all_to(&out_dir).expect("export PluginReposListResponse");
+        UpsertMemoryDocRequest::export_all_to(&out_dir).expect("export UpsertMemoryDocRequest");
+        MemoryDocActionResponse::export_all_to(&out_dir).expect("export MemoryDocActionResponse");
+        DeleteMemoryDocResponse::export_all_to(&out_dir).expect("export DeleteMemoryDocResponse");
 
         let mut stems = vec![
             "ArchCheckReport",
@@ -818,7 +821,9 @@ mod tests {
             "MemoryAwarenessEvent",
             "MemoryAwarenessStatus",
             "MemoryDefaultsConfig",
+            "DeleteMemoryDocResponse",
             "MemoryDoc",
+            "MemoryDocActionResponse",
             "MemoryGovernancePolicy",
             "MemoryLayer",
             "MemoryProposal",
@@ -856,6 +861,7 @@ mod tests {
             "PluginStatus",
             "RedactedPluginEnvEntry",
             "RemoteRepoCandidate",
+            "UpsertMemoryDocRequest",
             "UpsertPluginProfileRequest",
             "PrSetEntry",
             "PrState",

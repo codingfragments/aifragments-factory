@@ -4211,6 +4211,528 @@ mod tests {
             .expect("reconciled legacy awareness event MUST revert cleanly");
         assert_eq!(reverted_ev.status, MemoryAwarenessStatus::Reverted);
 
+        // Manual Factory Memory Note CRUD (`POST /api/memory/docs` + `DELETE /api/memory/docs/{id}`):
+        // 1. Create a Project Memory note via shorthand filename (`invariants.md`) -> auto-qualified & FTS5 searchable!
+        let create_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Project,
+                            scope_id: "aifactory-todoapp".into(),
+                            rel_path: "invariants.md".into(),
+                            content: "# Todoapp API & Testability Invariants\n\n- Every API response MUST include X-Todo-Protocol: v2.\n".into(),
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_note_resp.status(), StatusCode::OK);
+        let created_note: MemoryDocActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(create_note_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            created_note.doc.rel_path,
+            "projects/aifactory-todoapp/invariants.md"
+        );
+        assert_eq!(created_note.doc.scope_id, solo_proj_id);
+        assert!(
+            mem_root
+                .join("projects/aifactory-todoapp/invariants.md")
+                .is_file()
+        );
+
+        // 2. Duplicate create with `overwrite: false` returns 409 Conflict!
+        let dup_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "invariants.md".into(),
+                            content: "# Duplicate".into(),
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_note_resp.status(), StatusCode::CONFLICT);
+
+        // 3. Edit by `doc_id` with `overwrite: true` updates disk + FTS5 immediately (searchable via /api/memory/search)!
+        let edit_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: Some(created_note.doc.id.clone()),
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "projects/aifactory-todoapp/invariants.md".into(),
+                            content:
+                                "# Todoapp Invariants\n\n- CanaryToken9911 MUST appear in header.\n"
+                                    .into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit_note_resp.status(), StatusCode::OK);
+        let search_resp = build_app(state2.clone())
+            .oneshot(
+                Request::get("/api/memory/search?q=CanaryToken9911")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_res: MemorySearchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            search_res
+                .results
+                .iter()
+                .any(|d| d.id == created_note.doc.id),
+            "edited manual memory note must be immediately searchable in FTS5"
+        );
+
+        // 4. Rejects path traversal, cross-layer prefix, hidden/scanner-reserved names, NUL bytes & >256 KiB!
+        for (bad_rel, bad_body) in [
+            ("../evil.md", "# Bad"),
+            ("global/wrong-layer.md", "# Wrong layer prefix"),
+            (".draft.tmp.md", "# Scanner-ignored temp file"),
+            (".hidden/note.md", "# Hidden dir"),
+            ("nul.md", "# Has \0 nul"),
+        ] {
+            let bad_resp = build_app(state2.clone())
+                .oneshot(
+                    Request::post("/api/memory/docs")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&UpsertMemoryDocRequest {
+                                doc_id: None,
+                                layer: MemoryLayer::Project,
+                                scope_id: solo_proj_id.clone(),
+                                rel_path: bad_rel.into(),
+                                content: bad_body.into(),
+                                project_id: None,
+                                overwrite: true,
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BadRequest for `{bad_rel}`"
+            );
+        }
+
+        // 4b. P1 256 KiB size boundary (exact 256 KiB with trailing `\n` OK; 256 KiB without `\n` -> 256 KiB+1 rejected!)
+        let exact_256k_with_nl = format!("{}\n", "a".repeat(256 * 1024 - 1));
+        assert_eq!(exact_256k_with_nl.len(), 256 * 1024);
+        let ok_256k = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "boundary-256k.md".into(),
+                            content: exact_256k_with_nl,
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_256k.status(), StatusCode::OK);
+        let boundary_doc: MemoryDocActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(ok_256k.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let over_by_nl = "a".repeat(256 * 1024); // becomes 256 KiB + 1 after newline normalization!
+        let fail_256k_nl = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "over-nl.md".into(),
+                            content: over_by_nl,
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_256k_nl.status(), StatusCode::BAD_REQUEST);
+        let _ = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/memory/docs/{}", boundary_doc.doc.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 5. Strict `scan_all_with_owners` produces the EXACT same canonical `MemoryDoc.id`!
+        let scanned_after_manual = factory_memory::MemoryRepository::open(&mem_root)
+            .unwrap()
+            .scan_all_with_owners(&hints)
+            .unwrap();
+        assert!(
+            scanned_after_manual
+                .iter()
+                .any(|d| d.id == created_note.doc.id && d.rel_path == created_note.doc.rel_path),
+            "manual doc ID must match strict disk scan 1-for-1"
+        );
+
+        // 5b. P0 #1 & #2 Multi-Root Safety: two roots (`default` + `custom`) BOTH containing `global/shared-notes.md`!
+        let custom_mem_root = tmp.join("custom-mem-root");
+        std::fs::create_dir_all(&custom_mem_root).unwrap();
+        {
+            let s = state2.store.lock().unwrap();
+            s.upsert_project(&Project {
+                id: "proj-custom-root".into(),
+                slug: "custom-root-proj".into(),
+                name: "Custom Root Proj".into(),
+                workflow_id: "feature-sdlc-v2".into(),
+                memory_root: custom_mem_root.to_string_lossy().into_owned(),
+                trust_project_pi: false,
+                trust_project_workflows: false,
+                strict_arch_blocking: false,
+                pr_auto_reply: true,
+                default_harness_id: None,
+                pr_plugin_id: None,
+                created_at_ms: 720,
+                workflow_param_defaults: Default::default(),
+            })
+            .unwrap();
+        }
+        let default_global_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Global,
+                            scope_id: "global".into(),
+                            rel_path: "shared-notes.md".into(),
+                            content: "# Default Root Content\n".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_global_resp.status(), StatusCode::OK);
+        let default_global: MemoryDocActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(default_global_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let custom_global_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: None,
+                            layer: MemoryLayer::Global,
+                            scope_id: "global".into(),
+                            rel_path: "shared-notes.md".into(),
+                            content: "# Custom Root Original\n".into(),
+                            project_id: Some("proj-custom-root".into()),
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_global_resp.status(), StatusCode::OK);
+        let custom_global: MemoryDocActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(custom_global_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(default_global.doc.id, custom_global.doc.id);
+
+        // Edit `custom_global.doc.id` WITHOUT passing `project_id` -> MUST edit ONLY `custom_mem_root`!
+        let edit_custom_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: Some(custom_global.doc.id.clone()),
+                            layer: MemoryLayer::Global,
+                            scope_id: "global".into(),
+                            rel_path: "global/shared-notes.md".into(),
+                            content: "# Custom Root Edited\n".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit_custom_resp.status(), StatusCode::OK);
+        assert!(
+            std::fs::read_to_string(custom_mem_root.join("global/shared-notes.md"))
+                .unwrap()
+                .contains("Custom Root Edited")
+        );
+        let default_global_disk = state2.work_root.join("memory/global/shared-notes.md");
+        assert!(
+            std::fs::read_to_string(&default_global_disk)
+                .unwrap()
+                .contains("Default Root Content"),
+            "P0 #2: editing custom-root doc MUST NEVER overwrite default-root doc!"
+        );
+
+        // Make `custom_mem_root` unavailable -> DELETE custom doc ID MUST fail closed with 409 Conflict!
+        let moved_custom = tmp.join("custom-mem-root-unavailable");
+        std::fs::rename(&custom_mem_root, &moved_custom).unwrap();
+        let del_missing_root = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/memory/docs/{}", custom_global.doc.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            del_missing_root.status(),
+            StatusCode::CONFLICT,
+            "P0 #1: DELETE when original canonical root is unavailable MUST fail closed with 409!"
+        );
+        assert!(
+            default_global_disk.is_file(),
+            "P0 #1: default-root file MUST NEVER be deleted when custom root is unavailable!"
+        );
+        assert!(
+            state2
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .iter()
+                .any(|d| d.id == custom_global.doc.id),
+            "P0 #1: SQLite row MUST remain intact when DELETE fails closed"
+        );
+
+        // 5c. P1 #2 Legacy repository doc (`repos/legacy-svc/conventions.md`) edited via `doc_id` succeeds in place!
+        let legacy_repo_id = "repo-legacy-edit".to_string();
+        {
+            let s = state2.store.lock().unwrap();
+            s.upsert_repository(&Repository {
+                id: legacy_repo_id.clone(),
+                project_id: solo_proj_id.clone(),
+                slug: "legacy-svc".into(),
+                git_url: None,
+                rel_path: None,
+                local_path: repo_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                arch_role: "service".into(),
+                in_repo_memory_paths: vec![],
+                approval_policy: Default::default(),
+                delivery_mode: Default::default(),
+                pr_plugin_id: None,
+            })
+            .unwrap();
+        }
+        let legacy_disk_path = mem_root.join("repos/legacy-svc/conventions.md");
+        std::fs::create_dir_all(legacy_disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_disk_path, "# Legacy Original\n").unwrap();
+        let mem_repo_open = factory_memory::MemoryRepository::open(&mem_root).unwrap();
+        let legacy_doc_id = crate::state::canonical_memory_doc_id(
+            mem_repo_open.root(),
+            &legacy_repo_id,
+            MemoryLayer::Repository,
+            "repos/legacy-svc/conventions.md",
+        );
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_doc(&MemoryDoc {
+                id: legacy_doc_id.clone(),
+                layer: MemoryLayer::Repository,
+                source_kind: MemorySourceKind::FactoryRepo,
+                scope_id: legacy_repo_id.clone(),
+                rel_path: "repos/legacy-svc/conventions.md".into(),
+                title: "Legacy Original".into(),
+                body: "# Legacy Original\n".into(),
+                content_sha256: "orig".into(),
+                updated_at_ms: 725,
+            })
+            .unwrap();
+        let edit_legacy_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: Some(legacy_doc_id.clone()),
+                            layer: MemoryLayer::Repository,
+                            scope_id: legacy_repo_id.clone(),
+                            rel_path: "repos/legacy-svc/conventions.md".into(),
+                            content: "# Legacy Updated In Place\n".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit_legacy_resp.status(), StatusCode::OK);
+        assert!(
+            std::fs::read_to_string(&legacy_disk_path)
+                .unwrap()
+                .contains("Legacy Updated In Place")
+        );
+
+        // 5d. P1 Blank `doc_id` (`Some("   ")`) fails closed with 400 BadRequest (never falls through to default root!)
+        let blank_doc_id_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: Some("   ".into()),
+                            layer: MemoryLayer::Global,
+                            scope_id: "global".into(),
+                            rel_path: "global/shared-notes.md".into(),
+                            content: "# Should be rejected\n".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_doc_id_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. DELETE /api/memory/docs/{id} removes both the file on disk and the SQLite/FTS5 row!
+        let del_resp = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/memory/docs/{}", created_note.doc.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(
+            !mem_root
+                .join("projects/aifactory-todoapp/invariants.md")
+                .exists()
+        );
+        assert!(
+            !state2
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .iter()
+                .any(|d| d.id == created_note.doc.id)
+        );
+
+        // 7. Refuses deleting read-only `in_repo` docs with 400 BadRequest!
+        let ro_doc = MemoryDoc {
+            id: "mem-in-repo-ro-1".into(),
+            layer: MemoryLayer::Repository,
+            source_kind: MemorySourceKind::InRepo,
+            scope_id: solo_repo_id.clone(),
+            rel_path: "AGENTS.md".into(),
+            title: "AGENTS".into(),
+            body: "# Agents".into(),
+            content_sha256: "abc".into(),
+            updated_at_ms: 710,
+        };
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_doc(&ro_doc)
+            .unwrap();
+        let del_ro = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/memory/docs/mem-in-repo-ro-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ro.status(), StatusCode::BAD_REQUEST);
+
         // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
         // (NOT prematurely mark `Failed`), and succeed once Git is available again!
         let prop_retryable = MemoryProposal {

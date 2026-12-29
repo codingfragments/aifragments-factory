@@ -6,6 +6,7 @@
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
+	import MemoryDocModal from '$lib/components/MemoryDocModal.svelte';
 	import PluginProfileModal from '$lib/components/PluginProfileModal.svelte';
 	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
 	import StructuredDataPopupModal from '$lib/components/StructuredDataPopupModal.svelte';
@@ -54,9 +55,39 @@
 		type HubTab,
 		type PersonaFormDraft
 	} from '$lib/hub';
+	import { isMemoryDocEditable, type DurableMemoryLayer } from '$lib/memory-docs';
 	import { missionStore } from '$lib/store.svelte';
 
 	let newProjectTrigger = $state(0);
+	let memoryDocModalOpen = $state(false);
+	let editingMemoryDoc = $state<MemoryDoc | null>(null);
+	let confirmingDeleteMemoryDocId = $state<string | null>(null);
+	let deletingMemoryDocId = $state<string | null>(null);
+
+	function openCreateMemoryDoc() {
+		editingMemoryDoc = null;
+		memoryDocModalOpen = true;
+	}
+
+	function openEditMemoryDoc(doc: MemoryDoc) {
+		editingMemoryDoc = doc;
+		memoryDocModalOpen = true;
+	}
+
+	async function handleDeleteMemoryDoc(docId: string) {
+		if (deletingMemoryDocId) return;
+		deletingMemoryDocId = docId;
+		try {
+			const res = await missionStore.deleteMemoryDoc(docId);
+			if (res.ok) {
+				confirmingDeleteMemoryDocId = null;
+				memoryResults = null;
+				submittedMemoryQuery = '';
+			}
+		} finally {
+			deletingMemoryDocId = null;
+		}
+	}
 	let nodeTestModalOpen = $state(false);
 	let nodeTestModalNodeId = $state<string | null>(null);
 
@@ -296,6 +327,10 @@
 			memoryResultsSnapshotGen = -1;
 			memoryResultsDocsRev = '';
 			memorySearchSeq += 1;
+			memoryDocModalOpen = false;
+			editingMemoryDoc = null;
+			confirmingDeleteMemoryDocId = null;
+			deletingMemoryDocId = null;
 		}
 	});
 
@@ -764,6 +799,15 @@
 				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text transition disabled:opacity-50 cursor-pointer"
 			>
 				+ New Persona
+			</button>
+		{:else if activeTab === 'memory' && !missionStore.staticMode}
+			<button
+				type="button"
+				disabled={!missionStore.connected}
+				onclick={openCreateMemoryDoc}
+				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text transition disabled:opacity-50 cursor-pointer"
+			>
+				+ New Memory Note
 			</button>
 		{/if}
 	</div>
@@ -1805,6 +1849,42 @@
 											<span class="rounded border border-ctp-sky/45 bg-ctp-sky/12 px-1.5 py-0.5 font-mono text-[9px] uppercase text-ctp-sky">
 												in-repo ro
 											</span>
+										{:else if !missionStore.staticMode && isMemoryDocEditable(doc)}
+											<button
+												type="button"
+												disabled={!missionStore.connected || deletingMemoryDocId === doc.id}
+												onclick={() => openEditMemoryDoc(doc)}
+												class="rounded border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-2 py-0.5 font-mono text-[10px] text-ctp-subtext1 hover:text-ctp-text cursor-pointer disabled:opacity-45"
+											>
+												Edit
+											</button>
+											{#if confirmingDeleteMemoryDocId === doc.id}
+												<button
+													type="button"
+													disabled={deletingMemoryDocId === doc.id}
+													onclick={() => void handleDeleteMemoryDoc(doc.id)}
+													class="rounded border border-ctp-red/60 bg-ctp-red/20 hover:bg-ctp-red/30 px-2 py-0.5 font-mono text-[10px] font-semibold text-ctp-status-red cursor-pointer disabled:opacity-45"
+												>
+													{deletingMemoryDocId === doc.id ? 'Deleting…' : 'Confirm'}
+												</button>
+												<button
+													type="button"
+													disabled={deletingMemoryDocId === doc.id}
+													onclick={() => (confirmingDeleteMemoryDocId = null)}
+													class="rounded border border-ctp-surface1 px-1.5 py-0.5 font-mono text-[10px] text-ctp-overlay1 hover:text-ctp-text cursor-pointer"
+												>
+													Cancel
+												</button>
+											{:else}
+												<button
+													type="button"
+													disabled={!missionStore.connected || Boolean(deletingMemoryDocId)}
+													onclick={() => (confirmingDeleteMemoryDocId = doc.id)}
+													class="rounded border border-ctp-red/40 bg-ctp-red/10 hover:bg-ctp-red/20 px-2 py-0.5 font-mono text-[10px] text-ctp-status-red cursor-pointer disabled:opacity-45"
+												>
+													Delete
+												</button>
+											{/if}
 										{/if}
 									</div>
 								</div>
@@ -1824,6 +1904,19 @@
 					</div>
 				{/if}
 			</div>
+
+			<MemoryDocModal
+				open={memoryDocModalOpen}
+				editing={editingMemoryDoc}
+				defaultLayer={activeMemoryLayer !== 'all' && activeMemoryLayer !== 'task'
+					? (activeMemoryLayer as DurableMemoryLayer)
+					: 'project'}
+				onClose={() => (memoryDocModalOpen = false)}
+				onSaved={() => {
+					memoryResults = null;
+					submittedMemoryQuery = '';
+				}}
+			/>
 		</div>
 
 	<!-- PILLAR 5: WORKER NODES & VENDOR-NEUTRAL PLUGINS -->

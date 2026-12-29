@@ -12,7 +12,7 @@ pub use awareness::{
     prepare_awareness_promotion, prepare_awareness_revert, start_marker,
 };
 pub use error::{MemoryError, MemoryResult};
-pub use promotion::apply_memory_promotion;
+pub use promotion::{apply_memory_promotion, delete_memory_doc_direct, write_memory_doc_direct};
 pub use repo::{
     MAX_MEMORY_FILE_BYTES, MemoryRepository, RETIRED_MEMORY_SCOPE_MARKER, RepoOwnerHint,
     canonical_memory_doc_id, scan_in_repo_memory_paths,

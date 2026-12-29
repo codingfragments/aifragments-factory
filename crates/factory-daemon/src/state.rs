@@ -859,6 +859,292 @@ impl AppState {
         Ok((mem_root, slug, owner_id, effective_target_path))
     }
 
+    /// Resolve `(memory_root, target_slug, scope_owner_id, canonical_rel_path)` for manual
+    /// Factory Memory note creation/editing (`POST /api/memory/docs`), auto-prefixing shorthand
+    /// filenames like `invariants.md` into the canonical layer/scope namespace while strictly
+    /// rejecting cross-layer prefix mismatches and unknown projects/repos.
+    pub fn resolve_manual_memory_doc_target(
+        &self,
+        req: &UpsertMemoryDocRequest,
+    ) -> ApiResult<(String, String, String, String)> {
+        if !req.layer.is_durable() {
+            return Err(ApiError::BadRequest(
+                "Ephemeral Task memory cannot be created or edited as a durable Factory Memory note"
+                    .into(),
+            ));
+        }
+
+        // P0 #2 & P1 #2: When `doc_id` is supplied (even if blank — fail closed!), resolve the
+        // EXACT indexed `MemoryDoc` and its hash-matched canonical `memory_root` + `target_slug`!
+        if let Some(raw_doc_id) = req.doc_id.as_deref() {
+            let raw_doc_id = raw_doc_id.trim();
+            validate_safe_id(raw_doc_id, "doc_id")?;
+            if !req.overwrite {
+                return Err(ApiError::BadRequest(
+                    "editing an existing memory note by doc_id requires overwrite=true".into(),
+                ));
+            }
+            let existing = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store
+                    .list_memory_docs()?
+                    .into_iter()
+                    .find(|d| d.id == raw_doc_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("memory_doc `{raw_doc_id}`")))?
+            };
+            let norm_req_rel = req.rel_path.trim().replace('\\', "/");
+            let norm_existing_rel = existing.rel_path.replace('\\', "/");
+            if existing.layer != req.layer
+                || existing.scope_id != req.scope_id.trim()
+                || norm_existing_rel != norm_req_rel
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "edit request (layer={:?}, scope={}, rel_path={}) does not match indexed memory_doc `{raw_doc_id}`",
+                    req.layer,
+                    req.scope_id.trim(),
+                    norm_req_rel
+                )));
+            }
+            let (mem_root, target_slug) = self.resolve_existing_memory_doc_location(&existing)?;
+            return Ok((mem_root, target_slug, existing.scope_id, norm_existing_rel));
+        }
+
+        let raw_rel = req.rel_path.trim().replace('\\', "/");
+        if raw_rel.is_empty() || raw_rel.starts_with('/') {
+            return Err(ApiError::BadRequest(
+                "rel_path must be a non-empty relative path (e.g. `invariants.md`)".into(),
+            ));
+        }
+        let (projects, repos) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            (store.list_projects()?, store.list_repositories()?)
+        };
+
+        let explicit_project = match req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => Some(
+                projects
+                    .iter()
+                    .find(|p| p.id == pid || p.slug == pid)
+                    .ok_or_else(|| ApiError::BadRequest(format!("unknown project_id `{pid}`")))?,
+            ),
+            None => None,
+        };
+        let default_mem_root = explicit_project
+            .map(|p| p.memory_root.clone())
+            .unwrap_or_else(|| self.work_root.join("memory").to_string_lossy().into_owned());
+
+        let scope = req.scope_id.trim();
+        let (mem_root, target_slug, scope_owner_id, expected_prefix) = match req.layer {
+            MemoryLayer::Global => {
+                if scope != "global" {
+                    return Err(ApiError::BadRequest(
+                        "global memory notes must use scope_id `global`".into(),
+                    ));
+                }
+                (
+                    default_mem_root,
+                    "global".to_string(),
+                    "global".to_string(),
+                    "global/".to_string(),
+                )
+            }
+            MemoryLayer::Project => {
+                let proj = projects
+                    .iter()
+                    .find(|p| p.id == scope || p.slug == scope)
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(format!("unknown project scope `{scope}`"))
+                    })?;
+                (
+                    proj.memory_root.clone(),
+                    proj.slug.clone(),
+                    proj.id.clone(),
+                    format!("projects/{}/", proj.slug),
+                )
+            }
+            MemoryLayer::Repository => {
+                let matched_repos: Vec<&Repository> = repos
+                    .iter()
+                    .filter(|r| {
+                        let scope_ok = r.id == scope || r.slug == scope;
+                        let proj_ok = explicit_project.is_none_or(|p| r.project_id == p.id);
+                        scope_ok && proj_ok
+                    })
+                    .collect();
+                if matched_repos.is_empty() {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown repository scope `{scope}`"
+                    )));
+                }
+                if matched_repos.len() > 1 {
+                    return Err(ApiError::BadRequest(format!(
+                        "repository slug `{scope}` matches multiple projects — pass repository ID or project_id"
+                    )));
+                }
+                let repo = matched_repos[0];
+                let proj = projects
+                    .iter()
+                    .find(|p| p.id == repo.project_id)
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "owning project `{}` for repository `{}` not found",
+                            repo.project_id, repo.id
+                        ))
+                    })?;
+                let qualified_slug = format!("{}/{}", proj.slug, repo.slug);
+                (
+                    proj.memory_root.clone(),
+                    qualified_slug.clone(),
+                    repo.id.clone(),
+                    format!("repos/{qualified_slug}/"),
+                )
+            }
+            MemoryLayer::WorkflowType => {
+                validate_safe_id(scope, "scope_id")?;
+                (
+                    default_mem_root,
+                    scope.to_string(),
+                    scope.to_string(),
+                    format!("workflows/{scope}/"),
+                )
+            }
+            MemoryLayer::Persona => {
+                validate_safe_id(scope, "scope_id")?;
+                (
+                    default_mem_root,
+                    scope.to_string(),
+                    scope.to_string(),
+                    format!("personas/{scope}/"),
+                )
+            }
+            MemoryLayer::Task => unreachable!(),
+        };
+
+        const KNOWN_LAYER_PREFIXES: &[&str] =
+            &["global/", "projects/", "repos/", "workflows/", "personas/"];
+        let canonical_rel_path = if raw_rel.starts_with(&expected_prefix) {
+            raw_rel
+        } else if KNOWN_LAYER_PREFIXES.iter().any(|p| raw_rel.starts_with(p)) {
+            return Err(ApiError::BadRequest(format!(
+                "rel_path `{raw_rel}` does not match expected prefix `{expected_prefix}` for layer `{:?}`",
+                req.layer
+            )));
+        } else {
+            format!("{expected_prefix}{raw_rel}")
+        };
+
+        Ok((mem_root, target_slug, scope_owner_id, canonical_rel_path))
+    }
+
+    /// Resolve the exact `(memory_root, target_slug)` on disk for an existing indexed
+    /// `MemorySourceKind::FactoryRepo` document so `DELETE /api/memory/docs/{id}` targets the
+    /// exact root whose canonical hash produced `doc.id`.
+    pub fn resolve_existing_memory_doc_location(
+        &self,
+        doc: &MemoryDoc,
+    ) -> ApiResult<(String, String)> {
+        if doc.source_kind != MemorySourceKind::FactoryRepo {
+            return Err(ApiError::BadRequest(
+                "only Factory Memory repo documents can be deleted (in-repo docs are read-only)"
+                    .into(),
+            ));
+        }
+        if !doc.layer.is_durable() {
+            return Err(ApiError::BadRequest(
+                "ephemeral Task memory documents cannot be deleted via this endpoint".into(),
+            ));
+        }
+
+        let (projects, repos) = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+            (store.list_projects()?, store.list_repositories()?)
+        };
+
+        let target_slug = match doc.layer {
+            MemoryLayer::Global => "global".to_string(),
+            MemoryLayer::Project => {
+                let proj = projects
+                    .iter()
+                    .find(|p| p.id == doc.scope_id || p.slug == doc.scope_id)
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!("project scope `{}`", doc.scope_id))
+                    })?;
+                proj.slug.clone()
+            }
+            MemoryLayer::Repository => {
+                let repo = repos
+                    .iter()
+                    .find(|r| r.id == doc.scope_id || r.slug == doc.scope_id)
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!("repository scope `{}`", doc.scope_id))
+                    })?;
+                let norm = doc.rel_path.replace('\\', "/");
+                if let Some(proj) = projects.iter().find(|p| p.id == repo.project_id) {
+                    let qualified_prefix = format!("repos/{}/{}/", proj.slug, repo.slug);
+                    if norm.starts_with(&qualified_prefix) {
+                        format!("{}/{}", proj.slug, repo.slug)
+                    } else {
+                        repo.slug.clone()
+                    }
+                } else {
+                    repo.slug.clone()
+                }
+            }
+            MemoryLayer::WorkflowType | MemoryLayer::Persona => doc.scope_id.clone(),
+            MemoryLayer::Task => unreachable!(),
+        };
+
+        // Collect all candidate roots (`default work_root/memory` + every project's `memory_root`)
+        // and select the exact canonical root matching `doc.id`.
+        let mut candidate_roots: Vec<String> = Vec::new();
+        let default_root = self.work_root.join("memory").to_string_lossy().into_owned();
+        candidate_roots.push(default_root.clone());
+        for p in &projects {
+            if !candidate_roots.iter().any(|r| r == &p.memory_root) {
+                candidate_roots.push(p.memory_root.clone());
+            }
+        }
+        for root_str in &candidate_roots {
+            // Strictly probe ALREADY-EXISTING non-symlink directories (never call
+            // `MemoryRepository::open`, which creates missing directories via `create_dir_all`!).
+            let Ok(meta) = std::fs::symlink_metadata(root_str) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_root) = std::fs::canonicalize(root_str) else {
+                continue;
+            };
+            let expected_id =
+                canonical_memory_doc_id(&canon_root, &doc.scope_id, doc.layer, &doc.rel_path);
+            if expected_id == doc.id {
+                return Ok((root_str.clone(), target_slug));
+            }
+        }
+
+        // P0 #1: NEVER fall back to another memory root when no canonical root matches `doc.id`
+        // (prevents deleting or overwriting an unrelated same-path document in another root!).
+        Err(ApiError::Conflict(format!(
+            "cannot locate canonical memory root matching indexed memory_doc `{}` (`{}`); refusing to modify another memory root",
+            doc.id, doc.rel_path
+        )))
+    }
+
     /// Execute a full durable `auto_with_awareness` promotion:
     /// 1. Hold `memory_sync_lock.read()` + canonical `memory_target_lock`.
     /// 2. Prepare & persist `PendingWrite` journal row BEFORE touching disk.
