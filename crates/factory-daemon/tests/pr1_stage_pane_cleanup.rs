@@ -1114,7 +1114,17 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
             .engine
             .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
             .await
-            .unwrap()
+            .unwrap(),
+        "schema-invalid JSON cursor MUST block teardown"
+    );
+    std::fs::write(stage_dir.join("bridge-cursor.json"), "{\"inboxOffset\": 0").unwrap();
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap(),
+        "syntactically malformed truncated JSON cursor MUST block teardown"
     );
     // Restore valid `takeoverActive: false` cursor -> now eligible!
     std::fs::write(stage_dir.join("bridge-cursor.json"), valid_cursor(false)).unwrap();
@@ -1246,6 +1256,178 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
     assert!(
         killed_sessions.lock().unwrap().contains(&abort_session_id),
         "P1 #3: aborted run enclosing Rex session MUST be killed!"
+    );
+
+    // 6. P0 #1 Zero-Handle Fast Path + Ambiguous Sibling: a terminal Run with ZERO mux handles
+    //    MUST NOT be marked `mux_session_closed_at_ms` while a same-requirement sibling has an
+    //    unresolved ambiguous handle-less spawn!
+    let zero_handle_run_id = "run-zero-handle-target".to_string();
+    let ambig_sib_run_id = "run-ambig-sibling".to_string();
+    let ambig_sib_att_id = "att-ambig-sibling-spawn".to_string();
+    {
+        let s = state.store.lock().unwrap();
+        let base_run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started2.run_id)
+            .unwrap();
+        let base_att = s
+            .list_stage_attempts(Some(&started2.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started2.attempt_id)
+            .unwrap();
+        let zero_run = Run {
+            id: zero_handle_run_id.clone(),
+            status: RunStatus::Cancelled,
+            ..base_run.clone()
+        };
+        let mut ambig_sib = Run {
+            id: ambig_sib_run_id.clone(),
+            status: RunStatus::Running,
+            ..base_run
+        };
+        s.upsert_run(&zero_run).unwrap();
+        s.upsert_run(&ambig_sib).unwrap();
+        let mut sib_att = StageAttempt {
+            id: ambig_sib_att_id.clone(),
+            run_id: ambig_sib_run_id.clone(),
+            attempt_no: 1,
+            status: StageAttemptStatus::Queued,
+            mux_handle: None,
+            ended_at_ms: None,
+            ..base_att
+        };
+        s.upsert_stage_attempt(&sib_att).unwrap();
+        let adm = s
+            .try_admit_harness_attempt_atomic(
+                &ambig_sib_run_id,
+                &ambig_sib_att_id,
+                "local",
+                None,
+                None,
+                None,
+                None,
+                false,
+                &[],
+                2100,
+            )
+            .unwrap();
+        assert_eq!(adm, factory_store::HarnessAdmissionOutcome::Admitted);
+        let mk = s
+            .mark_harness_spawn_started_atomic(&ambig_sib_run_id, &ambig_sib_att_id, 2101)
+            .unwrap();
+        assert_eq!(mk, factory_store::SpawnStartOutcome::Marked);
+        sib_att.status = StageAttemptStatus::Aborted;
+        sib_att.ended_at_ms = Some(2102);
+        s.upsert_stage_attempt(&sib_att).unwrap();
+        ambig_sib.status = RunStatus::Cancelled;
+        s.upsert_run(&ambig_sib).unwrap();
+    }
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &zero_handle_run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !state
+            .store
+            .lock()
+            .unwrap()
+            .is_run_mux_session_closed(&zero_handle_run_id)
+            .unwrap(),
+        "P0 #1: zero-handle terminal Run MUST NOT be marked closed while same-requirement sibling has ambiguous spawn!"
+    );
+
+    // 7. P1 Recovered Historical `NeedsIntervention` Attempt: unexpected exit -> retry -> Completed
+    //    Run MUST reconcile the consumed historical `NeedsIntervention` attempt and tear down its Rex session!
+    let start3_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": created.project.id,
+                        "title": "Recovered NeedsIntervention cleanup test",
+                        "description": "Verify historical recovered NeedsIntervention does not block session cleanup",
+                        "target_repo_ids": [created.repositories[0].id],
+                        "workflow_id": "default-sdlc-v1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start3_resp.status(), StatusCode::OK);
+    let started3: StartRequirementResponse = serde_json::from_slice(
+        &axum::body::to_bytes(start3_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rec_session_id = {
+        let s = state.store.lock().unwrap();
+        let mut att1 = s
+            .list_stage_attempts(Some(&started3.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started3.attempt_id)
+            .unwrap();
+        let sid = att1.mux_handle.as_ref().unwrap().session_id.clone();
+        // Simulate unexpected exit -> NeedsIntervention + process_exited_at_ms + consumed by retry!
+        att1.status = StageAttemptStatus::NeedsIntervention;
+        att1.ended_at_ms = Some(3000);
+        s.upsert_stage_attempt(&att1).unwrap();
+        s.mark_attempt_process_exited_only(&att1.id, 3001).unwrap();
+        s.transition_completed_attempt_terminal(
+            &started3.run_id,
+            &att1.id,
+            RunStatus::Completed,
+            RequirementStatus::Completed,
+            None,
+            &[],
+            &[],
+            3002,
+        )
+        .unwrap();
+        // Add a second retry attempt that succeeded & already completed pane cleanup.
+        let retry_att_id = "att-retry-recovered-ok".to_string();
+        let retry_att = StageAttempt {
+            id: retry_att_id.clone(),
+            attempt_no: 2,
+            status: StageAttemptStatus::Succeeded,
+            verdict: Some(StageVerdict::Pass),
+            ended_at_ms: Some(3005),
+            ..att1
+        };
+        s.upsert_stage_attempt(&retry_att).unwrap();
+        s.mark_attempt_pane_cleaned(&retry_att_id, 3006).unwrap();
+        sid
+    };
+    assert!(
+        state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started3.run_id)
+            .await
+            .unwrap(),
+        "P1: Completed Run with consumed historical NeedsIntervention attempt MUST clean up & kill Rex session!"
+    );
+    assert!(
+        killed_sessions.lock().unwrap().contains(&rec_session_id),
+        "P1: recovered Run enclosing Rex session MUST be killed!"
+    );
+    assert!(
+        work_dir
+            .join("stages")
+            .join(&started3.attempt_id)
+            .join("terminal.ansi")
+            .is_file(),
+        "P1: historical NeedsIntervention attempt scrollback MUST be archived before killing session!"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

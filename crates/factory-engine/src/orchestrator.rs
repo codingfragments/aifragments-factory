@@ -13069,6 +13069,31 @@ impl FactoryEngine {
     /// Strictly respects Human Takeover (SQLite + `bridge-cursor.json`), never kills a still-Running
     /// pane, archives available scrollback to `terminal.ansi`, closes the block, and marks
     /// `pane_cleaned_at_ms` once confirmed closed/Missing.
+    /// Shared eligibility predicate for panes belonging to a finished (terminal) Run:
+    /// accepts ordinary terminal attempts (`Succeeded | Failed | Aborted`) AND historical
+    /// recovered `NeedsIntervention` attempts that were already consumed by a retry and have
+    /// confirmed `process_exited_at_ms` evidence (P1).
+    fn is_attempt_eligible_for_terminal_run_pane_cleanup(
+        s: &FactoryStore,
+        att: &StageAttempt,
+    ) -> EngineResult<bool> {
+        if matches!(
+            att.status,
+            StageAttemptStatus::Succeeded
+                | StageAttemptStatus::Failed
+                | StageAttemptStatus::Aborted
+        ) {
+            return Ok(true);
+        }
+        if att.status == StageAttemptStatus::NeedsIntervention
+            && s.is_attempt_consumed(&att.id)?
+            && s.is_attempt_process_exited(&att.id)?
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn reconcile_terminal_run_uncleaned_panes(
         &self,
         store: &Mutex<FactoryStore>,
@@ -13105,13 +13130,9 @@ impl FactoryEngine {
                 if handle.node_id != local_node_id {
                     continue;
                 }
-                let att_terminal = matches!(
-                    att.status,
-                    StageAttemptStatus::Succeeded
-                        | StageAttemptStatus::Failed
-                        | StageAttemptStatus::Aborted
-                );
-                if att_terminal && !s.is_attempt_pane_cleaned(&att.id)? {
+                if Self::is_attempt_eligible_for_terminal_run_pane_cleanup(s, &att)?
+                    && !s.is_attempt_pane_cleaned(&att.id)?
+                {
                     out.push((att, handle));
                 }
             }
@@ -13326,13 +13347,9 @@ impl FactoryEngine {
                 };
                 has_any_mux_handle = true;
                 cursor_attempt_ids.insert(att.id.clone());
-                let att_terminal = matches!(
-                    att.status,
-                    StageAttemptStatus::Succeeded
-                        | StageAttemptStatus::Failed
-                        | StageAttemptStatus::Aborted
-                );
-                if !att_terminal || !s.is_attempt_pane_cleaned(&att.id)? {
+                if !Self::is_attempt_eligible_for_terminal_run_pane_cleanup(s, att)?
+                    || !s.is_attempt_pane_cleaned(&att.id)?
+                {
                     return Ok(None);
                 }
                 if handle.node_id == local_node_id {
@@ -13341,6 +13358,31 @@ impl FactoryEngine {
                         .or_insert_with(|| handle.session_label.clone());
                 } else {
                     has_remote_mux_handle = true;
+                }
+            }
+
+            // P0 #1: Validate same-requirement siblings BEFORE accepting the zero-handle fast path
+            // so a target Run with no handles never gets durably marked closed while a sibling on
+            // the same Requirement has an unresolved ambiguous spawn or active takeover!
+            for other in &all_runs {
+                if other.id != run_id && other.requirement_id == run.requirement_id {
+                    if !is_terminal(other.status)
+                        || !s.list_started_spawn_attempt_ids(&other.id)?.is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    if s.list_changes(Some(&other.id), None)?
+                        .iter()
+                        .any(|c| c.status == ChangeStatus::PausedForTakeover)
+                    {
+                        return Ok(None);
+                    }
+                    if s.list_stage_attempts(Some(&other.id))?
+                        .iter()
+                        .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+                    {
+                        return Ok(None);
+                    }
                 }
             }
 
