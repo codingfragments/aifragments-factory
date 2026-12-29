@@ -934,6 +934,9 @@ mod tests {
         // P0 (recovery interaction): an operator takes over BEFORE the repair pass. The undelivered
         // synthetic timeout responses MUST NOT be delivered while paused - inject an un-ingested
         // takeover on attempt A (hosting both undelivered timeout gates) and retry the repair.
+        // Writes are healthy here so a zero-repair result can ONLY be the takeover guard itself,
+        // not the failing transport.
+        transport.fail_atomic_writes.store(false, Ordering::SeqCst);
         let res_file = state
             .stage_dir("att-ask-timeout-a")
             .unwrap()
@@ -978,7 +981,6 @@ mod tests {
         );
 
         // Explicit handback: after HumanTakeoverReleased, the deferred repair succeeds.
-        transport.fail_atomic_writes.store(false, Ordering::SeqCst);
         transport
             .append_line(
                 &state
