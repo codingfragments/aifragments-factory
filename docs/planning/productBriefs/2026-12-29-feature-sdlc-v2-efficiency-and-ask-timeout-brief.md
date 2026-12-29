@@ -43,4 +43,7 @@
 1. Push `feat/verify-efficiency-and-ask-timeout` and open the PR now?
 2. Enable `ask_gate_timeout_secs = 86400` on the todoapp project after merge?
 
-*(Answers and inline review comments to be appended when briefing feedback arrives.)*
+## Answers (briefing feedback, 2026-12-29)
+
+1. **Push + open PR** → approved. Branch pushed; PR opened: https://github.com/codingfragments/aifragments-factory/pull/91
+2. **Enable 24h on todoapp** → approved for post-merge rollout: set `ask_gate_timeout_secs: 86400` in the todoapp project's `workflow_param_defaults_json` after PR #91 merges, the daemon is rebuilt/restarted, and `factory config update` fast-forwards the local managed workflow copy (the param must be known to the deployed playbook before project defaults referencing it are accepted).
