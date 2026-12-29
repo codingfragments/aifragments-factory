@@ -647,6 +647,403 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn ask_gate_timeout_resolves_only_expired_enabled_pending_ask_gates() {
+        let tmp =
+            std::env::temp_dir().join(format!("factory-daemon-ask-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let transport = Arc::new(DelayedOrFailingTransport::new(0));
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let state = AppState::new(
+            store,
+            transport.clone(),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            tmp.clone(),
+            false,
+        );
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // Run A: timeout enabled (300s) + WaitingForHuman attempt hosting an expired, a fresh, and
+        // a delivery-failure ask gate. Run B: timeout disabled (0). Run C: timeout enabled but
+        // attempt ALREADY PausedForTakeover in SQLite. Run D: timeout enabled, attempt still
+        // Running in SQLite but with an UN-INGESTED HumanTakeoverStarted event in events.jsonl
+        // (simulates a takeover written while the daemon was offline).
+        let run_specs = [
+            ("run-ask-timeout-a", 300i64),
+            ("run-ask-timeout-b", 0),
+            ("run-ask-timeout-c", 300),
+            ("run-ask-timeout-d", 300),
+        ];
+        {
+            let s = state.store.lock().unwrap();
+            let base_run = s
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "run-m2-ssh")
+                .unwrap();
+            for (run_id, timeout_secs) in &run_specs {
+                let mut run = base_run.clone();
+                run.id = (*run_id).into();
+                run.status = RunStatus::Running;
+                run.current_stage = "discuss".into();
+                run.workflow_params = std::collections::BTreeMap::from([(
+                    "ask_gate_timeout_secs".to_string(),
+                    WorkflowParamValue::Int(*timeout_secs),
+                )]);
+                s.upsert_run(&run).unwrap();
+            }
+            let mk_attempt = |id: &str, run_id: &str, status: StageAttemptStatus| StageAttempt {
+                id: id.into(),
+                run_id: run_id.into(),
+                change_id: None,
+                stage_id: "discuss".into(),
+                stage_kind: StageKind::Harness,
+                board_column: SemanticBoardColumn::Discover,
+                stage_label: None,
+                attempt_no: 1,
+                parent_attempt_id: None,
+                transition_reason: Some("test".into()),
+                node_id: Some(NodeId::local()),
+                harness_id: None,
+                persona_id: Some("staff-architect".into()),
+                mux_handle: None,
+                last_event_offset: 0,
+                status,
+                verdict: None,
+                outcome_transition: None,
+                intervention_reason: None,
+                started_at_ms: now_ms,
+                ended_at_ms: None,
+            };
+            s.upsert_stage_attempt(&mk_attempt(
+                "att-ask-timeout-a",
+                "run-ask-timeout-a",
+                StageAttemptStatus::WaitingForHuman,
+            ))
+            .unwrap();
+            s.upsert_stage_attempt(&mk_attempt(
+                "att-ask-timeout-b",
+                "run-ask-timeout-b",
+                StageAttemptStatus::WaitingForHuman,
+            ))
+            .unwrap();
+            s.upsert_stage_attempt(&mk_attempt(
+                "att-ask-timeout-c",
+                "run-ask-timeout-c",
+                StageAttemptStatus::PausedForTakeover,
+            ))
+            .unwrap();
+            s.upsert_stage_attempt(&mk_attempt(
+                "att-ask-timeout-d",
+                "run-ask-timeout-d",
+                StageAttemptStatus::WaitingForHuman,
+            ))
+            .unwrap();
+        }
+
+        let ask_req = |gate_id: &str, created_at_ms: i64| {
+            serde_json::json!({
+                "id": gate_id,
+                "gate_type": "ask",
+                "request": {
+                    "type": "ask",
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Proceed with option A or B?",
+                        "options": [{"label": "A", "recommended": true}, {"label": "B"}]
+                    }]
+                },
+                "created_at_ms": created_at_ms
+            })
+        };
+        let gates = [
+            ("att-ask-timeout-a", "gate-ask-expired-a", now_ms - 600_000),
+            ("att-ask-timeout-a", "gate-ask-fresh-a", now_ms),
+            (
+                "att-ask-timeout-a",
+                "gate-ask-delivery-fail-a",
+                now_ms - 600_000,
+            ),
+            ("att-ask-timeout-b", "gate-ask-disabled-b", now_ms - 600_000),
+            ("att-ask-timeout-c", "gate-ask-paused-c", now_ms - 600_000),
+            (
+                "att-ask-timeout-d",
+                "gate-ask-uningested-takeover-d",
+                now_ms - 600_000,
+            ),
+        ];
+        for (attempt_id, gate_id, created_at_ms) in &gates {
+            let stage_dir = state.stage_dir(attempt_id).unwrap();
+            transport
+                .write_file_atomic(&stage_dir.join("events.jsonl"), b"".as_slice())
+                .await
+                .unwrap();
+            transport
+                .write_file_atomic(
+                    &stage_dir.join(format!("gates/{gate_id}.req.json")),
+                    serde_json::to_string(&ask_req(gate_id, *created_at_ms))
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            watcher::reconcile_stage_dir(&state, attempt_id, false)
+                .await
+                .unwrap();
+        }
+        for (_, gate_id, _) in &gates {
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_gates(false)
+                    .unwrap()
+                    .into_iter()
+                    .find(|g| g.id == *gate_id)
+                    .expect("gate row must exist")
+                    .status,
+                GateStatus::Pending,
+                "{gate_id} must start Pending"
+            );
+        }
+
+        // Inject the un-ingested offline takeover for run D AFTER gate reconciliation so the
+        // takeover event sits in events.jsonl while SQLite still says WaitingForHuman.
+        let takeover_event = serde_json::to_string(&HarnessEvent::HumanTakeoverStarted {
+            trigger: "rex_pane_keyboard_input".into(),
+            ts_ms: now_ms,
+        })
+        .unwrap();
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-d")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &takeover_event,
+            )
+            .await
+            .unwrap();
+
+        // P0-1 regression setup: force response-file writes to fail for the FIRST sweep so the
+        // delivery-fail gate resolves but stays undelivered (repairable).
+        transport.fail_atomic_writes.store(true, Ordering::SeqCst);
+
+        // Sweep 1: ONLY the expired, enabled, non-paused ask gates auto-resolve (expired-a and
+        // delivery-fail-a; both count as timed out even though delivery-fail's write fails).
+        assert_eq!(
+            watcher::timeout_expired_ask_gates(&state).await.unwrap(),
+            2,
+            "exactly the two expired enabled ask gates must time out"
+        );
+
+        let gate_status = |gate_id: &str| {
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_gates(false)
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == gate_id)
+                .unwrap()
+        };
+        // P0-1: with writes failing, BOTH resolved timeout gates stay resolved-but-undelivered
+        // (repairable) — never marked delivered without a successful atomic write.
+        for gate_id in ["gate-ask-expired-a", "gate-ask-delivery-fail-a"] {
+            let g = gate_status(gate_id);
+            assert_eq!(g.status, GateStatus::Resolved, "{gate_id}");
+            let resp = g.response.expect("timeout response recorded");
+            assert_eq!(resp["timeout"], serde_json::json!(true));
+            assert_eq!(resp["timeout_secs"], serde_json::json!(300));
+            assert!(
+                resp["answers"]["q1"]["custom"]
+                    .as_str()
+                    .unwrap()
+                    .contains("TIMEOUT"),
+                "{gate_id}: per-question answer must instruct proceed-on-defaults"
+            );
+            let res_file = state
+                .stage_dir("att-ask-timeout-a")
+                .unwrap()
+                .join(format!("gates/{gate_id}.res.json"));
+            assert!(
+                !res_file.exists(),
+                "{gate_id}: failed write leaves no res.json"
+            );
+        }
+        let mut undelivered_ids: Vec<String> = state
+            .store
+            .lock()
+            .unwrap()
+            .list_undelivered_resolved_gates()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        undelivered_ids.sort();
+        assert_eq!(
+            undelivered_ids,
+            vec![
+                "gate-ask-delivery-fail-a".to_string(),
+                "gate-ask-expired-a".to_string()
+            ],
+            "both failed-delivery gates must remain undelivered for reconcile repair"
+        );
+
+        for (gate_id, reason) in [
+            ("gate-ask-fresh-a", "fresh gate within window"),
+            ("gate-ask-disabled-b", "timeout disabled (0)"),
+            (
+                "gate-ask-paused-c",
+                "PausedForTakeover freezes auto-resolve",
+            ),
+            (
+                "gate-ask-uningested-takeover-d",
+                "un-ingested takeover event freezes auto-resolve",
+            ),
+        ] {
+            assert_eq!(
+                gate_status(gate_id).status,
+                GateStatus::Pending,
+                "{gate_id} must stay Pending ({reason})"
+            );
+        }
+        // P0-2: the sweep's event drain must have ingested the offline takeover for attempt D.
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some("run-ask-timeout-d"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-ask-timeout-d")
+                .unwrap()
+                .status,
+            StageAttemptStatus::PausedForTakeover,
+            "sweep must drain pending takeover events before deciding"
+        );
+
+        // P0 (recovery interaction): an operator takes over BEFORE the repair pass. The undelivered
+        // synthetic timeout responses MUST NOT be delivered while paused - inject an un-ingested
+        // takeover on attempt A (hosting both undelivered timeout gates) and retry the repair.
+        // Writes are healthy here so a zero-repair result can ONLY be the takeover guard itself,
+        // not the failing transport.
+        transport.fail_atomic_writes.store(false, Ordering::SeqCst);
+        let res_file = state
+            .stage_dir("att-ask-timeout-a")
+            .unwrap()
+            .join("gates/gate-ask-expired-a.res.json");
+        let failed_res_file = state
+            .stage_dir("att-ask-timeout-a")
+            .unwrap()
+            .join("gates/gate-ask-delivery-fail-a.res.json");
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-a")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &takeover_event,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            watcher::reconcile_undelivered_gates(&state).await.unwrap(),
+            0,
+            "timeout-delivery repair must be deferred during Human Takeover"
+        );
+        assert!(!res_file.exists(), "no res.json may appear while paused");
+        assert!(
+            !failed_res_file.exists(),
+            "no res.json may appear while paused"
+        );
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some("run-ask-timeout-a"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-ask-timeout-a")
+                .unwrap()
+                .status,
+            StageAttemptStatus::PausedForTakeover,
+            "repair pass must have drained the takeover event"
+        );
+
+        // Explicit handback: after HumanTakeoverReleased, the deferred repair succeeds.
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-a")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &serde_json::to_string(&HarnessEvent::HumanTakeoverReleased {
+                    note: Some("operator_handback".into()),
+                    ts_ms: now_ms + 1,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            watcher::reconcile_undelivered_gates(&state).await.unwrap(),
+            2,
+            "reconcile must repair both interrupted timeout deliveries after handback"
+        );
+        assert!(
+            res_file.exists(),
+            "repair must write the res.json after handback"
+        );
+        assert!(
+            std::fs::read_to_string(&res_file)
+                .unwrap()
+                .contains("TIMEOUT")
+        );
+        assert!(
+            failed_res_file.exists(),
+            "repair must write the res.json after handback"
+        );
+        assert!(
+            std::fs::read_to_string(&failed_res_file)
+                .unwrap()
+                .contains("TIMEOUT")
+        );
+        assert_eq!(
+            gate_status("gate-ask-delivery-fail-a").response.unwrap()["timeout"],
+            serde_json::json!(true),
+            "repair must not overwrite the synthetic timeout response"
+        );
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_undelivered_resolved_gates()
+                .unwrap()
+                .is_empty(),
+            "repair must clear the undelivered records"
+        );
+
+        // Sweep 2: idempotent — nothing left to time out.
+        assert_eq!(
+            watcher::timeout_expired_ask_gates(&state).await.unwrap(),
+            0,
+            "second sweep must be a no-op"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn lifecycle_reducer_handles_cross_batch_multi_gates_and_handback_with_pending_gate() {
         let base_attempt = StageAttempt {

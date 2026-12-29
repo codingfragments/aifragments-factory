@@ -66,7 +66,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | `enqueue` | `human` | `intake` | — | Confirm target repos, priority, overrides | `start -> discover`, `cancel -> $cancelled` |
 | `discover` | `harness` | `discover` | `staff-explorer` | `discovery.md` | `pass -> discuss` |
-| `discuss` | `harness` | `discover` | `staff-architect` | `decisions.md`, `ask`/`brief`/`grill` | `pass -> plan`, `re_discover -> discover` |
+| `discuss` | `harness` | `discover` | `staff-architect` | `decisions.md`, `ask`/`brief`/`grill` (questions batched into as few calls as possible, up to four questions each) | `pass -> plan`, `re_discover -> discover` |
 | `plan` | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` | `pass -> plan_signoff` |
 | `plan_signoff` | `human` | `plan` | — | Reviews `plan.md`, `plan.yaml` (`allow_plan_edit: true`) | `approve -> execute_changes`, `revise -> plan`, `back_to_discuss -> discuss`, `cancel -> $cancelled` |
 | `execute_changes` | `change_loop` | `implement` | — | `source: plan.yaml#changes`, `sequential` | `all_merged -> doc`, `plan_invalidated -> plan` |
@@ -75,8 +75,8 @@ flowchart LR
 ### Inner Change Loop (`execute_changes`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `implement` | `harness` | `implement` | `careful-implementer` | `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
-| `test_review` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs` | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `implement` | `harness` | `implement` | `careful-implementer` | `install-log.txt`, `check-output.txt`, `smoke-report.md`, `evidence-manifest.json`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`; consumes implementer evidence (task memory `change.evidence` + evidence artifacts) and spot-checks instead of re-deriving | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
 | `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
 | `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, feedback -> `implement`, `restack_conflict -> conflict_resolve` |
@@ -86,9 +86,49 @@ flowchart LR
 
 ---
 
+## Evidence-Based Verification (v2 playbook behavior)
+
+To keep the adversarial `test_review` stage (historically ~80-85% of per-run token cost) efficient,
+the loop splits evidence production from adversarial review:
+
+- **`implement` produces machine evidence:** batched build/lint/test output saved as
+  `check-output.txt`, plus a fresh-clone dependency-install smoke saved as `install-log.txt`,
+  summarized in `evidence-manifest.json` (task memory `change.evidence`, written by the stage's
+  `write` list). Before completing, it self-audits the diff against every declared project-scope
+  memory invariant (naming, test-id, and convention rules) and runs one headless browser smoke
+  pass for UI-facing Changes, recording observed behavior in a textual `smoke-report.md` with
+  screenshot file paths referenced as plain strings.
+- **`test_review` consumes that evidence** via task memory and `factory_read_artifact` and only
+  spot-checks claims where evidence is missing, stale, or suspect; full re-derivation happens
+  solely when evidence does not cover the acceptance criteria. Adversarial effort concentrates on
+  the Change diff, edge cases, cross-architecture impact, and independent runtime verification of
+  UI-facing acceptance criteria.
+- **`discuss` batches interactivity:** clarifying questions are batched into as few `factory_ask`
+  calls as possible (up to four questions per call, per the worker bridge contract) unless a
+  genuinely new fork emerges from the answers.
+
+## Ask-Gate Timeout (`ask_gate_timeout_secs`)
+
+Optional per-Run parameter (Int, **default `0` = disabled**; none of the shipped presets enable
+it). When set to `> 0` at the workflow level (custom presets or Run-start params) or as a Project
+default (`workflow_param_defaults_json`), pending `ask` gates auto-resolve after this many seconds
+without an operator answer. The timeout reply follows the canonical ask-answer shape with an
+explicit per-question instruction: *"no operator answer within the window — proceed with the
+recommended defaults and record the assumption in `decisions.md`"* — plus a `timeout: true`
+marker for audit.
+
+- Recommended value when enabled: **`86400` (24 hours)** — covers a full workday absence or
+  overnight without cutting off an operator who will answer by morning.
+- Applies to **`ask` gates only**; `brief` and `grill` gates stay unbounded by design.
+- Attempts parked in `PausedForTakeover` (Human Takeover) are never auto-resolved — pending
+  takeover events are drained before every timeout decision, so a takeover written while the
+  daemon was offline still freezes the sweep, and human agency always wins.
+
+---
+
 ## Memory & Compounding
 - **Initiative Task Memory:** `discovery.md`, `decisions.md`, `plan.yaml`.
-- **Change Task Memory:** `impl-notes.md`, `review-comments.json`, `conflict-summary.md`.
+- **Change Task Memory:** `impl-notes.md`, `evidence-manifest.json`, `review-comments.json`, `conflict-summary.md`.
 - **Compounding:** Closing `doc` stage runs `docs-curator` with `propose_promotions: [project, repo, workflow_type, persona]` and `in_repo_memory_editable: false`.
 
 ---

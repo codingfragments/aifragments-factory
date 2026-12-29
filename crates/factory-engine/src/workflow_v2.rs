@@ -46,6 +46,15 @@ parameters:
     label: Auto-push PR (skip Pre-PR Sign-Off gate)
     description: When true, skips the human pr_signoff gate after test_review passes.
     default: false
+  ask_gate_timeout_secs:
+    type: int
+    label: Ask-Gate Timeout (seconds, 0 = off)
+    description: >-
+      When greater than 0, interactive `ask` gates auto-resolve after this many seconds without an
+      operator answer, telling the stage persona no answer arrived and to proceed with its
+      recommended defaults while recording the assumption in `decisions.md`. 0 disables the timeout
+      (default). Recommended value when enabled: 86400 (24 hours).
+    default: 0
   skip_plan_signoff:
     type: bool
     label: Skip Plan Sign-Off gate
@@ -128,6 +137,7 @@ task_memory:
     - { key: plan_spec, file: plan.yaml }
   change:
     - { key: impl_notes, file: impl-notes.md }
+    - { key: evidence, file: evidence-manifest.json }
     - { key: review_comments, file: review-comments.json }
     - { key: conflict_summary, file: conflict-summary.md }
 stages:
@@ -171,7 +181,9 @@ stages:
     instructions: >-
       Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`,
       `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is
-      already crystal clear. Emit `decisions.md` capturing locked decisions and non-goals.
+      already crystal clear. Batch clarifying questions into as few `factory_ask` calls as possible
+      (up to four questions per call); only re-engage interactively when a genuinely new fork
+      emerges from the operator's answers. Emit `decisions.md` capturing locked decisions and non-goals.
     memory:
       read:
         - { scope: project, max_bytes: 16384 }
@@ -236,7 +248,14 @@ stages:
           Implement strictly the current Change's scope in the isolated worktree following project and
           repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback`
           and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and
-          targeted tests in batched commands before completing.
+          targeted tests in batched commands, saving their output as evidence artifacts:
+          `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint,
+          and test output). Before completing, self-audit the diff against every declared project-scope
+          memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing
+          Changes run one headless browser smoke pass covering the touched flows and record the
+          observed behavior as a textual `smoke-report.md` (with screenshot file paths referenced as
+          plain strings). Emit `evidence-manifest.json` capturing each evidence artifact (path,
+          command, outcome claim) so verification can consume your evidence instead of re-deriving it.
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
@@ -244,8 +263,9 @@ stages:
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
             - { scope: task, keys: [initiative.plan_spec, change.review_comments], max_bytes: 12288 }
-          write: [task.change.impl_notes]
+          write: [task.change.impl_notes, task.change.evidence]
           in_repo_memory_editable: true
+        outputs: [install-log.txt, check-output.txt, evidence-manifest.json]
         transitions:
           pass: test_review
           plan_broken: $replan
@@ -257,17 +277,25 @@ stages:
         max_retries: 4
         checks: [tests, cross-arch, living-docs]
         instructions: >-
-          Verify builds, linters, and test suites directly, then perform an adversarial review of the
-          full Change diff against project/repo memory rules and acceptance criteria. On retry or
-          remediation cycles, read the prior `verification-report.md` via `factory_read_artifact` and
-          emit an updated cumulative `verification-report.md` preserving prior-cycle findings and their
-          resolution status. Do not emit `memory-proposals.json` in this stage.
+          Consume the implementer's evidence: read `evidence-manifest.json` (task memory
+          `change.evidence`) via `factory_read_artifact` and treat the attached `install-log.txt`,
+          `check-output.txt`, and the optional textual `smoke-report.md` (with its referenced
+          screenshot file paths) as primary evidence — spot-check their claims
+          only where evidence is missing, stale, or suspect, and re-run full install/build/test
+          cycles solely when the evidence does not cover the acceptance criteria. Focus adversarial
+          effort on the full Change diff against project/repo memory rules and acceptance criteria:
+          edge cases, cross-architecture impact, and runtime behavior that static checks cannot
+          prove (independent headless verification for UI-facing acceptance criteria remains in
+          scope). On retry or remediation cycles, read the prior `verification-report.md` via
+          `factory_read_artifact` and emit an updated cumulative `verification-report.md`
+          preserving prior-cycle findings and their resolution status. Do not emit
+          `memory-proposals.json` in this stage.
         memory:
           read:
             - { scope: project, max_bytes: 12288 }
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
-            - { scope: task, keys: [initiative.plan_spec, change.impl_notes], max_bytes: 10240 }
+            - { scope: task, keys: [initiative.plan_spec, change.impl_notes, change.evidence], max_bytes: 10240 }
         outputs: [verification-report.md, test-report.json, arch-check.json]
         transitions:
           pass: pr_signoff
@@ -3696,6 +3724,83 @@ stages:
             "label: Note Tag\n    default: alpha\n    binds: auto_merge_when_green",
         );
         assert!(parse_and_validate_workflow_v2(&bad_binding_type).is_err());
+    }
+
+    #[test]
+    fn feature_sdlc_evidence_handoff_wiring_is_consistent() {
+        let wf = parse_and_validate_workflow_v2(FEATURE_SDLC_V2_YAML)
+            .expect("built-in feature-sdlc-v2 must parse");
+        // The evidence task-memory key MUST be declared in the change task_memory config...
+        assert!(
+            wf.task_memory
+                .change
+                .iter()
+                .any(|d| d.key == "evidence" && d.file == "evidence-manifest.json"),
+            "task_memory.change must declare key `evidence` -> evidence-manifest.json"
+        );
+        let change_loop = wf
+            .stages
+            .iter()
+            .find(|s| s.id == "execute_changes")
+            .expect("feature-sdlc must declare execute_changes change_loop");
+        let implement = change_loop
+            .stages
+            .iter()
+            .find(|s| s.id == "implement")
+            .expect("change loop must contain implement");
+        let test_review = change_loop
+            .stages
+            .iter()
+            .find(|s| s.id == "test_review")
+            .expect("change loop must contain test_review");
+        // ...written by the implement stage (otherwise the reviewer read is always empty)...
+        assert!(
+            implement
+                .memory
+                .as_ref()
+                .map(|m| m.write.iter().any(|w| w == "task.change.evidence"))
+                .unwrap_or(false),
+            "implement stage must write task.change.evidence"
+        );
+        assert!(
+            implement
+                .outputs
+                .iter()
+                .any(|o| o == "evidence-manifest.json"),
+            "implement stage must declare evidence-manifest.json as an output"
+        );
+        // ...and read by the adversarial verify stage.
+        assert!(
+            test_review
+                .memory
+                .as_ref()
+                .map(|m| m
+                    .read
+                    .iter()
+                    .any(|r| r.keys.iter().any(|k| k == "change.evidence")))
+                .unwrap_or(false),
+            "test_review stage must read change.evidence task memory"
+        );
+        // The verify stage must NOT use `artifact_inputs` (conflict-specific pinned-manifest
+        // machinery) for evidence hand-off.
+        assert!(
+            test_review.artifact_inputs.is_empty(),
+            "test_review must not declare artifact_inputs (conflict-only mechanism)"
+        );
+        // The ask-gate timeout param must exist, default OFF (0), and never be enabled by a
+        // shipped preset.
+        let param = wf
+            .parameters
+            .get("ask_gate_timeout_secs")
+            .expect("ask_gate_timeout_secs param must be declared");
+        assert_eq!(param.param_type, WorkflowParamType::Int);
+        assert_eq!(param.default, WorkflowParamValue::Int(0));
+        assert!(
+            wf.presets
+                .values()
+                .all(|p| !p.values.contains_key("ask_gate_timeout_secs")),
+            "no shipped preset may enable the ask-gate timeout"
+        );
     }
 
     #[test]
