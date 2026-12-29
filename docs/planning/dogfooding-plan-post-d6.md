@@ -1,4 +1,4 @@
-# Post-D6 Fresh-Start & Self-Hosting Dogfooding Plan
+z# Post-D6 Fresh-Start & Self-Hosting Dogfooding Plan
 
 - **Status:** Active Execution Guide (run immediately after **Phase D6** merges to `main`)
 - **Goal:** Bootstrap a brand-new, empty Factory config directory (`~/.aifactory` or default `~/.aifragments-factory`), pass a fast smoke gate on `todoapp`, and then cross the M1 inflection point by shipping real `COD-*` PRs on **`aifragments-factory` itself** through the factory.

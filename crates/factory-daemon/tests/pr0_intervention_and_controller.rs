@@ -1366,7 +1366,7 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
     assert_eq!(parsed_arch.verdict, ArchCheckVerdict::Pass);
     assert_eq!(parsed_arch.violations.len(), 1);
 
-    let mem_ex = factory_engine::render_canonical_memory_proposals_example("todoapp");
+    let mem_ex = factory_engine::render_canonical_memory_proposals_example("todoapp", "todoapp");
     let parsed_mem = factory_engine::parse_memory_proposals(&mem_ex, "run-1", "att-1", 1000)
         .expect("canonical memory-proposals.json must parse cleanly");
     assert_eq!(parsed_mem.len(), 1);

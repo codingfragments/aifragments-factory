@@ -706,13 +706,21 @@ impl AppState {
 
     /// Resolve `(memory_root, target_slug, scope_owner_id)` for a durable promotion or awareness event
     /// strictly scoped to its originating project (P1 #4 & P1 #10).
+    /// Resolve the authoritative `(memory_root, target_slug, scope_owner_id, effective_target_path)`
+    /// for a memory proposal / awareness event.
+    ///
+    /// For single-repo projects where `project.slug == repo.slug`, an unambiguous legacy path
+    /// `repos/<repo_slug>/<rel>` (whose `<rel>` does not collide with another repo under `orig_proj`
+    /// or another project's namespace) is cleanly upgraded to canonical project-qualified
+    /// `repos/<project_slug>/<repo_slug>/<rel>` so `scan_memory_root` never sees an ambiguous
+    /// direct file under `repos/<project_slug>/`. Cross-project collisions still fail closed (409).
     pub fn resolve_memory_target_context(
         &self,
         run_id: &str,
         target_layer: MemoryLayer,
         scope_id: &str,
         target_path: &str,
-    ) -> ApiResult<(String, String, String)> {
+    ) -> ApiResult<(String, String, String, String)> {
         let store = self
             .store
             .lock()
@@ -734,8 +742,12 @@ impl AppState {
             .map(|p| p.memory_root.clone())
             .unwrap_or_else(|| self.work_root.join("memory").to_string_lossy().into_owned());
 
-        let (slug, owner_id) = match target_layer {
-            MemoryLayer::Global => ("global".to_string(), "global".to_string()),
+        let (slug, owner_id, effective_target_path) = match target_layer {
+            MemoryLayer::Global => (
+                "global".to_string(),
+                "global".to_string(),
+                target_path.to_string(),
+            ),
             MemoryLayer::Project => {
                 // P1 #10: Strictly require originating project and refuse foreign project IDs/slugs!
                 let Some(ref orig_proj) = project else {
@@ -749,7 +761,11 @@ impl AppState {
                         orig_proj.id
                     )));
                 }
-                (orig_proj.slug.clone(), orig_proj.id.clone())
+                (
+                    orig_proj.slug.clone(),
+                    orig_proj.id.clone(),
+                    target_path.to_string(),
+                )
             }
             MemoryLayer::Repository => {
                 // P1 #10: Require originating project and resolve Repository EXCLUSIVELY within it!
@@ -770,10 +786,44 @@ impl AppState {
                 let norm_path = target_path.replace('\\', "/");
                 let qualified_prefix = format!("repos/{}/{}/", orig_proj.slug, repo.slug);
                 if norm_path.starts_with(&qualified_prefix) {
-                    (format!("{}/{}", orig_proj.slug, repo.slug), repo.id.clone())
+                    (
+                        format!("{}/{}", orig_proj.slug, repo.slug),
+                        repo.id.clone(),
+                        norm_path,
+                    )
                 } else {
                     let owners_on_root =
                         Self::collect_owner_hints_for_root(&projects, &repos, Path::new(&mem_root));
+                    let legacy_prefix = format!("repos/{}/", repo.slug);
+                    let foreign_proj_collision = owners_on_root.iter().any(|h| {
+                        !h.project_slug.is_empty()
+                            && h.project_id != orig_proj.id
+                            && h.project_slug == repo.slug
+                    });
+                    // Auto-canonicalize legacy `repos/<slug>/<file>` when `orig_proj.slug == repo.slug`
+                    // (the common single-repo case!) provided `<file>`'s first segment is not another
+                    // repo slug under `orig_proj` and no foreign project shares that slug.
+                    if orig_proj.slug == repo.slug
+                        && !foreign_proj_collision
+                        && let Some(rest) = norm_path.strip_prefix(&legacy_prefix)
+                        && !rest.is_empty()
+                    {
+                        let first_rest_seg = rest.split('/').next().unwrap_or("");
+                        let rest_matches_sibling_repo = repos.iter().any(|r| {
+                            r.project_id == orig_proj.id
+                                && r.id != repo.id
+                                && r.slug == first_rest_seg
+                        });
+                        if !rest_matches_sibling_repo {
+                            return Ok((
+                                mem_root,
+                                format!("{}/{}", orig_proj.slug, repo.slug),
+                                repo.id.clone(),
+                                format!("repos/{}/{}/{rest}", orig_proj.slug, repo.slug),
+                            ));
+                        }
+                    }
+
                     let same_slug_count = owners_on_root
                         .iter()
                         .filter(|h| h.repo_slug == repo.slug)
@@ -790,12 +840,14 @@ impl AppState {
                             orig_proj.slug, repo.slug
                         )));
                     }
-                    (repo.slug.clone(), repo.id.clone())
+                    (repo.slug.clone(), repo.id.clone(), norm_path)
                 }
             }
-            MemoryLayer::WorkflowType | MemoryLayer::Persona => {
-                (scope_id.to_string(), scope_id.to_string())
-            }
+            MemoryLayer::WorkflowType | MemoryLayer::Persona => (
+                scope_id.to_string(),
+                scope_id.to_string(),
+                target_path.to_string(),
+            ),
             MemoryLayer::Task => {
                 return Err(ApiError::BadRequest(
                     "Ephemeral Task memory cannot be promoted directly as a durable target layer"
@@ -804,7 +856,7 @@ impl AppState {
             }
         };
 
-        Ok((mem_root, slug, owner_id))
+        Ok((mem_root, slug, owner_id, effective_target_path))
     }
 
     /// Execute a full durable `auto_with_awareness` promotion:
@@ -822,19 +874,22 @@ impl AppState {
         // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
         // settings change cannot shift the target root between resolution and write!
         let _sync_read = self.memory_sync_lock.read().await;
-        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
-            &proposal.run_id,
-            proposal.target_layer,
-            &proposal.scope_id,
-            &proposal.target_path,
-        )?;
+        let (mem_root, target_slug, scope_owner_id, effective_target_path) = self
+            .resolve_memory_target_context(
+                &proposal.run_id,
+                proposal.target_layer,
+                &proposal.scope_id,
+                &proposal.target_path,
+            )?;
+        let mut canonical_proposal = proposal.clone();
+        canonical_proposal.target_path = effective_target_path.clone();
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
             &canonical_root,
-            proposal.target_layer,
+            canonical_proposal.target_layer,
             &target_slug,
-            &proposal.target_path,
+            &effective_target_path,
         );
         let target_lock = self.memory_target_lock(&target_key)?;
         let _target_guard = target_lock.lock().await;
@@ -842,7 +897,7 @@ impl AppState {
         let op_id = format!("op-{}", Uuid::new_v4().simple());
         let prepared = prepare_awareness_promotion(
             &mem_repo,
-            proposal,
+            &canonical_proposal,
             &target_slug,
             &scope_owner_id,
             op_id.clone(),
@@ -853,13 +908,13 @@ impl AppState {
             id: format!("aw-{}", Uuid::new_v4().simple()),
             operation_id: op_id,
             revert_operation_id: None,
-            proposal_id: proposal.id.clone(),
-            run_id: proposal.run_id.clone(),
+            proposal_id: canonical_proposal.id.clone(),
+            run_id: canonical_proposal.run_id.clone(),
             change_id,
             persona_id,
-            target_layer: proposal.target_layer,
+            target_layer: canonical_proposal.target_layer,
             scope_id: scope_owner_id.clone(),
-            rel_path: proposal.target_path.clone(),
+            rel_path: effective_target_path,
             before_file_sha256: prepared.before_file_sha256.clone(),
             after_file_sha256: None,
             revert_expected_file_sha256: None,
@@ -924,19 +979,20 @@ impl AppState {
         // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a concurrent
         // settings change cannot shift the target root between resolution and revert!
         let _sync_read = self.memory_sync_lock.read().await;
-        let (mem_root, target_slug, scope_owner_id) = self.resolve_memory_target_context(
-            &initial_ev.run_id,
-            initial_ev.target_layer,
-            &initial_ev.scope_id,
-            &initial_ev.rel_path,
-        )?;
+        let (mem_root, target_slug, scope_owner_id, effective_rel_path) = self
+            .resolve_memory_target_context(
+                &initial_ev.run_id,
+                initial_ev.target_layer,
+                &initial_ev.scope_id,
+                &initial_ev.rel_path,
+            )?;
         let mem_repo = MemoryRepository::open(&mem_root)?;
         let canonical_root = mem_repo.root().to_path_buf();
         let target_key = canonical_memory_target_key(
             &canonical_root,
             initial_ev.target_layer,
             &target_slug,
-            &initial_ev.rel_path,
+            &effective_rel_path,
         );
         let target_lock = self.memory_target_lock(&target_key)?;
         let _target_guard = target_lock.lock().await;
@@ -1101,7 +1157,7 @@ impl AppState {
                     // Acquire shared memory_sync_lock BEFORE resolving project memory_root so a
                     // concurrent settings update cannot race recovery target resolution!
                     let _sync_read = self.memory_sync_lock.read().await;
-                    let (mem_root, target_slug, scope_owner_id) = match self
+                    let (mem_root, target_slug, scope_owner_id, effective_rel_path) = match self
                         .resolve_memory_target_context(
                             &ev.run_id,
                             ev.target_layer,
@@ -1143,17 +1199,19 @@ impl AppState {
                         }
                     };
                     let canonical_root = mem_repo.root().to_path_buf();
+                    let mut canonical_proposal = proposal.clone();
+                    canonical_proposal.target_path = effective_rel_path.clone();
                     let target_key = canonical_memory_target_key(
                         &canonical_root,
                         ev.target_layer,
                         &target_slug,
-                        &ev.rel_path,
+                        &effective_rel_path,
                     );
                     let target_lock = self.memory_target_lock(&target_key)?;
                     let _target_guard = target_lock.lock().await;
                     let prepared = match prepare_awareness_promotion(
                         &mem_repo,
-                        &proposal,
+                        &canonical_proposal,
                         &target_slug,
                         &scope_owner_id,
                         ev.operation_id.clone(),
