@@ -6,7 +6,7 @@
 |---|---|
 | **Workflow ID** | `refactor-stacked-v2` |
 | **Workflow Family** | `refactor-stacked` |
-| **Branch Strategy** | **`stacked`** (`start_next_after: push_pr`, `restack_timing: on_parent_merge`, `retarget_base: true`) |
+| **Branch Strategy** | **`stacked`** (`start_next_after: push_pr`, `restack_timing: on_parent_merge`, `retarget_base: true`, `restack_verifier_persona: test-verifier`) |
 | **Plan Invalidation** | `auto_replan_v2` (up to `3` revisions) |
 | **Change Execution** | `sequential` (`plan.yaml#changes`) |
 | **Human Gates** | 2 (`plan_signoff`, `pr_signoff`) + head-bound `merge` confirm |
@@ -71,7 +71,7 @@ flowchart LR
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
 | `implement` | `harness` | `implement` | `careful-implementer` | Stacked branch implementation | `pass -> test_review`, `plan_broken -> $replan` |
-| `test_review` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs` | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `test_review` | `harness` | `verify` | `adversarial-reviewer` *(or `test-verifier` on clean `post_restack_verify`)* | `verification-report.md`, `arch-check.json` (`tests`, `cross-arch`, `living-docs`) | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
 | `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `review.md`, `engine-arch-check.json`, `merge-verify.md` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` (unblocks next stacked Change) | `pass -> pr_review_wait` |
 | `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, `restack_conflict -> conflict_resolve`, feedback -> `implement` |

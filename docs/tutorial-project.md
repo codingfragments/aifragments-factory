@@ -84,6 +84,39 @@ This guide walks through a **3-story test project** (`todoapp`) designed to exer
 
 ---
 
+## 2a. Optional Speed & Cost Optimizations (Per-Project Tuning)
+
+The 3-story sequence above works out of the box with zero extra configuration. Once you have run a
+baseline benchmark, these optional per-project tweaks can cut run cost by **~50–65%** and wall time
+by **~30%** without weakening review quality:
+
+1. **Reusable smoke script instead of ad-hoc `/tmp` Playwright setups (Story 1):**
+   - If you reset and re-run Story 1, add one sentence to Story 1's description:
+     > *"Wire a reusable `pnpm smoke` Playwright script in Change 1 that subsequent Changes extend."*
+   - Every later Change in Stories 1–3 then runs `pnpm check && pnpm build && pnpm smoke` in a
+     single command rather than bootstrapping throwaway Playwright packages in `/tmp` on every UI
+     review, and builds cumulative regression coverage across stories.
+2. **Pin verification commands & local browser paths in Project Memory (Hub → Memory):**
+   - Add a short Project Memory note for `todo` so neither `implement` nor `test_review` spends
+     turns rediscovering local tooling:
+     > **Todoapp Verification Environment**
+     > - Static & build check: `pnpm check && pnpm build`
+     > - Smoke / E2E server boot (fish): `set D (mktemp -d); env TODO_DATA_DIR=$D PORT=4917 node build`
+     > - Reuse the repo's `pnpm smoke` script (if present) and local Playwright Chromium cache under `~/Library/Caches/ms-playwright/` instead of creating throwaway `/tmp/pw-*` installs.
+3. **Cross-model reviewer tiering (Hub → Harnesses):**
+   - `adversarial-reviewer` runs on every Change (and remediation cycle), so its model dominates
+     token cost when paired with a fast/low-cost implementer model.
+   - To keep genuine cross-model adversarial review at a fraction of top-tier Opus output cost,
+     map `adversarial-reviewer` on your fast Harness Profile to a strong alternate frontier model
+     (e.g. `gpt-6.3-astra` at `medium`/`high` or `gemini-4-neon` at `high`) while keeping Opus for
+     high-stakes repositories.
+   - Clean stacked restacks (`verify_after_restack: true`) automatically use `test-verifier` via
+     `delivery.stacked.restack_verifier_persona`, so they already stay on your fast verifier model
+     — or set `verify_after_restack: false` on solo benchmark runs if you prefer to rely on remote
+     CI / final merge verification.
+
+---
+
 ## 3. Resetting the Test Repo & Factory Back to a Clean Empty Slate
 
 Use these steps whenever you want to rewind `todoapp` back to its initial empty commit, close all GitHub PRs, clean up Factory worktrees/mirrors, and re-run the 3-story benchmark cleanly.
