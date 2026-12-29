@@ -279,7 +279,8 @@ stages:
         instructions: >-
           Consume the implementer's evidence: read `evidence-manifest.json` (task memory
           `change.evidence`) via `factory_read_artifact` and treat the attached `install-log.txt`,
-          `check-output.txt`, and screenshot artifacts as primary evidence — spot-check their claims
+          `check-output.txt`, and the optional textual `smoke-report.md` (with its referenced
+          screenshot file paths) as primary evidence — spot-check their claims
           only where evidence is missing, stale, or suspect, and re-run full install/build/test
           cycles solely when the evidence does not cover the acceptance criteria. Focus adversarial
           effort on the full Change diff against project/repo memory rules and acceptance criteria:

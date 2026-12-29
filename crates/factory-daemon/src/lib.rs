@@ -931,31 +931,96 @@ mod tests {
             "sweep must drain pending takeover events before deciding"
         );
 
-        // Repair pass: with the transport healthy again, reconcile delivers BOTH interrupted
-        // timeout deliveries WITHOUT re-resolving (synthetic responses stay intact).
+        // P0 (recovery interaction): an operator takes over BEFORE the repair pass. The undelivered
+        // synthetic timeout responses MUST NOT be delivered while paused - inject an un-ingested
+        // takeover on attempt A (hosting both undelivered timeout gates) and retry the repair.
+        let res_file = state
+            .stage_dir("att-ask-timeout-a")
+            .unwrap()
+            .join("gates/gate-ask-expired-a.res.json");
+        let failed_res_file = state
+            .stage_dir("att-ask-timeout-a")
+            .unwrap()
+            .join("gates/gate-ask-delivery-fail-a.res.json");
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-a")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &takeover_event,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            watcher::reconcile_undelivered_gates(&state).await.unwrap(),
+            0,
+            "timeout-delivery repair must be deferred during Human Takeover"
+        );
+        assert!(!res_file.exists(), "no res.json may appear while paused");
+        assert!(
+            !failed_res_file.exists(),
+            "no res.json may appear while paused"
+        );
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some("run-ask-timeout-a"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-ask-timeout-a")
+                .unwrap()
+                .status,
+            StageAttemptStatus::PausedForTakeover,
+            "repair pass must have drained the takeover event"
+        );
+
+        // Explicit handback: after HumanTakeoverReleased, the deferred repair succeeds.
         transport.fail_atomic_writes.store(false, Ordering::SeqCst);
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-a")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &serde_json::to_string(&HarnessEvent::HumanTakeoverReleased {
+                    note: Some("operator_handback".into()),
+                    ts_ms: now_ms + 1,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             watcher::reconcile_undelivered_gates(&state).await.unwrap(),
             2,
-            "reconcile must repair both interrupted timeout deliveries"
+            "reconcile must repair both interrupted timeout deliveries after handback"
         );
-        for gate_id in ["gate-ask-expired-a", "gate-ask-delivery-fail-a"] {
-            let res_file = state
-                .stage_dir("att-ask-timeout-a")
+        assert!(
+            res_file.exists(),
+            "repair must write the res.json after handback"
+        );
+        assert!(
+            std::fs::read_to_string(&res_file)
                 .unwrap()
-                .join(format!("gates/{gate_id}.res.json"));
-            assert!(res_file.exists(), "repair must write {gate_id}.res.json");
-            assert!(
-                std::fs::read_to_string(&res_file)
-                    .unwrap()
-                    .contains("TIMEOUT")
-            );
-            assert_eq!(
-                gate_status(gate_id).response.unwrap()["timeout"],
-                serde_json::json!(true),
-                "repair must not overwrite the synthetic timeout response"
-            );
-        }
+                .contains("TIMEOUT")
+        );
+        assert!(
+            failed_res_file.exists(),
+            "repair must write the res.json after handback"
+        );
+        assert!(
+            std::fs::read_to_string(&failed_res_file)
+                .unwrap()
+                .contains("TIMEOUT")
+        );
+        assert_eq!(
+            gate_status("gate-ask-delivery-fail-a").response.unwrap()["timeout"],
+            serde_json::json!(true),
+            "repair must not overwrite the synthetic timeout response"
+        );
         assert!(
             state
                 .store

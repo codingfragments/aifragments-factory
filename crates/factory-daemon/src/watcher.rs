@@ -1144,6 +1144,50 @@ pub async fn reconcile_undelivered_gates(state: &AppState) -> Result<usize, Stri
         let Some(ref response) = gate.response else {
             continue;
         };
+        // Synthetic coordinator-generated timeout answers (`timeout: true`) MUST respect Human
+        // Takeover: drain pending worker events (an offline `HumanTakeoverStarted` may not be
+        // ingested yet) and skip delivery while the attempt or run is PausedForTakeover. The
+        // response stays resolved-but-undelivered and is delivered after explicit handback.
+        // Human answers keep their existing delivery semantics unchanged.
+        let is_synthetic_timeout = response
+            .get("timeout")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_synthetic_timeout {
+            if let Err(err) = reconcile_stage_dir(state, &gate.attempt_id, false).await {
+                warn!(
+                    "gate {} timeout-delivery repair: skipping, failed to drain events for attempt {}: {err}",
+                    gate.id, gate.attempt_id
+                );
+                continue;
+            }
+            let paused = {
+                let store = state
+                    .store
+                    .lock()
+                    .map_err(|_| "store mutex poisoned".to_string())?;
+                let attempt_paused = store
+                    .list_stage_attempts(Some(&gate.run_id))
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|a| a.id == gate.attempt_id)
+                    .is_some_and(|a| a.status == StageAttemptStatus::PausedForTakeover);
+                let run_paused = store
+                    .list_runs()
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|r| r.id == gate.run_id)
+                    .is_some_and(|r| r.status == RunStatus::PausedForTakeover);
+                attempt_paused || run_paused
+            };
+            if paused {
+                debug!(
+                    "gate {} timeout-delivery repair: attempt or run PausedForTakeover; deferring until handback",
+                    gate.id
+                );
+                continue;
+            }
+        }
         let Ok(res_path) = state.gate_response_path(&gate.attempt_id, &gate.id) else {
             continue;
         };

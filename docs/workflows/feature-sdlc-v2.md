@@ -66,7 +66,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | `enqueue` | `human` | `intake` | — | Confirm target repos, priority, overrides | `start -> discover`, `cancel -> $cancelled` |
 | `discover` | `harness` | `discover` | `staff-explorer` | `discovery.md` | `pass -> discuss` |
-| `discuss` | `harness` | `discover` | `staff-architect` | `decisions.md`, `ask`/`brief`/`grill` (questions batched into one `factory_ask` round-trip) | `pass -> plan`, `re_discover -> discover` |
+| `discuss` | `harness` | `discover` | `staff-architect` | `decisions.md`, `ask`/`brief`/`grill` (questions batched into as few calls as possible, up to four questions each) | `pass -> plan`, `re_discover -> discover` |
 | `plan` | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` | `pass -> plan_signoff` |
 | `plan_signoff` | `human` | `plan` | — | Reviews `plan.md`, `plan.yaml` (`allow_plan_edit: true`) | `approve -> execute_changes`, `revise -> plan`, `back_to_discuss -> discuss`, `cancel -> $cancelled` |
 | `execute_changes` | `change_loop` | `implement` | — | `source: plan.yaml#changes`, `sequential` | `all_merged -> doc`, `plan_invalidated -> plan` |
