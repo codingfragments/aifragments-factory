@@ -24,6 +24,9 @@ pub enum MemoryError {
     #[error("memory file `{path}` exceeds maximum allowed size ({size} > {max} bytes)")]
     FileTooLarge { path: String, size: u64, max: u64 },
 
+    #[error("memory file `{path}` already exists; pass overwrite=true to update it")]
+    AlreadyExists { path: String },
+
     #[error("cannot promote proposal `{proposal_id}` to layer `{layer:?}`: {reason}")]
     InvalidPromotion {
         proposal_id: String,

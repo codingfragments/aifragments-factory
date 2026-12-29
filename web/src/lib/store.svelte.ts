@@ -1564,6 +1564,68 @@ export class FactoryMissionStore {
 		}
 	}
 
+	async saveMemoryDoc(payload: import('./generated').UpsertMemoryDocRequest): Promise<{
+		ok: boolean;
+		doc?: import('./generated').MemoryDoc;
+		error?: string;
+	}> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Creating or editing Factory Memory notes is disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.upsertMemoryDoc(payload, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice(
+				'success',
+				payload.overwrite ? 'Updated memory note' : 'Saved memory note',
+				`${res.doc.rel_path} indexed in FTS5.`
+			);
+			return { ok: true, doc: res.doc };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to save memory note', error);
+			return { ok: false, error };
+		}
+	}
+
+	async deleteMemoryDoc(docId: string): Promise<{ ok: boolean; error?: string }> {
+		if (this.staticMode) {
+			return {
+				ok: false,
+				error: 'Deleting Factory Memory notes is disabled in Static Demo Mode.'
+			};
+		}
+		if (!this.connected) {
+			return { ok: false, error: 'Daemon is not connected.' };
+		}
+		const gen = this.modeGeneration;
+		const signal = this.modeAbortController?.signal;
+		try {
+			const res = await factoryApi.deleteMemoryDoc(docId, DEFAULT_API_BASE, signal);
+			if (gen !== this.modeGeneration) return { ok: false };
+			await this.refreshState();
+			if (gen !== this.modeGeneration) return { ok: false };
+			this.showNotice('success', 'Deleted memory note', `Removed ${res.rel_path}.`);
+			return { ok: true };
+		} catch (err) {
+			if (gen !== this.modeGeneration) return { ok: false };
+			const error = err instanceof Error ? err.message : String(err);
+			this.showNotice('error', 'Failed to delete memory note', error);
+			return { ok: false, error };
+		}
+	}
+
 	async acceptMemoryProposal(proposalId: string): Promise<boolean> {
 		if (this.staticMode) {
 			const prop = this.snapshot.memory_proposals.find((p) => p.id === proposalId);

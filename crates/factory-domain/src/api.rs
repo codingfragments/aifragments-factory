@@ -10,7 +10,7 @@ use crate::harness::{
 };
 use crate::ids::{HarnessTier, NodeId};
 use crate::memory::{
-    FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc,
+    FeedbackItem, FeedbackKind, FeedbackStatus, MemoryAwarenessEvent, MemoryDoc, MemoryLayer,
     MemoryProposalStatus,
 };
 use crate::persona::ResolvedPersona;
@@ -559,6 +559,48 @@ pub struct MemoryProposalDecisionResponse {
     pub proposal_id: String,
     pub status: MemoryProposalStatus,
     pub updated_doc: Option<MemoryDoc>,
+}
+
+/// Request payload for `POST /api/memory/docs` — create or update a manual Factory Memory note
+/// (or Memory-Injected Skill) directly in the operator's Git-backed `memory_root` and SQLite FTS5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpsertMemoryDocRequest {
+    /// Durable memory layer (`global` | `project` | `repository` | `workflow_type` | `persona`).
+    pub layer: MemoryLayer,
+    /// Canonical scope identifier: `"global"`, `project.id`/`project.slug`, `repo.id`/`repo.slug`,
+    /// `workflow_family`, or `persona.id`.
+    pub scope_id: String,
+    /// Relative filename/subpath inside the scope (e.g. `invariants.md`, `skills/api-rules/SKILL.md`)
+    /// OR canonical project-qualified path (e.g. `projects/todo/invariants.md`).
+    pub rel_path: String,
+    /// Full Markdown/YAML document body (non-empty, <= 256 KiB).
+    pub content: String,
+    /// Optional owning project ID/slug used to select a custom `memory_root` (when disambiguating
+    /// a `repository` slug shared across projects or writing global/workflow/persona docs into a
+    /// project's custom `memory_root`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    /// When `false` (create), fails with 409 Conflict if the file already exists; when `true`
+    /// (edit), overwrites atomically in place.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryDocActionResponse {
+    pub ok: bool,
+    pub doc: MemoryDoc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteMemoryDocResponse {
+    pub ok: bool,
+    pub deleted_id: String,
+    pub rel_path: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -144,6 +144,7 @@ Deep-link directly to any pillar via `/hub?tab=projects|personas|harnesses|workf
    </picture>
 
 4. **Memory & Awareness (`/hub?tab=memory`):**
+   - **Manual Memory Notes (`+ New Memory Note` / `Edit` / `Delete`):** Click **`+ New Memory Note`** (or call `POST /api/memory/docs` and `DELETE /api/memory/docs/{id}`) to author, edit, or delete durable notes — and `kind: skill` Memory-Injected Skills via the built-in `SKILL.md` template — across `global`, `project`, `repository`, `workflow_type`, and `persona` layers. Writes atomically to `memory_root` and indexes into SQLite FTS5 immediately without restarting `factoryd` (`in_repo` docs remain strictly read-only).
    - **Awareness Feed:** Tier-3 `auto_with_awareness` journal showing status pills (`Needs Review`, `Acknowledged`, `Reverted`, `Revert Conflict`), target layer, path, commit SHA, diff preview, and 1-click **`Acknowledge`** / **`Revert Commit`** (truthfully surfacing `revert_conflict` warnings).
    - **Memory Promotion Proposals:** Tier-2 `approval_gate` queue with **`Accept & Promote`** / **`Reject`**.
    - **6-Dimension Orthogonal Memory Explorer:** Filters `snapshot.memory_docs` by dimension (`Global · Strict PR`, `Project · Approval Gate`, `Repository · Approval Gate`, `WorkflowType · Auto + Awareness`, `Persona · Auto + Awareness`, `Task · Ephemeral / Run`) and source (`Factory Memory Repo` vs. `In-Repo (Read-Only)`).

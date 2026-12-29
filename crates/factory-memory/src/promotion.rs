@@ -123,6 +123,131 @@ pub fn apply_memory_promotion(
     )
 }
 
+/// Directly create or atomically overwrite a durable Factory Memory note (`global`, `project`,
+/// `repository`, `workflow_type`, or `persona`) under `repo.root()` using the exact same
+/// containment, symlink, size, and per-target lock invariants as `apply_memory_promotion`.
+pub fn write_memory_doc_direct(
+    repo: &MemoryRepository,
+    layer: MemoryLayer,
+    target_slug: &str,
+    scope_owner_id: &str,
+    target_path: &str,
+    content: &str,
+    overwrite: bool,
+) -> MemoryResult<MemoryDoc> {
+    if !layer.is_durable() {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.to_string(),
+            reason: "Ephemeral Task memory cannot be written as a durable Factory Memory document"
+                .into(),
+        });
+    }
+    if layer == MemoryLayer::Global && (target_slug != "global" || scope_owner_id != "global") {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.to_string(),
+            reason: "Global layer documents must use canonical scope_id and target_slug `global`"
+                .into(),
+        });
+    }
+    if content.trim().is_empty() {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.to_string(),
+            reason: "memory document content must not be empty".into(),
+        });
+    }
+    if content.contains('\0') {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.to_string(),
+            reason: "memory document content must not contain NUL bytes".into(),
+        });
+    }
+    let normalized_content = if content.ends_with('\n') {
+        content.to_string()
+    } else {
+        format!("{content}\n")
+    };
+    if normalized_content.len() as u64 > MAX_MEMORY_FILE_BYTES {
+        return Err(MemoryError::FileTooLarge {
+            path: target_path.to_string(),
+            size: normalized_content.len() as u64,
+            max: MAX_MEMORY_FILE_BYTES,
+        });
+    }
+
+    let abs_target = resolve_safe_promotion_target(repo.root(), layer, target_slug, target_path)?;
+    if let Some(parent) = abs_target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _target_lock = acquire_target_lock(&abs_target)?;
+
+    match fs::symlink_metadata(&abs_target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MemoryError::SymlinkNotAllowed(
+                    abs_target.to_string_lossy().into_owned(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(MemoryError::UnsafePath {
+                    path: target_path.to_string(),
+                    reason: "target path exists and is not a regular file".into(),
+                });
+            }
+            if !overwrite {
+                return Err(MemoryError::AlreadyExists {
+                    path: target_path.to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(MemoryError::Io(err)),
+    }
+
+    write_file_atomic(&abs_target, normalized_content.as_bytes())?;
+    load_doc_from_file(repo.root(), &abs_target, layer, scope_owner_id)
+}
+
+/// Safely delete a durable Factory Memory document under `repo.root()` using strict layer/slug
+/// containment, symlink refusal, and per-target OS locking. Returns `Ok(true)` if removed or
+/// `Ok(false)` if already absent.
+pub fn delete_memory_doc_direct(
+    repo: &MemoryRepository,
+    layer: MemoryLayer,
+    target_slug: &str,
+    target_path: &str,
+) -> MemoryResult<bool> {
+    if !layer.is_durable() {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.to_string(),
+            reason: "Ephemeral Task memory cannot be deleted from durable Factory Memory".into(),
+        });
+    }
+    let abs_target = resolve_safe_promotion_target(repo.root(), layer, target_slug, target_path)?;
+    if abs_target.parent().is_none_or(|p| !p.exists()) {
+        return Ok(false);
+    }
+    let _target_lock = acquire_target_lock(&abs_target)?;
+    match fs::symlink_metadata(&abs_target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MemoryError::SymlinkNotAllowed(
+                    abs_target.to_string_lossy().into_owned(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(MemoryError::UnsafePath {
+                    path: target_path.to_string(),
+                    reason: "target path is not a regular file".into(),
+                });
+            }
+            fs::remove_file(&abs_target)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(MemoryError::Io(err)),
+    }
+}
+
 pub(crate) struct TargetFileLock {
     file: File,
 }

@@ -7,7 +7,7 @@ use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use factory_domain::*;
 use factory_engine::{BundleBuilder, FactoryEngine, StartRequirementInput};
@@ -170,6 +170,8 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/prs/{id}/merge", post(post_merge_pr))
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
+        .route("/api/memory/docs", post(post_upsert_memory_doc))
+        .route("/api/memory/docs/{id}", delete(delete_memory_doc_route))
         .route(
             "/api/memory/proposals/{id}/accept",
             post(post_accept_memory_proposal),
@@ -5012,6 +5014,134 @@ async fn get_memory_search(
     Ok(Json(MemorySearchResponse {
         query: trimmed.to_string(),
         results,
+    }))
+}
+
+async fn post_upsert_memory_doc(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpsertMemoryDocRequest>,
+) -> ApiResult<Json<MemoryDocActionResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Creating or editing Factory Memory notes is disabled in --demo mode.".into(),
+        ));
+    }
+    let _sync_read = state.memory_sync_lock.read().await;
+    let (mem_root, target_slug, scope_owner_id, canonical_rel_path) =
+        state.resolve_manual_memory_doc_target(&req)?;
+
+    // Ensure `mem_root` exists if this is the very first manual note — checking `symlink_metadata`
+    // first so a dangling symlink at `mem_root` is never followed by `create_dir_all`!
+    match std::fs::symlink_metadata(&mem_root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ApiError::BadRequest(format!(
+                "refusing to write into symlinked memory_root `{mem_root}`"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&mem_root).map_err(|e| {
+                ApiError::Internal(format!("failed to create memory_root `{mem_root}`: {e}"))
+            })?;
+        }
+        Err(err) => {
+            return Err(ApiError::Internal(format!(
+                "failed to inspect memory_root `{mem_root}`: {err}"
+            )));
+        }
+    }
+    let mem_repo = MemoryRepository::open(&mem_root)?;
+    let canonical_root = mem_repo.root().to_path_buf();
+    let target_key = canonical_memory_target_key(
+        &canonical_root,
+        req.layer,
+        &target_slug,
+        &canonical_rel_path,
+    );
+    let target_lock = state.memory_target_lock(&target_key)?;
+    let _target_guard = target_lock.lock().await;
+
+    let mut doc = factory_memory::write_memory_doc_direct(
+        &mem_repo,
+        req.layer,
+        &target_slug,
+        &scope_owner_id,
+        &canonical_rel_path,
+        &req.content,
+        req.overwrite,
+    )?;
+    doc.scope_id = scope_owner_id.clone();
+    doc.id = canonical_memory_doc_id(&canonical_root, &scope_owner_id, doc.layer, &doc.rel_path);
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.upsert_memory_doc(&doc)?;
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_doc_saved".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(MemoryDocActionResponse { ok: true, doc }))
+}
+
+async fn delete_memory_doc_route(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+) -> ApiResult<Json<DeleteMemoryDocResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Deleting Factory Memory notes is disabled in --demo mode.".into(),
+        ));
+    }
+    validate_safe_id(&doc_id, "memory_doc_id")?;
+    let _sync_read = state.memory_sync_lock.read().await;
+
+    let doc = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store
+            .list_memory_docs()?
+            .into_iter()
+            .find(|d| d.id == doc_id)
+            .ok_or_else(|| ApiError::NotFound(format!("memory_doc `{doc_id}`")))?
+    };
+
+    let (mem_root, target_slug) = state.resolve_existing_memory_doc_location(&doc)?;
+    let mem_repo = MemoryRepository::open(&mem_root)?;
+    let canonical_root = mem_repo.root().to_path_buf();
+    let target_key =
+        canonical_memory_target_key(&canonical_root, doc.layer, &target_slug, &doc.rel_path);
+    let target_lock = state.memory_target_lock(&target_key)?;
+    let _target_guard = target_lock.lock().await;
+
+    let _ = factory_memory::delete_memory_doc_direct(
+        &mem_repo,
+        doc.layer,
+        &target_slug,
+        &doc.rel_path,
+    )?;
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        store.delete_memory_doc(&doc.id)?;
+    }
+
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_doc_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeleteMemoryDocResponse {
+        ok: true,
+        deleted_id: doc.id,
+        rel_path: doc.rel_path,
     }))
 }
 

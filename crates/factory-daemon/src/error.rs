@@ -98,6 +98,7 @@ impl IntoResponse for ApiError {
                 | EngineError::InvalidState(_),
             ) => (StatusCode::BAD_REQUEST, "invalid_engine_input"),
             Self::Engine(_) => (StatusCode::INTERNAL_SERVER_ERROR, "engine_error"),
+            Self::Memory(MemoryError::AlreadyExists { .. }) => (StatusCode::CONFLICT, "conflict"),
             Self::Memory(
                 MemoryError::UnsafePath { .. }
                 | MemoryError::SymlinkNotAllowed(_)

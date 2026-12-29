@@ -4211,6 +4211,205 @@ mod tests {
             .expect("reconciled legacy awareness event MUST revert cleanly");
         assert_eq!(reverted_ev.status, MemoryAwarenessStatus::Reverted);
 
+        // Manual Factory Memory Note CRUD (`POST /api/memory/docs` + `DELETE /api/memory/docs/{id}`):
+        // 1. Create a Project Memory note via shorthand filename (`invariants.md`) -> auto-qualified & FTS5 searchable!
+        let create_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            layer: MemoryLayer::Project,
+                            scope_id: "aifactory-todoapp".into(),
+                            rel_path: "invariants.md".into(),
+                            content: "# Todoapp API & Testability Invariants\n\n- Every API response MUST include X-Todo-Protocol: v2.\n".into(),
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_note_resp.status(), StatusCode::OK);
+        let created_note: MemoryDocActionResponse = serde_json::from_slice(
+            &axum::body::to_bytes(create_note_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            created_note.doc.rel_path,
+            "projects/aifactory-todoapp/invariants.md"
+        );
+        assert_eq!(created_note.doc.scope_id, solo_proj_id);
+        assert!(
+            mem_root
+                .join("projects/aifactory-todoapp/invariants.md")
+                .is_file()
+        );
+
+        // 2. Duplicate create with `overwrite: false` returns 409 Conflict!
+        let dup_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "invariants.md".into(),
+                            content: "# Duplicate".into(),
+                            project_id: None,
+                            overwrite: false,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_note_resp.status(), StatusCode::CONFLICT);
+
+        // 3. Edit with `overwrite: true` updates disk + FTS5 immediately (searchable via /api/memory/search)!
+        let edit_note_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "projects/aifactory-todoapp/invariants.md".into(),
+                            content:
+                                "# Todoapp Invariants\n\n- CanaryToken9911 MUST appear in header.\n"
+                                    .into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit_note_resp.status(), StatusCode::OK);
+        let search_resp = build_app(state2.clone())
+            .oneshot(
+                Request::get("/api/memory/search?q=CanaryToken9911")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_res: MemorySearchResponse = serde_json::from_slice(
+            &axum::body::to_bytes(search_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            search_res
+                .results
+                .iter()
+                .any(|d| d.id == created_note.doc.id),
+            "edited manual memory note must be immediately searchable in FTS5"
+        );
+
+        // 4. Rejects path traversal & cross-layer prefix mismatch with 400 BadRequest!
+        let bad_path_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            layer: MemoryLayer::Project,
+                            scope_id: solo_proj_id.clone(),
+                            rel_path: "../evil.md".into(),
+                            content: "# Bad".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_path_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Strict `scan_all_with_owners` produces the EXACT same canonical `MemoryDoc.id`!
+        let scanned_after_manual = factory_memory::MemoryRepository::open(&mem_root)
+            .unwrap()
+            .scan_all_with_owners(&hints)
+            .unwrap();
+        assert!(
+            scanned_after_manual
+                .iter()
+                .any(|d| d.id == created_note.doc.id && d.rel_path == created_note.doc.rel_path),
+            "manual doc ID must match strict disk scan 1-for-1"
+        );
+
+        // 6. DELETE /api/memory/docs/{id} removes both the file on disk and the SQLite/FTS5 row!
+        let del_resp = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/memory/docs/{}", created_note.doc.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(
+            !mem_root
+                .join("projects/aifactory-todoapp/invariants.md")
+                .exists()
+        );
+        assert!(
+            !state2
+                .store
+                .lock()
+                .unwrap()
+                .list_memory_docs()
+                .unwrap()
+                .iter()
+                .any(|d| d.id == created_note.doc.id)
+        );
+
+        // 7. Refuses deleting read-only `in_repo` docs with 400 BadRequest!
+        let ro_doc = MemoryDoc {
+            id: "mem-in-repo-ro-1".into(),
+            layer: MemoryLayer::Repository,
+            source_kind: MemorySourceKind::InRepo,
+            scope_id: solo_repo_id.clone(),
+            rel_path: "AGENTS.md".into(),
+            title: "AGENTS".into(),
+            body: "# Agents".into(),
+            content_sha256: "abc".into(),
+            updated_at_ms: 710,
+        };
+        state2
+            .store
+            .lock()
+            .unwrap()
+            .upsert_memory_doc(&ro_doc)
+            .unwrap();
+        let del_ro = build_app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/memory/docs/mem-in-repo-ro-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ro.status(), StatusCode::BAD_REQUEST);
+
         // P1 #3: Retryable Git error during PendingWrite recovery MUST keep status `PendingWrite`
         // (NOT prematurely mark `Failed`), and succeed once Git is available again!
         let prop_retryable = MemoryProposal {

@@ -16,6 +16,7 @@ import type {
 	DeleteHarnessProfileResponse,
 	DeleteNodeGroupResponse,
 	DeletePersonaResponse,
+	DeleteMemoryDocResponse,
 	DeletePluginProfileResponse,
 	DeleteProjectResponse,
 	FactorySettings,
@@ -50,6 +51,7 @@ import type {
 	ListRequirementsResponse,
 	ListRunCommentsResponse,
 	MemoryAwarenessActionResponse,
+	MemoryDocActionResponse,
 	MemoryProposalDecisionResponse,
 	MemorySearchResponse,
 	MergePrRequest,
@@ -107,6 +109,7 @@ import type {
 	UpdateProjectResponse,
 	UpdateRepositorySettingsRequest,
 	UpdateRepositorySettingsResponse,
+	UpsertMemoryDocRequest,
 	UpsertPluginProfileRequest,
 	WorkflowCatalogResponse
 } from './generated';
@@ -545,6 +548,32 @@ export const factoryApi = {
 		return fetchJson<MemorySearchResponse>(`${base}/api/memory/search?${params.toString()}`, {
 			signal
 		});
+	},
+
+	async upsertMemoryDoc(
+		payload: UpsertMemoryDocRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<MemoryDocActionResponse> {
+		return fetchJson<MemoryDocActionResponse>(`${base}/api/memory/docs`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async deleteMemoryDoc(
+		docId: string,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	): Promise<DeleteMemoryDocResponse> {
+		return fetchJson<DeleteMemoryDocResponse>(
+			`${base}/api/memory/docs/${encodeURIComponent(docId)}`,
+			{
+				method: 'DELETE',
+				signal
+			}
+		);
 	},
 
 	async acceptMemoryProposal(
