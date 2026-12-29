@@ -951,7 +951,27 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
         "sibling non-terminal Run sharing requirement_id MUST block Rex session teardown"
     );
 
-    // Mark sibling terminal too, then test `bridge-cursor.json` takeover guard!
+    let valid_cursor = |takeover: bool| {
+        serde_json::json!({
+            "inboxOffset": 0,
+            "lastProcessedSeq": 0,
+            "initialPromptSent": true,
+            "takeoverActive": takeover,
+            "stageCompleted": true,
+            "completedVerdict": "pass",
+            "pendingCompletion": null,
+            "cumulativeCostUsd": 0.0,
+            "budgetExhausted": false,
+            "aborted": false,
+            "modelIndex": 0,
+            "failoverExhausted": false
+        })
+        .to_string()
+    };
+
+    // Mark sibling terminal too, and attach a cleaned handled attempt on the sibling sharing
+    // the exact same `session_id` with `takeoverActive: true` in its cursor -> P0 #2 MUST block!
+    let sibling_att_id = "att-sibling-shared-sess".to_string();
     {
         let s = state.store.lock().unwrap();
         let mut sib = s
@@ -962,19 +982,24 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
             .unwrap();
         sib.status = RunStatus::Completed;
         s.upsert_run(&sib).unwrap();
+        let orig_att = s
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        let sib_att = StageAttempt {
+            id: sibling_att_id.clone(),
+            run_id: sibling_run_id.clone(),
+            status: StageAttemptStatus::Succeeded,
+            ..orig_att
+        };
+        s.upsert_stage_attempt(&sib_att).unwrap();
+        s.mark_attempt_pane_cleaned(&sibling_att_id, 1005).unwrap();
     }
-    let stage_dir = work_dir.join("stages").join(&started.attempt_id);
-    std::fs::create_dir_all(&stage_dir).unwrap();
-    std::fs::write(
-        stage_dir.join("bridge-cursor.json"),
-        serde_json::json!({
-            "lastSeq": 1,
-            "takeoverActive": true,
-            "seenCmdIds": []
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let sib_stage_dir = work_dir.join("stages").join(&sibling_att_id);
+    std::fs::create_dir_all(&sib_stage_dir).unwrap();
+    std::fs::write(sib_stage_dir.join("bridge-cursor.json"), valid_cursor(true)).unwrap();
     assert!(
         !state
             .engine
@@ -984,9 +1009,115 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
     );
     assert!(
         killed_sessions.lock().unwrap().is_empty(),
-        "bridge-cursor takeoverActive=true MUST block Rex session teardown"
+        "P0 #2: sibling Run sharing session_id with takeoverActive=true MUST block teardown!"
     );
-    let _ = std::fs::remove_file(stage_dir.join("bridge-cursor.json"));
+    // Flip sibling cursor to valid `takeoverActive: false` -> sibling no longer vetoes!
+    std::fs::write(
+        sib_stage_dir.join("bridge-cursor.json"),
+        valid_cursor(false),
+    )
+    .unwrap();
+
+    // P0 #1: Aborted handle-less ambiguous spawn (`spawn_started_at_ms` set, `mux_handle: None`)
+    // MUST block teardown even when an earlier handled attempt is already cleaned!
+    let ambig_att_id = "att-ambig-spawn-no-handle".to_string();
+    {
+        let s = state.store.lock().unwrap();
+        let mut orig_att = s
+            .list_stage_attempts(Some(&started.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started.attempt_id)
+            .unwrap();
+        orig_att.id = ambig_att_id.clone();
+        orig_att.attempt_no = 2;
+        orig_att.status = StageAttemptStatus::Queued;
+        orig_att.mux_handle = None;
+        orig_att.ended_at_ms = None;
+        s.upsert_stage_attempt(&orig_att).unwrap();
+        // Temporarily mark run Running to enter spawn_started_at_ms via canonical store API, then abort.
+        let mut run = s
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == started.run_id)
+            .unwrap();
+        run.status = RunStatus::Running;
+        s.upsert_run(&run).unwrap();
+        let admitted = s
+            .try_admit_harness_attempt_atomic(
+                &started.run_id,
+                &ambig_att_id,
+                "local",
+                None,
+                None,
+                None,
+                None,
+                false,
+                &[],
+                1009,
+            )
+            .unwrap();
+        assert_eq!(admitted, factory_store::HarnessAdmissionOutcome::Admitted);
+        let spawn_marked = s
+            .mark_harness_spawn_started_atomic(&started.run_id, &ambig_att_id, 1010)
+            .unwrap();
+        assert_eq!(spawn_marked, factory_store::SpawnStartOutcome::Marked);
+        orig_att.status = StageAttemptStatus::Aborted;
+        orig_att.ended_at_ms = Some(1011);
+        s.upsert_stage_attempt(&orig_att).unwrap();
+        run.status = RunStatus::Completed;
+        s.upsert_run(&run).unwrap();
+        assert_eq!(
+            s.list_started_spawn_attempt_ids(&started.run_id).unwrap(),
+            vec![ambig_att_id.clone()]
+        );
+    }
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        killed_sessions.lock().unwrap().is_empty(),
+        "P0 #1: aborted handle-less ambiguous spawn MUST block session teardown!"
+    );
+    // Resolve the ambiguous spawn exit so we can verify the remaining guards cleanly.
+    state
+        .store
+        .lock()
+        .unwrap()
+        .mark_attempt_process_exited_only(&ambig_att_id, 1012)
+        .unwrap();
+
+    // P2: Valid bridge-cursor with `takeoverActive: true` blocks teardown; malformed cursor ALSO
+    // blocks teardown; identical valid cursor with `takeoverActive: false` allows teardown!
+    let stage_dir = work_dir.join("stages").join(&started.attempt_id);
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join("bridge-cursor.json"), valid_cursor(true)).unwrap();
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        killed_sessions.lock().unwrap().is_empty(),
+        "valid bridge-cursor takeoverActive=true MUST block Rex session teardown"
+    );
+    std::fs::write(stage_dir.join("bridge-cursor.json"), "{\"corrupt\":true}").unwrap();
+    assert!(
+        !state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started.run_id)
+            .await
+            .unwrap()
+    );
+    // Restore valid `takeoverActive: false` cursor -> now eligible!
+    std::fs::write(stage_dir.join("bridge-cursor.json"), valid_cursor(false)).unwrap();
 
     // 3. Transient `kill_session` failure MUST NOT mark run closed -> allows retry!
     *fail_kill_session.lock().unwrap() = true;
@@ -1035,6 +1166,87 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
             .unwrap()
     );
     assert_eq!(killed_sessions.lock().unwrap().len(), 1);
+
+    // 5. P1 #2 & P1 #3: Real operator `POST /api/runs/{id}/abort` leaves an unconsumed Aborted
+    //    attempt with a retained `Exited` pane (and no `pane_cleaned_at_ms`). Calling
+    //    `cleanup_finished_run_mux_sessions` MUST archive `terminal.ansi`, close the block, AND
+    //    kill the enclosing Rex session!
+    let start2_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/requirements/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "project_id": created.project.id,
+                        "title": "Aborted run cleanup test",
+                        "description": "Verify operator abort archives pane and kills Rex session",
+                        "target_repo_ids": [created.repositories[0].id],
+                        "workflow_id": "default-sdlc-v1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start2_resp.status(), StatusCode::OK);
+    let started2: StartRequirementResponse = serde_json::from_slice(
+        &axum::body::to_bytes(start2_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let abort_session_id = {
+        let s = state.store.lock().unwrap();
+        s.list_stage_attempts(Some(&started2.run_id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == started2.attempt_id)
+            .unwrap()
+            .mux_handle
+            .unwrap()
+            .session_id
+    };
+    let abort_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/runs/{}/abort", started2.run_id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"operator test abort"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abort_resp.status(), StatusCode::OK);
+    // Simulate unexpected-exit marker set WITHOUT `pane_cleaned_at_ms` (retained Exited pane — P1 #2)!
+    state
+        .store
+        .lock()
+        .unwrap()
+        .mark_attempt_process_exited_only(&started2.attempt_id, 2000)
+        .unwrap();
+
+    assert!(
+        state
+            .engine
+            .cleanup_finished_run_mux_sessions(&state.store, &started2.run_id)
+            .await
+            .unwrap(),
+        "aborted run with retained Exited pane MUST archive terminal.ansi, close block, and kill session!"
+    );
+    let abort_ansi = work_dir
+        .join("stages")
+        .join(&started2.attempt_id)
+        .join("terminal.ansi");
+    assert!(
+        abort_ansi.is_file(),
+        "P1 #2: retained Exited pane scrollback MUST be archived BEFORE killing enclosing session!"
+    );
+    assert!(
+        killed_sessions.lock().unwrap().contains(&abort_session_id),
+        "P1 #3: aborted run enclosing Rex session MUST be killed!"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

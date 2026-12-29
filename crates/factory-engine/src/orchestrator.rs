@@ -111,6 +111,9 @@ pub struct FactoryEngine {
     pr_plugins: std::sync::RwLock<PrPluginRegistry>,
     /// Per-`ExternalWait` last poll timestamp (ms) enforcing configured `poll_interval_secs` (P1 #1).
     wait_last_polled_ms: Mutex<std::collections::BTreeMap<String, i64>>,
+    /// Per-`(node_id, session_label)` async locks serializing `ensure_session`+`spawn_block`
+    /// against terminal-Run `kill_session` teardown so concurrent sibling launches can NEVER race!
+    session_lifecycle_locks: Mutex<std::collections::BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn with_store<T>(
@@ -140,7 +143,20 @@ impl FactoryEngine {
             local_registry_root,
             pr_plugins: std::sync::RwLock::new(PrPluginRegistry::new()),
             wait_last_polled_ms: Mutex::new(std::collections::BTreeMap::new()),
+            session_lifecycle_locks: Mutex::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    fn session_lifecycle_lock(&self, session_label: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{}:{}", self.transport.node_id().0, session_label);
+        let mut map = self
+            .session_lifecycle_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn pr_plugin_registry_snapshot(&self) -> PrPluginRegistry {
@@ -1626,7 +1642,7 @@ impl FactoryEngine {
             }
         };
 
-        let pre_spawn_res: EngineResult<(String, SpawnSpec, String)> = async {
+        let pre_spawn_res: EngineResult<(String, String, SpawnSpec, String)> = async {
 
             let (all_docs, fts_hits) = with_store(store, |s| {
             let all_docs = s.list_memory_docs()?;
@@ -2038,24 +2054,41 @@ impl FactoryEngine {
         let spawn_spec =
             self.harness
                 .build_spawn_spec(&launch_cfg, &prepared, &session_label, &window_label)?;
-        let mux_session = self
-            .mux
-            .ensure_session(&session_label, &active_workspace.active_cwd)
-            .await?;
-        Ok((mux_session, spawn_spec, published.bundle_hash))
+        Ok((
+            session_label,
+            active_workspace.active_cwd.clone(),
+            spawn_spec,
+            published.bundle_hash,
+        ))
         }
         .await;
 
         // P0 #1: Release `admitted_at_ms` STRICTLY on pre-spawn preparation errors (BEFORE
         // `mark_harness_spawn_started_atomic` / `mux.spawn_block` is ever entered!).
-        let (mux_session, spawn_spec, bundle_hash) = match pre_spawn_res {
-            Ok(triple) => triple,
+        let (session_label, active_cwd, spawn_spec, bundle_hash) = match pre_spawn_res {
+            Ok(quad) => quad,
             Err(err) => {
                 let _ = crate::admission::StageAdmissionController::release_reservation(
                     store,
                     &attempt.id,
                 );
                 return Err(err);
+            }
+        };
+
+        // Serialize session acquisition (`ensure_session` + `spawn_block` + SQLite handle persist)
+        // against finished-Run `kill_session` teardown for the same `(node_id, session_label)`!
+        let session_lock = self.session_lifecycle_lock(&session_label);
+        let _session_guard = session_lock.lock().await;
+
+        let mux_session = match self.mux.ensure_session(&session_label, &active_cwd).await {
+            Ok(sid) => sid,
+            Err(err) => {
+                let _ = crate::admission::StageAdmissionController::release_reservation(
+                    store,
+                    &attempt.id,
+                );
+                return Err(err.into());
             }
         };
 
@@ -12979,7 +13012,7 @@ impl FactoryEngine {
                         return Ok(false);
                     }
                     with_store(store, |s| {
-                        s.mark_attempt_process_exited_only(&att.id, now_ms)?;
+                        s.mark_attempt_pane_cleaned(&att.id, now_ms)?;
                         Ok(())
                     })?;
                     let _ = self
@@ -13017,7 +13050,7 @@ impl FactoryEngine {
         }
 
         with_store(store, |s| {
-            s.mark_attempt_process_exited_only(&att.id, now_ms)?;
+            s.mark_attempt_pane_cleaned(&att.id, now_ms)?;
             Ok(())
         })?;
         // Best-effort immediate session teardown once the final pane of a terminal Run is closed;
@@ -13028,33 +13061,241 @@ impl FactoryEngine {
         Ok(true)
     }
 
-    /// Inspect whether a finished (terminal) Run is eligible to tear down its enclosing Rex /
-    /// multiplexer session(s) on this node.
+    /// Reconcile any uncleaned terminal stage panes on a **terminal** Run (including:
+    /// - operator-aborted attempts that never had `consumed_at_ms` set, AND
+    /// - unexpectedly-exited attempts whose `process_exited_at_ms` was recorded without archiving
+    ///   scrollback or closing their retained `--keep-open` Rex block).
     ///
-    /// Strict fail-closed invariants:
-    /// - Run must be terminal (`Completed` | `Failed` | `Cancelled`) and not already marked closed.
-    /// - Zero attempts or Changes of the Run may be in `PausedForTakeover` (SQLite OR `bridge-cursor.json`).
-    /// - Every attempt of the Run with a `mux_handle` must already be terminal AND `process_exited`
-    ///   (so every stage's `terminal.ansi` scrollback is archived and its block is closed first).
-    /// - No other non-terminal Run may share `requirement_id`, `session_id`, or `session_label`,
-    ///   and no attempt of another Run referencing the same `session_id`/`session_label` may still
-    ///   be non-exited or in `PausedForTakeover`.
-    async fn check_finished_run_session_cleanup_eligible(
+    /// Strictly respects Human Takeover (SQLite + `bridge-cursor.json`), never kills a still-Running
+    /// pane, archives available scrollback to `terminal.ansi`, closes the block, and marks
+    /// `pane_cleaned_at_ms` once confirmed closed/Missing.
+    async fn reconcile_terminal_run_uncleaned_panes(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
-    ) -> EngineResult<Option<Vec<String>>> {
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        const MAX_TERMINAL_ARCHIVE_BYTES: usize = 512 * 1024;
         let local_node_id = self.transport.node_id().clone();
-        let pre = with_store(store, |s| {
+        let candidates: Vec<(StageAttempt, MuxHandle)> = with_store(store, |s| {
+            let Some(run) = s.list_runs()?.into_iter().find(|r| r.id == run_id) else {
+                return Ok(Vec::new());
+            };
+            if !matches!(
+                run.status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            ) {
+                return Ok(Vec::new());
+            }
+            let atts = s.list_stage_attempts(Some(run_id))?;
+            if atts
+                .iter()
+                .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+                || s.list_changes(Some(run_id), None)?
+                    .iter()
+                    .any(|c| c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for att in atts {
+                let Some(handle) = att.mux_handle.clone() else {
+                    continue;
+                };
+                if handle.node_id != local_node_id {
+                    continue;
+                }
+                let att_terminal = matches!(
+                    att.status,
+                    StageAttemptStatus::Succeeded
+                        | StageAttemptStatus::Failed
+                        | StageAttemptStatus::Aborted
+                );
+                if att_terminal && !s.is_attempt_pane_cleaned(&att.id)? {
+                    out.push((att, handle));
+                }
+            }
+            Ok(out)
+        })?;
+
+        for (att, handle) in candidates {
+            if self
+                .assert_bridge_cursor_not_takeover(store, &att.id)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let status = match self.mux.block_status(&handle).await {
+                Ok(st) => st,
+                Err(_) => continue,
+            };
+            match status {
+                factory_mux::BlockStatus::Running => {
+                    // Process has not exited yet (e.g. abort command still settling) -> wait!
+                    continue;
+                }
+                factory_mux::BlockStatus::Missing => {
+                    let still_ok = with_store(store, |s| {
+                        let run_ok = s
+                            .list_runs()?
+                            .into_iter()
+                            .find(|r| r.id == run_id)
+                            .is_some_and(|r| {
+                                matches!(
+                                    r.status,
+                                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                                )
+                            });
+                        let att_ok = s
+                            .list_stage_attempts(Some(run_id))?
+                            .into_iter()
+                            .find(|a| a.id == att.id)
+                            .is_some_and(|a| a.mux_handle.as_ref() == Some(&handle));
+                        let no_takeover = !s
+                            .list_stage_attempts(Some(run_id))?
+                            .iter()
+                            .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+                            && !s
+                                .list_changes(Some(run_id), None)?
+                                .iter()
+                                .any(|c| c.status == ChangeStatus::PausedForTakeover);
+                        Ok(run_ok && att_ok && no_takeover)
+                    })?;
+                    if still_ok
+                        && self
+                            .assert_bridge_cursor_not_takeover(store, &att.id)
+                            .await
+                            .is_ok()
+                    {
+                        with_store(store, |s| {
+                            s.mark_attempt_pane_cleaned(&att.id, now_ms)?;
+                            Ok(())
+                        })?;
+                    }
+                }
+                factory_mux::BlockStatus::Exited { .. } => {
+                    let stage_dir = self.stage_dir_for_attempt(store, &att.id);
+                    let archive_path = stage_dir.join("terminal.ansi");
+                    match self.mux.capture(&handle, CaptureFormat::Vt, false).await {
+                        Ok(ansi) => {
+                            if !ansi.is_empty() {
+                                let slice = if ansi.len() > MAX_TERMINAL_ARCHIVE_BYTES {
+                                    let mut start = ansi.len() - MAX_TERMINAL_ARCHIVE_BYTES;
+                                    while start < ansi.len() && !ansi.is_char_boundary(start) {
+                                        start += 1;
+                                    }
+                                    &ansi[start..]
+                                } else {
+                                    ansi.as_str()
+                                };
+                                self.transport.ensure_dir(&stage_dir).await?;
+                                self.transport
+                                    .write_file_atomic(&archive_path, slice.as_bytes())
+                                    .await?;
+                            }
+                        }
+                        Err(_) => {
+                            if !matches!(
+                                self.mux.block_status(&handle).await,
+                                Ok(factory_mux::BlockStatus::Missing)
+                            ) {
+                                continue;
+                            }
+                        }
+                    }
+
+                    let still_ok = with_store(store, |s| {
+                        let run_ok = s
+                            .list_runs()?
+                            .into_iter()
+                            .find(|r| r.id == run_id)
+                            .is_some_and(|r| {
+                                matches!(
+                                    r.status,
+                                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                                )
+                            });
+                        let att_ok = s
+                            .list_stage_attempts(Some(run_id))?
+                            .into_iter()
+                            .find(|a| a.id == att.id)
+                            .is_some_and(|a| a.mux_handle.as_ref() == Some(&handle));
+                        let no_takeover = !s
+                            .list_stage_attempts(Some(run_id))?
+                            .iter()
+                            .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+                            && !s
+                                .list_changes(Some(run_id), None)?
+                                .iter()
+                                .any(|c| c.status == ChangeStatus::PausedForTakeover);
+                        Ok(run_ok && att_ok && no_takeover)
+                    })?;
+                    if !still_ok
+                        || self
+                            .assert_bridge_cursor_not_takeover(store, &att.id)
+                            .await
+                            .is_err()
+                    {
+                        continue;
+                    }
+
+                    let kill_ok = self.mux.kill_block(&handle).await.is_ok();
+                    let confirmed_closed = if kill_ok {
+                        true
+                    } else {
+                        matches!(
+                            self.mux.block_status(&handle).await,
+                            Ok(factory_mux::BlockStatus::Missing)
+                        )
+                    };
+                    if confirmed_closed {
+                        with_store(store, |s| {
+                            s.mark_attempt_pane_cleaned(&att.id, now_ms)?;
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronous SQLite eligibility snapshot for terminal-Run session teardown.
+    /// Returns `Ok(Some((sessions_by_id_and_label, all_cursor_attempt_ids)))` when eligible:
+    /// - Target Run is terminal (`Completed` | `Failed` | `Cancelled`), not yet closed, and has
+    ///   ZERO unresolved ambiguous spawns (`list_started_spawn_attempt_ids`).
+    /// - Every local handled attempt on the target Run has `pane_cleaned_at_ms` set (proof that
+    ///   `terminal.ansi` archival & block closure completed, not merely unexpected-exit observation).
+    /// - Every sibling/sharing Run (matching `requirement_id`, `session_id`, or `session_label`)
+    ///   is ALSO terminal, has zero unresolved ambiguous spawns, zero SQLite takeover states (Run,
+    ///   attempts, or Changes), and zero uncleaned handled panes — and ALL of its handled attempt
+    ///   IDs are included in `all_cursor_attempt_ids` for `bridge-cursor.json` verification (P0 #2)!
+    #[allow(clippy::type_complexity)]
+    fn evaluate_finished_run_session_cleanup_sync(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+    ) -> EngineResult<Option<(Vec<(String, String)>, Vec<String>)>> {
+        let local_node_id = self.transport.node_id().clone();
+        with_store(store, |s| {
             let all_runs = s.list_runs()?;
             let Some(run) = all_runs.iter().find(|r| r.id == run_id) else {
                 return Ok(None);
             };
-            let is_terminal = matches!(
-                run.status,
-                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-            );
-            if !is_terminal || s.is_run_mux_session_closed(run_id)? {
+            let is_terminal = |st: RunStatus| {
+                matches!(
+                    st,
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                )
+            };
+            if !is_terminal(run.status) || s.is_run_mux_session_closed(run_id)? {
+                return Ok(None);
+            }
+
+            // P0 #1: Reject cleanup (including the zero-handle fast path!) whenever this Run has
+            // any unresolved ambiguous handle-less spawn (`list_started_spawn_attempt_ids`).
+            if !s.list_started_spawn_attempt_ids(run_id)?.is_empty() {
                 return Ok(None);
             }
 
@@ -13072,25 +13313,26 @@ impl FactoryEngine {
                 return Ok(None);
             }
 
-            // Every attempt with a mux handle must have finished pane archival & block exit first.
             let mut local_sessions: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
             let mut has_any_mux_handle = false;
             let mut has_remote_mux_handle = false;
-            let mut attempt_ids_with_mux: Vec<String> = Vec::new();
+            let mut cursor_attempt_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+
             for att in &run_attempts {
                 let Some(ref handle) = att.mux_handle else {
                     continue;
                 };
                 has_any_mux_handle = true;
-                attempt_ids_with_mux.push(att.id.clone());
+                cursor_attempt_ids.insert(att.id.clone());
                 let att_terminal = matches!(
                     att.status,
                     StageAttemptStatus::Succeeded
                         | StageAttemptStatus::Failed
                         | StageAttemptStatus::Aborted
                 );
-                if !att_terminal || !s.is_attempt_process_exited(&att.id)? {
+                if !att_terminal || !s.is_attempt_pane_cleaned(&att.id)? {
                     return Ok(None);
                 }
                 if handle.node_id == local_node_id {
@@ -13103,32 +13345,9 @@ impl FactoryEngine {
             }
 
             if !has_any_mux_handle {
-                // Zero mux handles ever spawned for this terminal Run -> mark closed cleanly.
                 return Ok(Some((Vec::new(), Vec::new())));
             }
             if has_remote_mux_handle || local_sessions.is_empty() {
-                return Ok(None);
-            }
-
-            // Shared-session safety: NEVER kill a Rex session while another non-terminal Run shares
-            // the same Requirement (and thus session label `<project>-<req>`) or while any other Run
-            // has an active / un-exited / takeover attempt referencing the same session_id or label!
-            let non_terminal_other_runs: std::collections::BTreeSet<String> = all_runs
-                .iter()
-                .filter(|other| {
-                    other.id != run_id
-                        && !matches!(
-                            other.status,
-                            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-                        )
-                })
-                .map(|r| r.id.clone())
-                .collect();
-            if all_runs.iter().any(|other| {
-                other.id != run_id
-                    && other.requirement_id == run.requirement_id
-                    && non_terminal_other_runs.contains(&other.id)
-            }) {
                 return Ok(None);
             }
 
@@ -13140,7 +13359,15 @@ impl FactoryEngine {
                 .filter(|lbl| !lbl.is_empty())
                 .collect();
 
+            // Collect ALL sibling/sharing Run IDs (matching `requirement_id`, `session_id`, or `session_label`).
             let all_attempts = s.list_stage_attempts(None)?;
+            let mut sharing_run_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for other in &all_runs {
+                if other.id != run_id && other.requirement_id == run.requirement_id {
+                    sharing_run_ids.insert(other.id.clone());
+                }
+            }
             for other_att in &all_attempts {
                 if other_att.run_id == run_id {
                     continue;
@@ -13154,54 +13381,85 @@ impl FactoryEngine {
                 let matches_session = session_ids_set.contains(other_h.session_id.as_str())
                     || (!other_h.session_label.is_empty()
                         && session_labels_set.contains(other_h.session_label.as_str()));
-                if !matches_session {
-                    continue;
+                if matches_session {
+                    sharing_run_ids.insert(other_att.run_id.clone());
                 }
-                let other_run_active = non_terminal_other_runs.contains(&other_att.run_id);
-                let other_att_takeover = other_att.status == StageAttemptStatus::PausedForTakeover;
-                let other_att_live = !s.is_attempt_process_exited(&other_att.id)?;
-                if other_run_active || other_att_takeover || other_att_live {
+            }
+
+            // P0 #1 & P0 #2: Apply the EXACT same full fail-closed checks to EVERY sharing Run
+            // (terminal status, zero ambiguous spawns, zero Run/Attempt/Change takeover, all
+            // matching panes cleaned, and include all handled attempts for bridge-cursor checks!).
+            for other_run_id in &sharing_run_ids {
+                let Some(other_run) = all_runs.iter().find(|r| &r.id == other_run_id) else {
+                    return Ok(None);
+                };
+                if !is_terminal(other_run.status) {
                     return Ok(None);
                 }
+                if !s.list_started_spawn_attempt_ids(other_run_id)?.is_empty() {
+                    return Ok(None);
+                }
+                if s.list_changes(Some(other_run_id), None)?
+                    .iter()
+                    .any(|c| c.status == ChangeStatus::PausedForTakeover)
+                {
+                    return Ok(None);
+                }
+                for other_att in all_attempts.iter().filter(|a| &a.run_id == other_run_id) {
+                    if other_att.status == StageAttemptStatus::PausedForTakeover {
+                        return Ok(None);
+                    }
+                    let Some(ref other_h) = other_att.mux_handle else {
+                        continue;
+                    };
+                    if other_h.node_id != local_node_id {
+                        continue;
+                    }
+                    let matches_session = session_ids_set.contains(other_h.session_id.as_str())
+                        || (!other_h.session_label.is_empty()
+                            && session_labels_set.contains(other_h.session_label.as_str()));
+                    if matches_session {
+                        if !s.is_attempt_pane_cleaned(&other_att.id)? {
+                            return Ok(None);
+                        }
+                        cursor_attempt_ids.insert(other_att.id.clone());
+                    }
+                }
             }
 
-            let session_ids: Vec<String> = local_sessions.into_keys().collect();
-            Ok(Some((session_ids, attempt_ids_with_mux)))
-        })?;
-
-        let Some((session_ids, attempt_ids_with_mux)) = pre else {
-            return Ok(None);
-        };
-        for att_id in &attempt_ids_with_mux {
-            if self
-                .assert_bridge_cursor_not_takeover(store, att_id)
-                .await
-                .is_err()
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(session_ids))
+            // Sort `(session_id, session_label)` deterministically by `(session_label, session_id)`
+            // so per-label lock acquisition order is always canonical!
+            let mut pairs: Vec<(String, String)> = local_sessions.into_iter().collect();
+            pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            Ok(Some((pairs, cursor_attempt_ids.into_iter().collect())))
+        })
     }
 
     /// Tear down the enclosing Rex/multiplexer session(s) for a terminal Run once all of its stage
     /// panes have archived `terminal.ansi` and exited — removing the idle default shell tab left
-    /// behind by `rex new`. Returns `Ok(true)` if at least one session was killed (or confirmed
-    /// absent) and the Run was marked closed.
+    /// behind by `rex new`.
+    ///
+    /// Serializes against concurrent `launch_stage_attempt` (`ensure_session` + `spawn_block`) via
+    /// `session_lifecycle_locks` keyed by `(node_id, session_label)` and performs synchronous
+    /// SQLite revalidation immediately before each `kill_session` call.
     pub async fn cleanup_finished_run_mux_sessions(
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
     ) -> EngineResult<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let Some(session_ids) = self
-            .check_finished_run_session_cleanup_eligible(store, run_id)
-            .await?
+        // P1 #2 & P1 #3: First archive & close any exited uncleaned panes belonging to this
+        // terminal Run (covering both operator-aborted runs and retained unexpected-exit panes).
+        self.reconcile_terminal_run_uncleaned_panes(store, run_id, now_ms)
+            .await?;
+
+        let Some((session_pairs, _)) =
+            self.evaluate_finished_run_session_cleanup_sync(store, run_id)?
         else {
             return Ok(false);
         };
 
-        if session_ids.is_empty() {
+        if session_pairs.is_empty() {
             with_store(store, |s| {
                 s.mark_run_mux_session_closed(run_id, now_ms)?;
                 Ok(())
@@ -13209,21 +13467,49 @@ impl FactoryEngine {
             return Ok(false);
         }
 
-        // Revalidate eligibility immediately before calling `kill_session` so a concurrent
-        // resubmission or takeover arriving between cursor checks and teardown is never clobbered!
-        let Some(revalidated_ids) = self
-            .check_finished_run_session_cleanup_eligible(store, run_id)
-            .await?
-        else {
-            return Ok(false);
-        };
-
         let mut all_killed = true;
-        for session_id in &revalidated_ids {
+        let mut killed_any = false;
+        for (session_id, session_label) in &session_pairs {
+            let session_lock = self.session_lifecycle_lock(session_label);
+            let _session_guard = session_lock.lock().await;
+
+            // Step 1: Under the per-label session lock, inspect cursor files for target + all sharing Runs.
+            let Some((rechecked_pairs, cursor_attempt_ids)) =
+                self.evaluate_finished_run_session_cleanup_sync(store, run_id)?
+            else {
+                return Ok(false);
+            };
+            if !rechecked_pairs.iter().any(|(sid, _)| sid == session_id) {
+                continue;
+            }
+            for att_id in &cursor_attempt_ids {
+                if self
+                    .assert_bridge_cursor_not_takeover(store, att_id)
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            }
+
+            // Step 2: Synchronous SQLite revalidation IMMEDIATELY AFTER cursor I/O and BEFORE
+            // calling `kill_session` (without holding SQLite mutex across `.await`)!
+            let Some((final_pairs, _)) =
+                self.evaluate_finished_run_session_cleanup_sync(store, run_id)?
+            else {
+                return Ok(false);
+            };
+            if !final_pairs.iter().any(|(sid, _)| sid == session_id) {
+                continue;
+            }
+
             if self.mux.kill_session(session_id).await.is_err() {
                 all_killed = false;
+            } else {
+                killed_any = true;
             }
         }
+
         if !all_killed {
             return Ok(false);
         }
@@ -13232,7 +13518,7 @@ impl FactoryEngine {
             s.mark_run_mux_session_closed(run_id, now_ms)?;
             Ok(())
         })?;
-        Ok(!revalidated_ids.is_empty())
+        Ok(killed_any)
     }
 
     async fn teardown_stuck_attempt_pane_safe(
