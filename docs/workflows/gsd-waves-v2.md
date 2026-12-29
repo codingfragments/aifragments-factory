@@ -6,7 +6,7 @@
 |---|---|
 | **Workflow ID** | `gsd-waves-v2` |
 | **Workflow Family** | `gsd-waves` |
-| **Branch Strategy** | **`stacked`** (`start_next_after: push_pr`, `restack_timing: on_parent_merge`, `retarget_base: true`) |
+| **Branch Strategy** | **`stacked`** (`start_next_after: push_pr`, `restack_timing: on_parent_merge`, `retarget_base: true`, `restack_verifier_persona: test-verifier`) |
 | **Change Execution** | **`dependency_dag`** (`plan.yaml#changes`, parallel wave fan-out) |
 | **Human Gates** | 2 (`plan_signoff`, `uat_signoff`) + head-bound `merge` confirm |
 | **External Wait Sensors** | 1 (`pr_review_wait` via `pr-sensor`, 90 s poll) |

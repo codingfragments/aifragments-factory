@@ -7,4 +7,10 @@ export type StackedDeliveryConfig = { start_next_after: string, restack_timing: 
  * parent, automatically run local `test_review` on the child (catching semantic breakages
  * like renamed helpers even without remote CI, and routing failures back to `implement` — Track 2C).
  */
-verify_after_restack: boolean, };
+verify_after_restack: boolean, 
+/**
+ * Optional persona override used for `post_restack_verify` runs (e.g. `test-verifier` so
+ * clean-rebase checks run build/lint/tests on a fast verifier model instead of repeating a
+ * full adversarial first-pass review). When omitted, falls back to `test_review`'s persona.
+ */
+restack_verifier_persona?: string, };

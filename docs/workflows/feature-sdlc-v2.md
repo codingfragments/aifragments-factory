@@ -67,7 +67,7 @@ flowchart LR
 | `enqueue` | `human` | `intake` | — | Confirm target repos, priority, overrides | `start -> discover`, `cancel -> $cancelled` |
 | `discover` | `harness` | `discover` | `staff-explorer` | `discovery.md` | `pass -> discuss` |
 | `discuss` | `harness` | `discover` | `staff-architect` | `decisions.md`, `ask`/`brief`/`grill` (questions batched into as few calls as possible, up to four questions each) | `pass -> plan`, `re_discover -> discover` |
-| `plan` | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` | `pass -> plan_signoff` |
+| `plan` | `harness` | `plan` | `staff-architect` | `plan.md`, `plan.yaml` (requires Change 1 to wire a canonical test/smoke command on greenfield/untested repos) | `pass -> plan_signoff` |
 | `plan_signoff` | `human` | `plan` | — | Reviews `plan.md`, `plan.yaml` (`allow_plan_edit: true`) | `approve -> execute_changes`, `revise -> plan`, `back_to_discuss -> discuss`, `cancel -> $cancelled` |
 | `execute_changes` | `change_loop` | `implement` | — | `source: plan.yaml#changes`, `sequential` | `all_merged -> doc`, `plan_invalidated -> plan` |
 | `doc` | `harness` | `done` | `docs-curator` | `docs-summary.md`, `memory-proposals.json` | `pass -> $completed` |
@@ -75,8 +75,8 @@ flowchart LR
 ### Inner Change Loop (`execute_changes`)
 | Stage ID | Kind | Column | Persona | Key Outputs / Checks | Transitions |
 |---|---|---|---|---|---|
-| `implement` | `harness` | `implement` | `careful-implementer` | `install-log.txt`, `check-output.txt`, `smoke-report.md`, `evidence-manifest.json`, `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
-| `test_review` | `harness` | `verify` | `adversarial-reviewer` | `tests`, `cross-arch`, `living-docs`; consumes implementer evidence (task memory `change.evidence` + evidence artifacts) and spot-checks instead of re-deriving | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
+| `implement` | `harness` | `implement` | `careful-implementer` | `check-output.txt`, `evidence-manifest.json` (plus conditional `install-log.txt` when manifests/lockfiles change, `smoke-report.md` for UI Changes), `in_repo_memory_editable: true` | `pass -> test_review`, `plan_broken -> $replan` |
+| `test_review` | `harness` | `verify` | `adversarial-reviewer` *(or `test-verifier` on clean `post_restack_verify`)* | `verification-report.md`, `arch-check.json`; reuses fresh deterministic check logs (`change.evidence`), independently verifies behavioral/UI edge cases, delta-diffs on remediation cycles | `pass -> pr_signoff`, `backtrack_implement -> implement`, `backtrack_plan -> $replan` |
 | `pr_signoff` | `human` | `pr_and_merge` | — | Reviews `review.md`, `engine-arch-check.json`, `docs-diff.md` | `approve -> push_pr`, `revise -> implement` |
 | `push_pr` | `harness` | `pr_and_merge` | `release-operator` | `pr-result.json` | `pass -> pr_review_wait` |
 | `pr_review_wait` | `wait` | `pr_and_merge` | — | `pr-sensor` (90 s) | `approved_and_green -> merge`, `merged_externally -> $change_done`, feedback -> `implement`, `restack_conflict -> conflict_resolve` |
@@ -86,26 +86,50 @@ flowchart LR
 
 ---
 
-## Evidence-Based Verification (v2 playbook behavior)
+## Evidence-Based & Tiered Verification (v2 playbook behavior)
 
-To keep the adversarial `test_review` stage (historically ~80-85% of per-run token cost) efficient,
-the loop splits evidence production from adversarial review:
+To keep `test_review` fast and economical without sacrificing bug-catching rigor, the playbook
+draws a strict boundary between **deterministic command logs** and **adversarial behavioral
+verification**, and tiers clean-rebase re-verifies:
 
-- **`implement` produces machine evidence:** batched build/lint/test output saved as
-  `check-output.txt`, plus a fresh-clone dependency-install smoke saved as `install-log.txt`,
-  summarized in `evidence-manifest.json` (task memory `change.evidence`, written by the stage's
-  `write` list). Before completing, it self-audits the diff against every declared project-scope
-  memory invariant (naming, test-id, and convention rules) and runs one headless browser smoke
-  pass for UI-facing Changes, recording observed behavior in a textual `smoke-report.md` with
-  screenshot file paths referenced as plain strings.
-- **`test_review` consumes that evidence** via task memory and `factory_read_artifact` and only
-  spot-checks claims where evidence is missing, stale, or suspect; full re-derivation happens
-  solely when evidence does not cover the acceptance criteria. Adversarial effort concentrates on
-  the Change diff, edge cases, cross-architecture impact, and independent runtime verification of
-  UI-facing acceptance criteria.
+- **`plan` scaffolds a reusable test/smoke harness:** for greenfield or untested repositories,
+  Change 1 must wire a single canonical verification command (e.g. `pnpm test` / `pnpm smoke`)
+  that subsequent Changes extend instead of reinventing throwaway `/tmp` scripts.
+- **`implement` produces clean-worktree machine evidence AFTER all edits:** self-audits the diff
+  against every declared project-scope memory invariant, fixes violations, and commits cleanly
+  first; only then runs batched build/lint/test commands and saves raw output as
+  `check-output.txt`, summarized with per-repo `HEAD` SHA(s) and clean-worktree confirmation in
+  `evidence-manifest.json` (task memory `change.evidence`). A fresh-clone dependency install smoke
+  (`install-log.txt`) runs **only when dependency manifests or lockfiles changed**. For UI-facing
+  Changes, runs one headless browser smoke pass (textual `smoke-report.md` with screenshot paths
+  as plain strings).
+- **`test_review` reuses deterministic logs ONLY on clean matching worktrees, and never
+  rubber-stamps prose claims:** when every affected repository worktree is clean
+  (`git status --porcelain` empty), matches the per-repo `HEAD` SHA(s) in `evidence-manifest.json`,
+  and `check-output.txt` (plus `install-log.txt` if lockfiles changed) is clean, the reviewer skips
+  re-running static/build commands — otherwise it re-runs them directly. It **always**
+  independently verifies logic edge cases, declared memory invariants, state round-trips,
+  cross-architecture boundaries, and UI layout/geometry/touch behavior.
+- **Baseline-gated remediation delta-diff & concise policy-safe outputs:** when a completed prior
+  `verification-report.md` exists with a verified baseline SHA and open blockers, `test_review`
+  reviews the remediation delta and full modified files since that baseline, re-verifies prior
+  blockers, and applies the same clean-worktree evidence-reuse rule without re-auditing untouched
+  files (if no completed baseline exists, such as a crash retry or post-conflict review, it runs a
+  full review). Outputs are trimmed to concise `verification-report.md` + concise
+  `arch-check.json` (`{"verdict":"pass","violations":[]}` when clean, preserving ALL identified
+  architectural violations including inferred advisories for `strict_arch_blocking`, with terse
+  one-sentence summaries; unused `test-report.json` removed).
+- **Tiered `post_restack_verify` (`restack_verifier_persona: test-verifier`):** when stacked PRs
+  rebase **Git-cleanly** with `verify_after_restack: true`, the coordinator runs `test-verifier`
+  scoped to compile/lint/test and parent-interaction regressions rather than repeating a full
+  adversarial audit. (Any rebase conflict still routes through `conflict_resolve` ->
+  `merge_verify` -> full `adversarial-reviewer`.)
 - **`discuss` batches interactivity:** clarifying questions are batched into as few `factory_ask`
   calls as possible (up to four questions per call, per the worker bridge contract) unless a
   genuinely new fork emerges from the answers.
+- **`doc` compounds reusable verification commands & tool paths:** `docs-curator` proposes
+  discovered test commands and local tool/browser paths into Repo/Project Memory so future runs
+  skip environment rediscovery.
 
 ## Ask-Gate Timeout (`ask_gate_timeout_secs`)
 

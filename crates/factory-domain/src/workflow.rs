@@ -246,6 +246,12 @@ pub struct StackedDeliveryConfig {
     /// like renamed helpers even without remote CI, and routing failures back to `implement` — Track 2C).
     #[serde(default)]
     pub verify_after_restack: bool,
+    /// Optional persona override used for `post_restack_verify` runs (e.g. `test-verifier` so
+    /// clean-rebase checks run build/lint/tests on a fast verifier model instead of repeating a
+    /// full adversarial first-pass review). When omitted, falls back to `test_review`'s persona.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub restack_verifier_persona: Option<String>,
 }
 
 impl Default for StackedDeliveryConfig {
@@ -256,6 +262,7 @@ impl Default for StackedDeliveryConfig {
             retarget_base: true,
             push_mode: default_push_mode(),
             verify_after_restack: false,
+            restack_verifier_persona: None,
         }
     }
 }
