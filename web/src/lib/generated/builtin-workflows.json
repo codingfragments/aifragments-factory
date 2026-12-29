@@ -297,7 +297,7 @@
         "persona": "staff-architect",
         "harness": null,
         "prompt": null,
-        "instructions": "Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`, `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is already crystal clear. Batch every clarifying question into ONE `factory_ask` call per stage (a single interactive round-trip); only re-engage interactively when a genuinely new fork emerges from the operator's answers. Emit `decisions.md` capturing locked decisions and non-goals.",
+        "instructions": "Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`, `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is already crystal clear. Batch clarifying questions into as few `factory_ask` calls as possible (up to four questions per call); only re-engage interactively when a genuinely new fork emerges from the operator's answers. Emit `decisions.md` capturing locked decisions and non-goals.",
         "max_retries": 3,
         "max_cycles": null,
         "interactive_tools": [
@@ -489,7 +489,7 @@
             "persona": "careful-implementer",
             "harness": null,
             "prompt": null,
-            "instructions": "Implement strictly the current Change's scope in the isolated worktree following project and repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback` and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and targeted tests in batched commands, saving their output as evidence artifacts: `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint, and test output). Before completing, self-audit the diff against every declared project-scope memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing Changes run one headless browser smoke pass covering the touched flows and screenshot key states so verification can trust runtime behavior without re-deriving it. Emit `evidence-manifest.json` capturing each evidence artifact (path, command, outcome claim) so verification can consume your evidence instead of re-deriving it.",
+            "instructions": "Implement strictly the current Change's scope in the isolated worktree following project and repository memory rules. If remediating prior review or PR feedback, call `factory_get_feedback` and `factory_read_artifact` first so every blocker is addressed cleanly. Run build, lint, and targeted tests in batched commands, saving their output as evidence artifacts: `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint, and test output). Before completing, self-audit the diff against every declared project-scope memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing Changes run one headless browser smoke pass covering the touched flows and record the observed behavior as a textual `smoke-report.md` (with screenshot file paths referenced as plain strings). Emit `evidence-manifest.json` capturing each evidence artifact (path, command, outcome claim) so verification can consume your evidence instead of re-deriving it.",
             "max_retries": 4,
             "max_cycles": null,
             "interactive_tools": [],
@@ -535,7 +535,8 @@
                 }
               ],
               "write": [
-                "task.change.impl_notes"
+                "task.change.impl_notes",
+                "task.change.evidence"
               ],
               "propose_promotions": [],
               "in_repo_memory_editable": true

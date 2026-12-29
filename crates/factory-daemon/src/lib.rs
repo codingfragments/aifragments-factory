@@ -654,7 +654,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let transport = Arc::new(LocalTransport::local());
+        let transport = Arc::new(DelayedOrFailingTransport::new(0));
         let store = FactoryStore::open_in_memory().unwrap();
         demo::seed_demo(&store).unwrap();
         let state = AppState::new(
@@ -667,12 +667,16 @@ mod tests {
         );
 
         let now_ms = chrono::Utc::now().timestamp_millis();
-        // Run A: timeout enabled (1s) + WaitingForHuman attempt hosting an expired and a fresh ask
-        // gate. Run B: timeout disabled (0). Run C: timeout enabled but attempt PausedForTakeover.
+        // Run A: timeout enabled (300s) + WaitingForHuman attempt hosting an expired, a fresh, and
+        // a delivery-failure ask gate. Run B: timeout disabled (0). Run C: timeout enabled but
+        // attempt ALREADY PausedForTakeover in SQLite. Run D: timeout enabled, attempt still
+        // Running in SQLite but with an UN-INGESTED HumanTakeoverStarted event in events.jsonl
+        // (simulates a takeover written while the daemon was offline).
         let run_specs = [
-            ("run-ask-timeout-a", 1i64),
+            ("run-ask-timeout-a", 300i64),
             ("run-ask-timeout-b", 0),
-            ("run-ask-timeout-c", 1),
+            ("run-ask-timeout-c", 300),
+            ("run-ask-timeout-d", 300),
         ];
         {
             let s = state.store.lock().unwrap();
@@ -734,6 +738,12 @@ mod tests {
                 StageAttemptStatus::PausedForTakeover,
             ))
             .unwrap();
+            s.upsert_stage_attempt(&mk_attempt(
+                "att-ask-timeout-d",
+                "run-ask-timeout-d",
+                StageAttemptStatus::WaitingForHuman,
+            ))
+            .unwrap();
         }
 
         let ask_req = |gate_id: &str, created_at_ms: i64| {
@@ -752,10 +762,20 @@ mod tests {
             })
         };
         let gates = [
-            ("att-ask-timeout-a", "gate-ask-expired-a", now_ms - 10_000),
+            ("att-ask-timeout-a", "gate-ask-expired-a", now_ms - 600_000),
             ("att-ask-timeout-a", "gate-ask-fresh-a", now_ms),
-            ("att-ask-timeout-b", "gate-ask-disabled-b", now_ms - 10_000),
-            ("att-ask-timeout-c", "gate-ask-paused-c", now_ms - 10_000),
+            (
+                "att-ask-timeout-a",
+                "gate-ask-delivery-fail-a",
+                now_ms - 600_000,
+            ),
+            ("att-ask-timeout-b", "gate-ask-disabled-b", now_ms - 600_000),
+            ("att-ask-timeout-c", "gate-ask-paused-c", now_ms - 600_000),
+            (
+                "att-ask-timeout-d",
+                "gate-ask-uningested-takeover-d",
+                now_ms - 600_000,
+            ),
         ];
         for (attempt_id, gate_id, created_at_ms) in &gates {
             let stage_dir = state.stage_dir(attempt_id).unwrap();
@@ -793,11 +813,34 @@ mod tests {
             );
         }
 
-        // Sweep 1: ONLY the expired, enabled, non-paused ask gate auto-resolves.
+        // Inject the un-ingested offline takeover for run D AFTER gate reconciliation so the
+        // takeover event sits in events.jsonl while SQLite still says WaitingForHuman.
+        let takeover_event = serde_json::to_string(&HarnessEvent::HumanTakeoverStarted {
+            trigger: "rex_pane_keyboard_input".into(),
+            ts_ms: now_ms,
+        })
+        .unwrap();
+        transport
+            .append_line(
+                &state
+                    .stage_dir("att-ask-timeout-d")
+                    .unwrap()
+                    .join("events.jsonl"),
+                &takeover_event,
+            )
+            .await
+            .unwrap();
+
+        // P0-1 regression setup: force response-file writes to fail for the FIRST sweep so the
+        // delivery-fail gate resolves but stays undelivered (repairable).
+        transport.fail_atomic_writes.store(true, Ordering::SeqCst);
+
+        // Sweep 1: ONLY the expired, enabled, non-paused ask gates auto-resolve (expired-a and
+        // delivery-fail-a; both count as timed out even though delivery-fail's write fails).
         assert_eq!(
             watcher::timeout_expired_ask_gates(&state).await.unwrap(),
-            1,
-            "exactly the expired enabled ask gate must time out"
+            2,
+            "exactly the two expired enabled ask gates must time out"
         );
 
         let gate_status = |gate_id: &str| {
@@ -811,37 +854,47 @@ mod tests {
                 .find(|g| g.id == gate_id)
                 .unwrap()
         };
-        let expired = gate_status("gate-ask-expired-a");
-        assert_eq!(expired.status, GateStatus::Resolved);
-        let response = expired.response.expect("timeout response recorded");
-        assert_eq!(response["timeout"], serde_json::json!(true));
-        assert_eq!(response["timeout_secs"], serde_json::json!(1));
-        assert!(
-            response["answers"]["q1"]["custom"]
-                .as_str()
+        // P0-1: with writes failing, BOTH resolved timeout gates stay resolved-but-undelivered
+        // (repairable) — never marked delivered without a successful atomic write.
+        for gate_id in ["gate-ask-expired-a", "gate-ask-delivery-fail-a"] {
+            let g = gate_status(gate_id);
+            assert_eq!(g.status, GateStatus::Resolved, "{gate_id}");
+            let resp = g.response.expect("timeout response recorded");
+            assert_eq!(resp["timeout"], serde_json::json!(true));
+            assert_eq!(resp["timeout_secs"], serde_json::json!(300));
+            assert!(
+                resp["answers"]["q1"]["custom"]
+                    .as_str()
+                    .unwrap()
+                    .contains("TIMEOUT"),
+                "{gate_id}: per-question answer must instruct proceed-on-defaults"
+            );
+            let res_file = state
+                .stage_dir("att-ask-timeout-a")
                 .unwrap()
-                .contains("TIMEOUT"),
-            "per-question timeout answer must instruct proceed-on-defaults"
-        );
-        assert!(
-            state
-                .store
-                .lock()
-                .unwrap()
-                .list_undelivered_resolved_gates()
-                .unwrap()
-                .is_empty(),
-            "timed-out gate must be delivered to the worker"
-        );
-        let res_file = state
-            .stage_dir("att-ask-timeout-a")
+                .join(format!("gates/{gate_id}.res.json"));
+            assert!(
+                !res_file.exists(),
+                "{gate_id}: failed write leaves no res.json"
+            );
+        }
+        let mut undelivered_ids: Vec<String> = state
+            .store
+            .lock()
             .unwrap()
-            .join("gates/gate-ask-expired-a.res.json");
-        assert!(res_file.exists(), "worker .res.json must be written");
-        assert!(
-            std::fs::read_to_string(&res_file)
-                .unwrap()
-                .contains("TIMEOUT")
+            .list_undelivered_resolved_gates()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        undelivered_ids.sort();
+        assert_eq!(
+            undelivered_ids,
+            vec![
+                "gate-ask-delivery-fail-a".to_string(),
+                "gate-ask-expired-a".to_string()
+            ],
+            "both failed-delivery gates must remain undelivered for reconcile repair"
         );
 
         for (gate_id, reason) in [
@@ -851,6 +904,10 @@ mod tests {
                 "gate-ask-paused-c",
                 "PausedForTakeover freezes auto-resolve",
             ),
+            (
+                "gate-ask-uningested-takeover-d",
+                "un-ingested takeover event freezes auto-resolve",
+            ),
         ] {
             assert_eq!(
                 gate_status(gate_id).status,
@@ -858,6 +915,57 @@ mod tests {
                 "{gate_id} must stay Pending ({reason})"
             );
         }
+        // P0-2: the sweep's event drain must have ingested the offline takeover for attempt D.
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_stage_attempts(Some("run-ask-timeout-d"))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == "att-ask-timeout-d")
+                .unwrap()
+                .status,
+            StageAttemptStatus::PausedForTakeover,
+            "sweep must drain pending takeover events before deciding"
+        );
+
+        // Repair pass: with the transport healthy again, reconcile delivers BOTH interrupted
+        // timeout deliveries WITHOUT re-resolving (synthetic responses stay intact).
+        transport.fail_atomic_writes.store(false, Ordering::SeqCst);
+        assert_eq!(
+            watcher::reconcile_undelivered_gates(&state).await.unwrap(),
+            2,
+            "reconcile must repair both interrupted timeout deliveries"
+        );
+        for gate_id in ["gate-ask-expired-a", "gate-ask-delivery-fail-a"] {
+            let res_file = state
+                .stage_dir("att-ask-timeout-a")
+                .unwrap()
+                .join(format!("gates/{gate_id}.res.json"));
+            assert!(res_file.exists(), "repair must write {gate_id}.res.json");
+            assert!(
+                std::fs::read_to_string(&res_file)
+                    .unwrap()
+                    .contains("TIMEOUT")
+            );
+            assert_eq!(
+                gate_status(gate_id).response.unwrap()["timeout"],
+                serde_json::json!(true),
+                "repair must not overwrite the synthetic timeout response"
+            );
+        }
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_undelivered_resolved_gates()
+                .unwrap()
+                .is_empty(),
+            "repair must clear the undelivered records"
+        );
 
         // Sweep 2: idempotent — nothing left to time out.
         assert_eq!(

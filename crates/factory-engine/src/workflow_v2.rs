@@ -181,8 +181,8 @@ stages:
     instructions: >-
       Resolve architectural trade-offs and ambiguous requirements with the operator using `factory_ask`,
       `factory_brief`, or `factory_grill` when genuine forks exist. Skip interactive gates if scope is
-      already crystal clear. Batch every clarifying question into ONE `factory_ask` call per stage
-      (a single interactive round-trip); only re-engage interactively when a genuinely new fork
+      already crystal clear. Batch clarifying questions into as few `factory_ask` calls as possible
+      (up to four questions per call); only re-engage interactively when a genuinely new fork
       emerges from the operator's answers. Emit `decisions.md` capturing locked decisions and non-goals.
     memory:
       read:
@@ -252,10 +252,10 @@ stages:
           `install-log.txt` (fresh-clone dependency install smoke) and `check-output.txt` (build, lint,
           and test output). Before completing, self-audit the diff against every declared project-scope
           memory invariant (naming, test-id, and convention rules) and fix violations now; for UI-facing
-          Changes run one headless browser smoke pass covering the touched flows and screenshot key
-          states so verification can trust runtime behavior without re-deriving it. Emit
-          `evidence-manifest.json` capturing each evidence artifact (path, command, outcome claim)
-          so verification can consume your evidence instead of re-deriving it.
+          Changes run one headless browser smoke pass covering the touched flows and record the
+          observed behavior as a textual `smoke-report.md` (with screenshot file paths referenced as
+          plain strings). Emit `evidence-manifest.json` capturing each evidence artifact (path,
+          command, outcome claim) so verification can consume your evidence instead of re-deriving it.
         memory:
           read:
             - { scope: global, max_bytes: 6144 }
@@ -263,7 +263,7 @@ stages:
             - { scope: repo, max_bytes: 12288 }
             - { scope: persona, max_bytes: 6144 }
             - { scope: task, keys: [initiative.plan_spec, change.review_comments], max_bytes: 12288 }
-          write: [task.change.impl_notes]
+          write: [task.change.impl_notes, task.change.evidence]
           in_repo_memory_editable: true
         outputs: [install-log.txt, check-output.txt, evidence-manifest.json]
         transitions:
@@ -3723,6 +3723,83 @@ stages:
             "label: Note Tag\n    default: alpha\n    binds: auto_merge_when_green",
         );
         assert!(parse_and_validate_workflow_v2(&bad_binding_type).is_err());
+    }
+
+    #[test]
+    fn feature_sdlc_evidence_handoff_wiring_is_consistent() {
+        let wf = parse_and_validate_workflow_v2(FEATURE_SDLC_V2_YAML)
+            .expect("built-in feature-sdlc-v2 must parse");
+        // The evidence task-memory key MUST be declared in the change task_memory config...
+        assert!(
+            wf.task_memory
+                .change
+                .iter()
+                .any(|d| d.key == "evidence" && d.file == "evidence-manifest.json"),
+            "task_memory.change must declare key `evidence` -> evidence-manifest.json"
+        );
+        let change_loop = wf
+            .stages
+            .iter()
+            .find(|s| s.id == "execute_changes")
+            .expect("feature-sdlc must declare execute_changes change_loop");
+        let implement = change_loop
+            .stages
+            .iter()
+            .find(|s| s.id == "implement")
+            .expect("change loop must contain implement");
+        let test_review = change_loop
+            .stages
+            .iter()
+            .find(|s| s.id == "test_review")
+            .expect("change loop must contain test_review");
+        // ...written by the implement stage (otherwise the reviewer read is always empty)...
+        assert!(
+            implement
+                .memory
+                .as_ref()
+                .map(|m| m.write.iter().any(|w| w == "task.change.evidence"))
+                .unwrap_or(false),
+            "implement stage must write task.change.evidence"
+        );
+        assert!(
+            implement
+                .outputs
+                .iter()
+                .any(|o| o == "evidence-manifest.json"),
+            "implement stage must declare evidence-manifest.json as an output"
+        );
+        // ...and read by the adversarial verify stage.
+        assert!(
+            test_review
+                .memory
+                .as_ref()
+                .map(|m| m
+                    .read
+                    .iter()
+                    .any(|r| r.keys.iter().any(|k| k == "change.evidence")))
+                .unwrap_or(false),
+            "test_review stage must read change.evidence task memory"
+        );
+        // The verify stage must NOT use `artifact_inputs` (conflict-specific pinned-manifest
+        // machinery) for evidence hand-off.
+        assert!(
+            test_review.artifact_inputs.is_empty(),
+            "test_review must not declare artifact_inputs (conflict-only mechanism)"
+        );
+        // The ask-gate timeout param must exist, default OFF (0), and never be enabled by a
+        // shipped preset.
+        let param = wf
+            .parameters
+            .get("ask_gate_timeout_secs")
+            .expect("ask_gate_timeout_secs param must be declared");
+        assert_eq!(param.param_type, WorkflowParamType::Int);
+        assert_eq!(param.default, WorkflowParamValue::Int(0));
+        assert!(
+            wf.presets
+                .values()
+                .all(|p| !p.values.contains_key("ask_gate_timeout_secs")),
+            "no shipped preset may enable the ask-gate timeout"
+        );
     }
 
     #[test]
