@@ -2527,6 +2527,11 @@ impl FactoryEngine {
                         }
                     }
                 }
+                if workflow.delivery.stacked.verify_after_restack
+                    && let Some(ref pid) = workflow.delivery.stacked.restack_verifier_persona
+                {
+                    let _ = resolve_persona_strict(s, pid.trim())?;
+                }
                 let first_persona_opt = if first_stage.kind == StageKind::Harness {
                     Some(resolve_persona_strict(
                         s,
@@ -3887,9 +3892,10 @@ impl FactoryEngine {
                     )
                     .await?;
                 if let Some(cid) = reverify_stale_change {
-                    let _ = self
-                        .maybe_enqueue_post_restack_verify(store, &run.id, &cid, now_ms)
-                        .await?;
+                    let _ = Box::pin(
+                        self.maybe_enqueue_post_restack_verify(store, &run.id, &cid, now_ms),
+                    )
+                    .await?;
                 }
                 Ok(outcome)
             }
@@ -7743,9 +7749,7 @@ impl FactoryEngine {
         })?;
         let mut launched = 0usize;
         for cid in change_ids {
-            if self
-                .maybe_enqueue_post_restack_verify(store, run_id, &cid, now_ms)
-                .await?
+            if Box::pin(self.maybe_enqueue_post_restack_verify(store, run_id, &cid, now_ms)).await?
             {
                 launched += 1;
             }
@@ -7931,14 +7935,20 @@ impl FactoryEngine {
                     ));
                 }
             };
-            let persona = match resolve_persona_strict(
-                s,
-                verify_stage.persona.as_deref().unwrap_or_default(),
-            ) {
+            let restack_persona_id = wf
+                .delivery
+                .stacked
+                .restack_verifier_persona
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .or(verify_stage.persona.as_deref())
+                .unwrap_or_default();
+            let persona = match resolve_persona_strict(s, restack_persona_id) {
                 Ok(p) => p,
                 Err(err) => {
                     return escalate_unresolvable(format!(
-                        "post-restack verification cannot run for change `{change_id}`: unable to resolve `test_review` persona ({err})"
+                        "post-restack verification cannot run for change `{change_id}`: unable to resolve restack verifier persona `{restack_persona_id}` ({err})"
                     ));
                 }
             };
@@ -16129,6 +16139,11 @@ fn build_v2_stage_prompt(
     if let Some(instr) = combined_instructions {
         out.push_str("\n\n## Stage Instructions\n");
         out.push_str(&instr);
+    }
+    if reason == Some("post_restack_verify") {
+        out.push_str(
+            "\n\n## Post-Restack Verification Scope\nThis Change already passed full verification before its stacked parent updated and rebased Git-cleanly. Focus strictly on verifying build, typecheck, lint, tests, and any semantic interaction with the newly rebased parent commits — do not repeat a full first-pass code audit of untouched code. Backtrack to `implement` only on genuine compile, test, or semantic regressions introduced by the restack.",
+        );
     }
     out.push_str(
         "\n\n## Factory Context Tools (Read-Only, Zero-Network)\nUse `factory_get_run_context`, `factory_get_plan`, `factory_read_artifact` (omit `name` to list prior verified artifacts), and `factory_get_feedback` whenever you need Run/Plan state, prior artifacts, or review/operator feedback without guessing.",

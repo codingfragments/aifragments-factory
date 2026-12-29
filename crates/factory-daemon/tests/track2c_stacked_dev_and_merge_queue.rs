@@ -1096,29 +1096,159 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
         .unwrap();
     assert!(recovered >= 1);
 
-    let store = state.store.lock().unwrap();
-    let pr2_after = store
-        .list_change_repo_prs(Some(&ch2_id))
-        .unwrap()
-        .into_iter()
-        .find(|p| p.id == "pr-2")
-        .unwrap();
-    assert_eq!(pr2_after.restack_state, RestackState::Idle);
-    assert_ne!(
-        pr2_after.expected_head_sha.as_deref(),
-        Some(pr2_initial_sha.as_str()),
-        "PR #2 head SHA should advance after clean eager rebase onto PR #1's review fix"
-    );
+    let (pr2_after, post_verify) = {
+        let store = state.store.lock().unwrap();
+        let pr2_after = store
+            .list_change_repo_prs(Some(&ch2_id))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "pr-2")
+            .unwrap();
+        assert_eq!(pr2_after.restack_state, RestackState::Idle);
+        assert_ne!(
+            pr2_after.expected_head_sha.as_deref(),
+            Some(pr2_initial_sha.as_str()),
+            "PR #2 head SHA should advance after clean eager rebase onto PR #1's review fix"
+        );
 
-    let attempts = store.list_stage_attempts(Some(&run_id)).unwrap();
-    let post_verify = attempts.iter().find(|a| {
-        a.change_id.as_deref() == Some(ch2_id.as_str())
-            && a.stage_id == "test_review"
-            && a.transition_reason.as_deref() == Some("post_restack_verify")
-    });
+        let attempts = store.list_stage_attempts(Some(&run_id)).unwrap();
+        let post_verify = attempts
+            .iter()
+            .find(|a| {
+                a.change_id.as_deref() == Some(ch2_id.as_str())
+                    && a.stage_id == "test_review"
+                    && a.transition_reason.as_deref() == Some("post_restack_verify")
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "verify_after_restack=true MUST automatically launch local test_review after a Git-clean restack; attempts={attempts:?}"
+                )
+            })
+            .clone();
+        assert_eq!(
+            post_verify.persona_id.as_deref(),
+            Some("test-verifier"),
+            "post_restack_verify MUST use delivery.stacked.restack_verifier_persona (`test-verifier`) when configured"
+        );
+        (pr2_after, post_verify)
+    };
+
+    // 4. Verify fallback: when `restack_verifier_persona` is omitted from the pinned workflow,
+    //    a fresh `post_restack_verify` falls back to `test_review`'s declared persona (`adversarial-reviewer`).
+    git(&local, &["checkout", "factory/change-1"]);
+    std::fs::write(local.join("lib.rs"), "pub fn helper_v3() {}\n").unwrap();
+    git(&local, &["add", "."]);
+    git(&local, &["commit", "-m", "pr 1 second fix"]);
+    let pr1_second_fix_sha = git(&local, &["rev-parse", "HEAD"]);
+    git(&local, &["push", "origin", "factory/change-1"]);
+
+    {
+        let store = state.store.lock().unwrap();
+        let mut run = store
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run_id)
+            .unwrap();
+        let mut parsed_wf = parse_and_validate_workflow_v2(&run.workflow_yaml).unwrap();
+        parsed_wf.delivery.stacked.restack_verifier_persona = None;
+        run.workflow_yaml = serde_yaml::to_string(&parsed_wf).unwrap();
+        store.upsert_run(&run).unwrap();
+        let mut done_pv = post_verify.clone();
+        done_pv.status = StageAttemptStatus::Succeeded;
+        done_pv.verdict = Some(StageVerdict::Pass);
+        done_pv.ended_at_ms = Some(1_700_000_003_500);
+        store.upsert_stage_attempt(&done_pv).unwrap();
+        store
+            .clear_post_restack_verify_if_attempt_matches_atomic(
+                &run_id,
+                &ch2_id,
+                &post_verify.id,
+                1_700_000_003_600,
+            )
+            .unwrap();
+        let mut ch2_re = store
+            .list_changes(Some(&run_id), Some(&plan_id))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch2_id)
+            .unwrap();
+        ch2_re.status = ChangeStatus::WaitingForExternal;
+        ch2_re.current_stage = Some("pr_review_wait".into());
+        store.upsert_change(&ch2_re).unwrap();
+        let mut pr1_re = store
+            .list_change_repo_prs(Some(&ch1_id))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "pr-1")
+            .unwrap();
+        pr1_re.expected_head_sha = Some(pr1_second_fix_sha.clone());
+        pr1_re.remote_head_sha = Some(pr1_second_fix_sha);
+        store.upsert_change_repo_pr(&pr1_re).unwrap();
+        let mut pr2_re = pr2_after.clone();
+        pr2_re.restack_state = RestackState::Pending;
+        store.upsert_change_repo_pr(&pr2_re).unwrap();
+    }
+
+    let recovered2 = state
+        .engine
+        .reconcile_pending_restacks_for_run(&state.store, &run_id, 1_700_000_004_000)
+        .await
+        .unwrap();
+    assert!(recovered2 >= 1);
+
+    {
+        let store = state.store.lock().unwrap();
+        let attempts_after = store.list_stage_attempts(Some(&run_id)).unwrap();
+        let fallback_verify = attempts_after
+            .iter()
+            .filter(|a| {
+                a.change_id.as_deref() == Some(ch2_id.as_str())
+                    && a.stage_id == "test_review"
+                    && a.transition_reason.as_deref() == Some("post_restack_verify")
+            })
+            .max_by_key(|a| a.attempt_no)
+            .expect("second post_restack_verify attempt must be enqueued");
+        assert_ne!(fallback_verify.id, post_verify.id);
+        assert_eq!(
+            fallback_verify.persona_id.as_deref(),
+            Some("adversarial-reviewer"),
+            "omitting restack_verifier_persona MUST fall back to test_review's persona"
+        );
+    }
+
+    // 5. Preflight validation: starting a run with `verify_after_restack: true` and an unknown
+    //    `restack_verifier_persona` MUST fail fast at run start.
+    let bad_restack_yaml = FEATURE_SDLC_V2_YAML.replace(
+        "restack_verifier_persona: test-verifier",
+        "restack_verifier_persona: nonexistent-verifier",
+    );
+    let preflight_err = state
+        .engine
+        .start_requirement(
+            &state.store,
+            factory_engine::StartRequirementInput {
+                project_id: "proj-2c".into(),
+                title: "Bad restack persona".into(),
+                description: "Should fail preflight".into(),
+                target_repo_ids: vec!["repo-2c".into()],
+                work_kind: None,
+                workflow_yaml: Some(bad_restack_yaml),
+                workflow_preset: Some("autopush-stacked".into()),
+                workflow_params: BTreeMap::new(),
+                harness_id: None,
+                node_id: None,
+                node_group_id: None,
+                parent_run_id: None,
+            },
+        )
+        .await
+        .expect_err(
+            "unknown restack_verifier_persona with verify_after_restack=true must fail preflight",
+        );
     assert!(
-        post_verify.is_some(),
-        "verify_after_restack=true MUST automatically launch local test_review after a Git-clean restack; attempts={attempts:?}"
+        preflight_err.to_string().contains("nonexistent-verifier"),
+        "preflight error must name the missing persona; got {preflight_err}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
