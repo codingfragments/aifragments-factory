@@ -4652,6 +4652,29 @@ mod tests {
                 .contains("Legacy Updated In Place")
         );
 
+        // 5d. P1 Blank `doc_id` (`Some("   ")`) fails closed with 400 BadRequest (never falls through to default root!)
+        let blank_doc_id_resp = build_app(state2.clone())
+            .oneshot(
+                Request::post("/api/memory/docs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertMemoryDocRequest {
+                            doc_id: Some("   ".into()),
+                            layer: MemoryLayer::Global,
+                            scope_id: "global".into(),
+                            rel_path: "global/shared-notes.md".into(),
+                            content: "# Should be rejected\n".into(),
+                            project_id: None,
+                            overwrite: true,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank_doc_id_resp.status(), StatusCode::BAD_REQUEST);
+
         // 6. DELETE /api/memory/docs/{id} removes both the file on disk and the SQLite/FTS5 row!
         let del_resp = build_app(state2.clone())
             .oneshot(

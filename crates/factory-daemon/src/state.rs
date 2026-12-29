@@ -874,15 +874,10 @@ impl AppState {
             ));
         }
 
-        // P0 #2 & P1 #2: When `doc_id` is supplied (Edit mode), resolve the EXACT indexed
-        // `MemoryDoc` and its hash-matched canonical `memory_root` + `target_slug` (including
-        // valid legacy `repos/<repo_slug>/...` layouts) so edits can NEVER target another root!
-        if let Some(raw_doc_id) = req
-            .doc_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        // P0 #2 & P1 #2: When `doc_id` is supplied (even if blank — fail closed!), resolve the
+        // EXACT indexed `MemoryDoc` and its hash-matched canonical `memory_root` + `target_slug`!
+        if let Some(raw_doc_id) = req.doc_id.as_deref() {
+            let raw_doc_id = raw_doc_id.trim();
             validate_safe_id(raw_doc_id, "doc_id")?;
             if !req.overwrite {
                 return Err(ApiError::BadRequest(
