@@ -327,6 +327,10 @@
 			memoryResultsSnapshotGen = -1;
 			memoryResultsDocsRev = '';
 			memorySearchSeq += 1;
+			memoryDocModalOpen = false;
+			editingMemoryDoc = null;
+			confirmingDeleteMemoryDocId = null;
+			deletingMemoryDocId = null;
 		}
 	});
 

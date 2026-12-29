@@ -734,10 +734,7 @@ fn collect_dir_scoped(
                 path.to_string_lossy().into_owned(),
             ));
         }
-        if meta.is_file()
-            && name_str.starts_with('.')
-            && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
-        {
+        if meta.is_file() && is_scanner_ignored_filename(name_str) {
             continue;
         }
         if meta.is_dir() {
@@ -767,6 +764,10 @@ fn collect_dir_scoped(
         out.push(doc);
     }
     Ok(())
+}
+
+pub(crate) fn is_scanner_ignored_filename(name_str: &str) -> bool {
+    name_str.starts_with('.') && (name_str.ends_with(".lock") || name_str.contains(".tmp."))
 }
 
 pub(crate) fn validate_clean_segment(seg: &str) -> MemoryResult<()> {

@@ -151,6 +151,7 @@
 		formError = null;
 
 		const built = buildUpsertMemoryDocRequest({
+			docId: editing?.id ?? null,
 			layer: layerDraft,
 			scopeId: scopeIdDraft,
 			scopeSlugForPrefix: scopeSlugForPrefix(layerDraft, scopeIdDraft),

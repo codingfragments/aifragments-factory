@@ -873,6 +873,50 @@ impl AppState {
                     .into(),
             ));
         }
+
+        // P0 #2 & P1 #2: When `doc_id` is supplied (Edit mode), resolve the EXACT indexed
+        // `MemoryDoc` and its hash-matched canonical `memory_root` + `target_slug` (including
+        // valid legacy `repos/<repo_slug>/...` layouts) so edits can NEVER target another root!
+        if let Some(raw_doc_id) = req
+            .doc_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_safe_id(raw_doc_id, "doc_id")?;
+            if !req.overwrite {
+                return Err(ApiError::BadRequest(
+                    "editing an existing memory note by doc_id requires overwrite=true".into(),
+                ));
+            }
+            let existing = {
+                let store = self
+                    .store
+                    .lock()
+                    .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+                store
+                    .list_memory_docs()?
+                    .into_iter()
+                    .find(|d| d.id == raw_doc_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("memory_doc `{raw_doc_id}`")))?
+            };
+            let norm_req_rel = req.rel_path.trim().replace('\\', "/");
+            let norm_existing_rel = existing.rel_path.replace('\\', "/");
+            if existing.layer != req.layer
+                || existing.scope_id != req.scope_id.trim()
+                || norm_existing_rel != norm_req_rel
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "edit request (layer={:?}, scope={}, rel_path={}) does not match indexed memory_doc `{raw_doc_id}`",
+                    req.layer,
+                    req.scope_id.trim(),
+                    norm_req_rel
+                )));
+            }
+            let (mem_root, target_slug) = self.resolve_existing_memory_doc_location(&existing)?;
+            return Ok((mem_root, target_slug, existing.scope_id, norm_existing_rel));
+        }
+
         let raw_rel = req.rel_path.trim().replace('\\', "/");
         if raw_rel.is_empty() || raw_rel.starts_with('/') {
             return Err(ApiError::BadRequest(
@@ -1080,31 +1124,30 @@ impl AppState {
             }
         }
         for root_str in &candidate_roots {
-            if let Ok(repo) = MemoryRepository::open(root_str) {
-                let expected_id =
-                    canonical_memory_doc_id(repo.root(), &doc.scope_id, doc.layer, &doc.rel_path);
-                if expected_id == doc.id {
-                    return Ok((root_str.clone(), target_slug));
-                }
+            // Strictly probe ALREADY-EXISTING non-symlink directories (never call
+            // `MemoryRepository::open`, which creates missing directories via `create_dir_all`!).
+            let Ok(meta) = std::fs::symlink_metadata(root_str) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(canon_root) = std::fs::canonicalize(root_str) else {
+                continue;
+            };
+            let expected_id =
+                canonical_memory_doc_id(&canon_root, &doc.scope_id, doc.layer, &doc.rel_path);
+            if expected_id == doc.id {
+                return Ok((root_str.clone(), target_slug));
             }
         }
 
-        // Fallback to owning project's memory_root (or default) if root not yet matched by hash
-        let fallback_root = match doc.layer {
-            MemoryLayer::Project => projects
-                .iter()
-                .find(|p| p.id == doc.scope_id || p.slug == doc.scope_id)
-                .map(|p| p.memory_root.clone())
-                .unwrap_or(default_root),
-            MemoryLayer::Repository => repos
-                .iter()
-                .find(|r| r.id == doc.scope_id || r.slug == doc.scope_id)
-                .and_then(|r| projects.iter().find(|p| p.id == r.project_id))
-                .map(|p| p.memory_root.clone())
-                .unwrap_or(default_root),
-            _ => default_root,
-        };
-        Ok((fallback_root, target_slug))
+        // P0 #1: NEVER fall back to another memory root when no canonical root matches `doc.id`
+        // (prevents deleting or overwriting an unrelated same-path document in another root!).
+        Err(ApiError::Conflict(format!(
+            "cannot locate canonical memory root matching indexed memory_doc `{}` (`{}`); refusing to modify another memory root",
+            doc.id, doc.rel_path
+        )))
     }
 
     /// Execute a full durable `auto_with_awareness` promotion:

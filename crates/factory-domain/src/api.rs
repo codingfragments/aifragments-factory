@@ -566,6 +566,11 @@ pub struct MemoryProposalDecisionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpsertMemoryDocRequest {
+    /// Optional existing indexed `MemoryDoc.id` when editing an existing document in place
+    /// (ensures exact canonical `memory_root` matching across custom roots & legacy repo layouts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub doc_id: Option<String>,
     /// Durable memory layer (`global` | `project` | `repository` | `workflow_type` | `persona`).
     pub layer: MemoryLayer,
     /// Canonical scope identifier: `"global"`, `project.id`/`project.slug`, `repo.id`/`repo.slug`,

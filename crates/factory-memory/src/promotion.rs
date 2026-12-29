@@ -7,9 +7,13 @@ use factory_domain::{MemoryDoc, MemoryLayer, MemoryProposal, MemoryProposalStatu
 
 use crate::error::{MemoryError, MemoryResult};
 use crate::repo::{
-    MAX_MEMORY_FILE_BYTES, MemoryRepository, has_allowed_extension, load_doc_from_file,
-    validate_clean_segment,
+    MAX_MEMORY_FILE_BYTES, MemoryRepository, has_allowed_extension, is_scanner_ignored_filename,
+    load_doc_from_file, validate_clean_segment,
 };
+
+/// Maximum allowed UTF-8 byte size for manually authored Factory Memory documents (256 KiB,
+/// enforced after trailing-newline normalization).
+pub const MAX_MANUAL_MEMORY_DOC_BYTES: u64 = 256 * 1024;
 
 static PROMO_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -166,12 +170,22 @@ pub fn write_memory_doc_direct(
     } else {
         format!("{content}\n")
     };
-    if normalized_content.len() as u64 > MAX_MEMORY_FILE_BYTES {
+    if normalized_content.len() as u64 > MAX_MANUAL_MEMORY_DOC_BYTES {
         return Err(MemoryError::FileTooLarge {
             path: target_path.to_string(),
             size: normalized_content.len() as u64,
-            max: MAX_MEMORY_FILE_BYTES,
+            max: MAX_MANUAL_MEMORY_DOC_BYTES,
         });
+    }
+    // Reject scanner-reserved hidden/temp filenames (and hidden path segments) before writing so
+    // every accepted manual note is guaranteed discoverable on subsequent full rescans (P2).
+    for seg in target_path.split(['/', '\\']) {
+        if seg.starts_with('.') || is_scanner_ignored_filename(seg) {
+            return Err(MemoryError::UnsafePath {
+                path: target_path.to_string(),
+                reason: format!("hidden or scanner-reserved path segment `{seg}` is not allowed"),
+            });
+        }
     }
 
     let abs_target = resolve_safe_promotion_target(repo.root(), layer, target_slug, target_path)?;

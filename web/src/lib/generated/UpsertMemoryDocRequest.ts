@@ -7,6 +7,11 @@ import type { MemoryLayer } from "./MemoryLayer";
  */
 export type UpsertMemoryDocRequest = { 
 /**
+ * Optional existing indexed `MemoryDoc.id` when editing an existing document in place
+ * (ensures exact canonical `memory_root` matching across custom roots & legacy repo layouts).
+ */
+doc_id?: string, 
+/**
  * Durable memory layer (`global` | `project` | `repository` | `workflow_type` | `persona`).
  */
 layer: MemoryLayer, 

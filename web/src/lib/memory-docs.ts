@@ -76,6 +76,7 @@ export function buildMemorySkillTemplate(slug = 'my-skill'): {
 }
 
 export interface MemoryDocDraftInput {
+	docId?: string | null;
 	layer: DurableMemoryLayer;
 	scopeId: string;
 	scopeSlugForPrefix: string;
@@ -96,7 +97,10 @@ export function buildUpsertMemoryDocRequest(
 		return { ok: false, error: 'Global memory notes must use scope `global`.' };
 	}
 
-	const normalizedRel = normalizeMemoryFilename(input.relPath);
+	const editingDocId = input.docId?.trim() || undefined;
+	const normalizedRel = editingDocId
+		? input.relPath.trim().replace(/\\/g, '/')
+		: normalizeMemoryFilename(input.relPath);
 	if (!normalizedRel) {
 		return { ok: false, error: 'Filename / relative path is required (e.g. `invariants.md`).' };
 	}
@@ -117,15 +121,19 @@ export function buildUpsertMemoryDocRequest(
 		};
 	}
 
-	const expectedPrefix = expectedLayerPrefix(input.layer, input.scopeSlugForPrefix.trim());
-	if (
-		!normalizedRel.startsWith(expectedPrefix) &&
-		KNOWN_LAYER_PREFIXES.some((p) => normalizedRel.startsWith(p))
-	) {
-		return {
-			ok: false,
-			error: `Path "${normalizedRel}" does not match expected prefix "${expectedPrefix}".`
-		};
+	// Only enforce canonical project-qualified prefix on NEW notes; edits by `doc_id` preserve
+	// valid already-indexed paths (including legacy `repos/<repo_slug>/...` layouts — P1 #2)!
+	if (!editingDocId) {
+		const expectedPrefix = expectedLayerPrefix(input.layer, input.scopeSlugForPrefix.trim());
+		if (
+			!normalizedRel.startsWith(expectedPrefix) &&
+			KNOWN_LAYER_PREFIXES.some((p) => normalizedRel.startsWith(p))
+		) {
+			return {
+				ok: false,
+				error: `Path "${normalizedRel}" does not match expected prefix "${expectedPrefix}".`
+			};
+		}
 	}
 
 	if (!input.content.trim()) {
@@ -147,6 +155,7 @@ export function buildUpsertMemoryDocRequest(
 	return {
 		ok: true,
 		payload: {
+			doc_id: editingDocId,
 			layer: input.layer,
 			scope_id: scopeId,
 			rel_path: normalizedRel,

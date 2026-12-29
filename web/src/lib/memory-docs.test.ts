@@ -84,5 +84,21 @@ describe('memory-docs helpers', () => {
 		const skillTpl = buildMemorySkillTemplate('API Rules!');
 		expect(skillTpl.relPath).toBe('skills/api-rules/SKILL.md');
 		expect(skillTpl.content).toContain('kind: skill');
+
+		// Editing an existing legacy repository doc by `docId` preserves its exact indexed path (P1 #2)
+		const legacyEdit = buildUpsertMemoryDocRequest({
+			docId: 'mem-legacy-api-1',
+			layer: 'repository',
+			scopeId: 'repo-api',
+			scopeSlugForPrefix: 'atlas/api',
+			relPath: 'repos/api/conventions.md',
+			content: '# Updated legacy repo note',
+			overwrite: true
+		});
+		expect(legacyEdit.ok).toBe(true);
+		if (legacyEdit.ok) {
+			expect(legacyEdit.payload.doc_id).toBe('mem-legacy-api-1');
+			expect(legacyEdit.payload.rel_path).toBe('repos/api/conventions.md');
+		}
 	});
 });
