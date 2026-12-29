@@ -2527,11 +2527,7 @@ impl FactoryEngine {
                         }
                     }
                 }
-                if workflow.delivery.stacked.verify_after_restack
-                    && let Some(ref pid) = workflow.delivery.stacked.restack_verifier_persona
-                {
-                    let _ = resolve_persona_strict(s, pid.trim())?;
-                }
+                validate_enabled_restack_verifier_persona(s, &workflow)?;
                 let first_persona_opt = if first_stage.kind == StageKind::Harness {
                     Some(resolve_persona_strict(
                         s,
@@ -3969,6 +3965,7 @@ impl FactoryEngine {
             let mut wf = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
             wf.delivery = del;
             validate_workflow_v2(&wf)?;
+            validate_enabled_restack_verifier_persona(store, &wf)?;
         }
 
         // RFC-006 §5.2 (P1 #6, Pass 12 P1 & Pass 13 P1): Bind `concurrency_policy: block_on_overlap`
@@ -4774,6 +4771,9 @@ impl FactoryEngine {
                     if let Some(ref del_override) = edited_delivery_override {
                         workflow.delivery = del_override.clone();
                         validate_workflow_v2(&workflow)?;
+                        with_store(store, |s| {
+                            validate_enabled_restack_verifier_persona(s, &workflow)
+                        })?;
                         let serialized = serde_yaml::to_string(&workflow).map_err(|e| {
                             EngineError::InvalidWorkflow {
                                 workflow_id: workflow.id.clone(),
@@ -16142,7 +16142,7 @@ fn build_v2_stage_prompt(
     }
     if reason == Some("post_restack_verify") {
         out.push_str(
-            "\n\n## Post-Restack Verification Scope\nThis Change already passed full verification before its stacked parent updated and rebased Git-cleanly. Focus strictly on verifying build, typecheck, lint, tests, and any semantic interaction with the newly rebased parent commits — do not repeat a full first-pass code audit of untouched code. Backtrack to `implement` only on genuine compile, test, or semantic regressions introduced by the restack.",
+            "\n\n## Post-Restack Verification Scope (Takes Precedence Over Ordinary Review Instructions)\nThis Change already passed full verification before its stacked parent updated and rebased Git-cleanly. This scope takes precedence over the ordinary full-review instructions above: focus strictly on verifying build, typecheck, lint, tests, and any semantic interaction with the newly rebased parent commits — do not repeat a full first-pass code audit of untouched code. Backtrack to `implement` only on genuine compile, test, or semantic regressions introduced by the restack.",
         );
     }
     out.push_str(
@@ -16515,6 +16515,21 @@ fn resolve_persona_strict(store: &FactoryStore, persona_id: &str) -> EngineResul
             entity: "persona",
             id: persona_id.to_string(),
         })
+}
+
+/// Validate `delivery.stacked.restack_verifier_persona` whenever `verify_after_restack` is enabled
+/// (shared across run-start preflight and enqueue `delivery_override` validation so invalid
+/// personas fail fast before pinning or materializing worktrees).
+fn validate_enabled_restack_verifier_persona(
+    store: &FactoryStore,
+    workflow: &WorkflowSpecV2,
+) -> EngineResult<()> {
+    if workflow.delivery.stacked.verify_after_restack
+        && let Some(ref pid) = workflow.delivery.stacked.restack_verifier_persona
+    {
+        let _ = resolve_persona_strict(store, pid.trim())?;
+    }
+    Ok(())
 }
 
 fn load_optional_topology(project: &Project) -> EngineResult<Option<TopologyConfig>> {

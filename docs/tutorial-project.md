@@ -87,8 +87,9 @@ This guide walks through a **3-story test project** (`todoapp`) designed to exer
 ## 2a. Optional Speed & Cost Optimizations (Per-Project Tuning)
 
 The 3-story sequence above works out of the box with zero extra configuration. Once you have run a
-baseline benchmark, these optional per-project tweaks can cut run cost by **~50–65%** and wall time
-by **~30%** without weakening review quality:
+baseline benchmark, these optional per-project tweaks are illustrative optimizations based on the
+3-story `todoapp` benchmark (typically saving roughly **50–65% of token cost** and **~30% of
+active wall time** depending on model mix and story count) without weakening review quality:
 
 1. **Reusable smoke script instead of ad-hoc `/tmp` Playwright setups (Story 1):**
    - If you reset and re-run Story 1, add one sentence to Story 1's description:
@@ -110,10 +111,11 @@ by **~30%** without weakening review quality:
      map `adversarial-reviewer` on your fast Harness Profile to a strong alternate frontier model
      (e.g. `gpt-6.3-astra` at `medium`/`high` or `gemini-4-neon` at `high`) while keeping Opus for
      high-stakes repositories.
-   - Clean stacked restacks (`verify_after_restack: true`) automatically use `test-verifier` via
-     `delivery.stacked.restack_verifier_persona`, so they already stay on your fast verifier model
-     — or set `verify_after_restack: false` on solo benchmark runs if you prefer to rely on remote
-     CI / final merge verification.
+   - Clean stacked restacks (`verify_after_restack: true`) automatically route to `test-verifier`
+     via `delivery.stacked.restack_verifier_persona` — note that actual cost/speed savings depend
+     on your active Harness Profile mapping `test-verifier` to a faster/cheaper model (and not
+     declining it). You can also set `verify_after_restack: false` on solo benchmark runs if you
+     prefer to rely on remote CI / final merge verification.
 
 ---
 

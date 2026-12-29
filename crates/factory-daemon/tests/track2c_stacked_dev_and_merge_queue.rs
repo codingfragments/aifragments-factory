@@ -992,7 +992,7 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
         },
     );
 
-    let (state, _app) = build_test_app(&tmp, Some(plugin));
+    let (state, app) = build_test_app(&tmp, Some(plugin));
     let (run_id, plan_id, ch1_id, ch2_id, _ws) = seed_stacked_fixture(
         &state,
         &tmp,
@@ -1250,6 +1250,102 @@ async fn track2c_eager_restack_and_post_restack_local_test_review_verification()
         preflight_err.to_string().contains("nonexistent-verifier"),
         "preflight error must name the missing persona; got {preflight_err}"
     );
+
+    // 6. Enqueue `delivery_override` preflight (P1-1): a valid run started with
+    //    `verify_after_restack: false` MUST reject an enqueue `delivery_override` that enables
+    //    `verify_after_restack: true` with an unknown `restack_verifier_persona`, leaving the
+    //    enqueue gate Pending and actionable; a whitespace-padded valid persona passes preflight.
+    let started_enq = state
+        .engine
+        .start_requirement(
+            &state.store,
+            factory_engine::StartRequirementInput {
+                project_id: "proj-2c".into(),
+                title: "Enqueue override preflight".into(),
+                description: "Starts with verify_after_restack=false".into(),
+                target_repo_ids: vec!["repo-2c".into()],
+                work_kind: None,
+                workflow_yaml: Some(FEATURE_SDLC_V2_YAML.into()),
+                workflow_preset: Some("wait-per-pr".into()),
+                workflow_params: BTreeMap::new(),
+                harness_id: None,
+                node_id: None,
+                node_group_id: None,
+                parent_run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let enqueue_gate = {
+        let store = state.store.lock().unwrap();
+        store
+            .list_gates(true)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.run_id == started_enq.run.id && g.gate_type == GateType::HumanStageDecision)
+            .expect("enqueue HumanStageDecision gate must be open")
+    };
+
+    let mut bad_delivery = base_wf.delivery.clone();
+    bad_delivery.branch_strategy = BranchStrategy::Stacked;
+    bad_delivery.stacked.verify_after_restack = true;
+    bad_delivery.stacked.restack_verifier_persona = Some("nonexistent-enqueue-verifier".into());
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/gates/{}/resolve", enqueue_gate.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "response": {
+                            "transition": "start",
+                            "delivery_override": bad_delivery,
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !bad_resp.status().is_success(),
+        "enqueue delivery_override with unknown restack_verifier_persona must be rejected; got {}",
+        bad_resp.status()
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let still_pending = store
+            .list_gates(false)
+            .unwrap()
+            .into_iter()
+            .find(|g| g.id == enqueue_gate.id)
+            .unwrap();
+        assert_eq!(
+            still_pending.status,
+            GateStatus::Pending,
+            "rejected enqueue delivery_override must leave gate Pending and actionable"
+        );
+    }
+
+    let mut padded_delivery = base_wf.delivery.clone();
+    padded_delivery.branch_strategy = BranchStrategy::Stacked;
+    padded_delivery.stacked.verify_after_restack = true;
+    padded_delivery.stacked.restack_verifier_persona = Some("  test-verifier  ".into());
+    {
+        let store = state.store.lock().unwrap();
+        factory_engine::FactoryEngine::preflight_validate_human_stage_decision(
+            &store,
+            &started_enq.run.id,
+            &enqueue_gate.id,
+            &serde_json::json!({
+                "transition": "start",
+                "delivery_override": padded_delivery,
+            }),
+        )
+        .expect("whitespace-padded valid restack_verifier_persona must pass preflight");
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

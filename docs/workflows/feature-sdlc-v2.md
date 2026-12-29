@@ -95,22 +95,30 @@ verification**, and tiers clean-rebase re-verifies:
 - **`plan` scaffolds a reusable test/smoke harness:** for greenfield or untested repositories,
   Change 1 must wire a single canonical verification command (e.g. `pnpm test` / `pnpm smoke`)
   that subsequent Changes extend instead of reinventing throwaway `/tmp` scripts.
-- **`implement` produces machine evidence:** batched build/lint/test raw output + HEAD SHA saved
-  as `check-output.txt`, summarized in `evidence-manifest.json` (task memory `change.evidence`).
-  A fresh-clone dependency install smoke (`install-log.txt`) runs **only when dependency manifests
-  or lockfiles changed**. Before completing, it self-audits the diff against every declared
-  project-scope memory invariant and runs one headless browser smoke pass for UI-facing Changes
-  (textual `smoke-report.md` with screenshot paths as plain strings).
-- **`test_review` reuses deterministic logs, never rubber-stamps prose claims:** when
-  `check-output.txt` (and `install-log.txt` if lockfiles changed) matches HEAD and is clean, the
-  reviewer skips re-running static/build commands — but **always** independently verifies logic
-  edge cases, declared memory invariants, state round-trips, cross-architecture boundaries, and UI
-  layout/geometry/touch behavior.
-- **Remediation delta-diff & concise outputs:** on `attempt_no > 1`, `test_review` reviews the
-  remediation delta and full modified files, re-verifies prior blockers, and skips re-auditing
-  untouched files. Outputs are trimmed to concise `verification-report.md` + minimal
-  `arch-check.json` (`{"verdict":"pass","violations":[]}` when clean; unused `test-report.json`
-  removed).
+- **`implement` produces clean-worktree machine evidence AFTER all edits:** self-audits the diff
+  against every declared project-scope memory invariant, fixes violations, and commits cleanly
+  first; only then runs batched build/lint/test commands and saves raw output as
+  `check-output.txt`, summarized with per-repo `HEAD` SHA(s) and clean-worktree confirmation in
+  `evidence-manifest.json` (task memory `change.evidence`). A fresh-clone dependency install smoke
+  (`install-log.txt`) runs **only when dependency manifests or lockfiles changed**. For UI-facing
+  Changes, runs one headless browser smoke pass (textual `smoke-report.md` with screenshot paths
+  as plain strings).
+- **`test_review` reuses deterministic logs ONLY on clean matching worktrees, and never
+  rubber-stamps prose claims:** when every affected repository worktree is clean
+  (`git status --porcelain` empty), matches the per-repo `HEAD` SHA(s) in `evidence-manifest.json`,
+  and `check-output.txt` (plus `install-log.txt` if lockfiles changed) is clean, the reviewer skips
+  re-running static/build commands — otherwise it re-runs them directly. It **always**
+  independently verifies logic edge cases, declared memory invariants, state round-trips,
+  cross-architecture boundaries, and UI layout/geometry/touch behavior.
+- **Baseline-gated remediation delta-diff & concise policy-safe outputs:** when a completed prior
+  `verification-report.md` exists with a verified baseline SHA and open blockers, `test_review`
+  reviews the remediation delta and full modified files since that baseline, re-verifies prior
+  blockers, and applies the same clean-worktree evidence-reuse rule without re-auditing untouched
+  files (if no completed baseline exists, such as a crash retry or post-conflict review, it runs a
+  full review). Outputs are trimmed to concise `verification-report.md` + concise
+  `arch-check.json` (`{"verdict":"pass","violations":[]}` when clean, preserving ALL identified
+  architectural violations including inferred advisories for `strict_arch_blocking`, with terse
+  one-sentence summaries; unused `test-report.json` removed).
 - **Tiered `post_restack_verify` (`restack_verifier_persona: test-verifier`):** when stacked PRs
   rebase **Git-cleanly** with `verify_after_restack: true`, the coordinator runs `test-verifier`
   scoped to compile/lint/test and parent-interaction regressions rather than repeating a full
