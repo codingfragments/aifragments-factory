@@ -102,7 +102,7 @@ printf '%s\n' \
 
 *(If you also use a second GitHub account for other orgs, add a second file such as `github-work.yaml` with `default: false`, its own `match_repos: ["github.com/<work-org>/*"]`, and `GH_TOKEN: "!gh auth token --user <work-user>"`.)*
 
-#### B. Linear External Tracker Profile (`linear.yaml`)
+#### B. Linear External Tracker Profile (`linear-personal.yaml`)
 
 Choose how you want `LINEAR_API_KEY` supplied:
 - **Option 1 (`env:LINEAR_API_KEY`):** read from the coordinator's shell environment (export `set -x LINEAR_API_KEY lin_api_...` before starting `factoryd`).
@@ -112,7 +112,7 @@ Choose how you want `LINEAR_API_KEY` supplied:
 set -l linear_plugin_script "$FACTORY_REPO/plugins/factory-plugin-linear/factory-plugin-linear.mjs"
 
 printf '%s\n' \
-  'id: linear' \
+  'id: linear-personal' \
   'name: "Linear (Codigfragments / aiFactory)"' \
   'kind: tracker' \
   'program: node' \
@@ -123,7 +123,7 @@ printf '%s\n' \
   'env:' \
   '  LINEAR_API_KEY: "env:LINEAR_API_KEY"' \
   'timeout_ms: 30000' \
-  > "$FACTORY_CONFIG_DIR/plugins/linear.yaml"
+  > "$FACTORY_CONFIG_DIR/plugins/linear-personal.yaml"
 ```
 
 *(Optional: add a `github-tracker.yaml` with `kind: tracker` pointing at `factory-plugin-github.mjs` and the same `GH_TOKEN: "!gh auth token --user leika"` if you also want GitHub Issues sync or `COD-40`'s Feedback → GitHub Issue loop.)*
@@ -131,7 +131,7 @@ printf '%s\n' \
 ### 1.4 Start `factoryd` Cleanly (Zero Plugin Flags) & Verify Auth
 
 ```fish
-# Only needed if linear.yaml uses env:LINEAR_API_KEY (skip if using a !command resolver)
+# Only needed if linear-personal.yaml uses env:LINEAR_API_KEY (skip if using a !command resolver)
 # set -x LINEAR_API_KEY "lin_api_..."
 
 # Start coordinator in the foreground (or use `daemon start` for detached background mode)
@@ -142,11 +142,11 @@ In a second terminal, verify both plugins pass health & auth checks before launc
 
 ```fish
 $FACTORY_BIN plugin list
-$FACTORY_BIN plugin test github-leika
-$FACTORY_BIN plugin test linear
+$FACTORY_BIN plugin test github-personal
+$FACTORY_BIN plugin test linear-personal
 ```
 
-Open Mission Control at `http://127.0.0.1:4170` (or launch `$FACTORY_BIN tui`) and confirm **Hub → Plugins** shows `github-leika` (`pr_sensor`, default) and `linear` (`tracker`, default) with redacted env entries (never raw tokens).
+Open Mission Control at `http://127.0.0.1:4170` (or launch `$FACTORY_BIN tui`) and confirm **Hub → Plugins** shows your GitHub PR sensor (`github-personal` or `github-leika`, `pr_sensor`, default) and `linear-personal` (`tracker`, default) with redacted env entries (never raw tokens).
 
 ### 1.5 Cap Local Node Concurrency (`local.max_concurrent_stages = 2`)
 
@@ -205,16 +205,26 @@ In **Hub → Projects → `aifragments-factory`**, double-check:
 
 ### 3.2 Dry-Run Linear Sync
 
-Tag candidate issues in Linear (`COD` team, project `aiFactory`) with a dedicated label **`factory-intake`** so you control *exactly* what enters the `Queued` backlog instead of dumping all 39 issues at once.
+Confirm your configured Linear tracker plugin ID via `$FACTORY_BIN plugin list` (typically `linear-personal`).
+
+> **Note on Linear filters:** Team `COD` (project `aiFactory`) currently keeps open issues in **`Backlog`** (`Todo` is empty) and only has the default workspace labels (`Bug`, `Feature`, `Improvement`). Passing `"labels":["factory-intake"]` will return **0 issues** unless you first create and apply a `factory-intake` label in Linear.
+>
+> To preview live issues right away without creating custom labels, filter by `team` + `project` + `states` with a small `limit`:
 
 ```fish
-# Preview labeled Linear issues without mutating SQLite
+# Preview open aiFactory Linear issues without mutating SQLite
 $FACTORY_BIN req sync \
   --project aifragments-factory \
-  --plugin linear \
-  --config-json '{"team":"COD","states":["Backlog","Todo"],"labels":["factory-intake"]}' \
+  --plugin linear-personal \
+  --config-json '{"team":"COD","project":"aiFactory","states":["Backlog","Todo"],"limit":10}' \
   --dry-run
 ```
+
+**Controlling selective intake (two ways):**
+- **Option A — Zero custom labels (recommended):** Leave the full backlog in `Backlog`, move **only** the ticket(s) you want to import to **`Todo`** in Linear, and sync with `"states":["Todo"]`.
+- **Option B — Label-gated:** Create a `factory-intake` label in Linear, tag your chosen ticket(s), and add `"labels":["factory-intake"]` to `--config-json`.
+
+*(Note: omitting `"project":"aiFactory"` also includes team-level `COD-*` tickets not yet assigned to the `aiFactory` project, such as `COD-62` and `COD-63`.)*
 
 ---
 
@@ -225,13 +235,13 @@ $FACTORY_BIN req sync \
 
 - **Why first:** Tightest scope in the backlog, unambiguous acceptance criteria (clean `init` → zero demo rows in SQLite, empty-state prompts on `/`, `/hub`, `/prs`, regression tests), touches both Rust and Svelte without modifying the core orchestrator loop.
 - **How to run:**
-  1. Add label `factory-intake` to **`COD-36`** in Linear.
+  1. Move **`COD-36`** from `Backlog` → **`Todo`** in Linear *(or create & apply label `factory-intake` and add `"labels":["factory-intake"]` below)*.
   2. Sync into backlog:
      ```fish
      $FACTORY_BIN req sync \
        --project aifragments-factory \
-       --plugin linear \
-       --config-json '{"team":"COD","states":["Backlog","Todo"],"labels":["factory-intake"]}'
+       --plugin linear-personal \
+       --config-json '{"team":"COD","project":"aiFactory","states":["Todo"]}'
      $FACTORY_BIN req list --project aifragments-factory
      ```
   3. Start `COD-36` on **`bugfix-fast-v2`** (no heavy multi-Change planning ceremony needed for a leaf ticket):
@@ -261,13 +271,13 @@ Before running a multi-Change parent Story like `COD-18`, close the single real 
 
 - **Why `COD-18`:** High daily dogfooding leverage (eliminates manual `sqlite3 state.db` debugging whenever a run stalls) and naturally decomposes into a 3-PR stacked chain (`COD-30` HTTP diagnostics/unblocking API → `COD-31` scoped `auth.db` permissions & CLI parity → `COD-32` `factory mcp` Admin toolset).
 - **How to run:**
-  1. Add label `factory-intake` to **`COD-18`** only (with Run #2 landed, syncing `COD-18` automatically brings `COD-30..32` as Story context without importing 4 disconnected rows).
+  1. Move **`COD-18`** only from `Backlog` → **`Todo`** in Linear *(with Run #2 landed, syncing `COD-18` automatically brings `COD-30..32` as Story context without importing 4 disconnected rows)*.
   2. Sync and start on **`feature-sdlc-v2`** (preset `autopush-stacked` or `wait-per-pr`):
      ```fish
      $FACTORY_BIN req sync \
        --project aifragments-factory \
-       --plugin linear \
-       --config-json '{"team":"COD","states":["Backlog","Todo"],"labels":["factory-intake"]}'
+       --plugin linear-personal \
+       --config-json '{"team":"COD","project":"aiFactory","states":["Todo"]}'
      $FACTORY_BIN req start <req-id> --workflow feature-sdlc-v2
      ```
   3. Review `plan.yaml` at `plan_signoff` — verify it maps cleanly to the 3 Changes (`COD-30`, `COD-31`, `COD-32`), then approve and let the factory drive the stack through `/prs` **Stack Merge Queue**.
