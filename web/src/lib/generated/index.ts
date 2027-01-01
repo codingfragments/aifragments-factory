@@ -240,6 +240,7 @@ export type * from './TestThisResponse';
 export type * from './TestThisWorktreeEntry';
 export type * from './ThinkingLevel';
 export type * from './TransportKind';
+export type * from './UnarchiveRequirementResponse';
 export type * from './UnblockAction';
 export type * from './UnblockRunRequest';
 export type * from './UnblockRunResponse';

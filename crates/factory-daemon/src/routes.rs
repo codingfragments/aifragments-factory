@@ -158,6 +158,10 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             post(post_archive_requirement),
         )
         .route(
+            "/api/requirements/{id}/unarchive",
+            post(post_unarchive_requirement),
+        )
+        .route(
             "/api/runs/{run_id}/comments",
             get(get_run_comments).post(post_run_comment),
         )
@@ -4224,6 +4228,29 @@ fn validate_close_reason(reason: Option<&str>, label: &str) -> ApiResult<Option<
         )));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+/// Loopback-only: restore an archived Requirement that never started a Run.
+async fn post_unarchive_requirement(
+    State(state): State<Arc<AppState>>,
+    Path(requirement_id): Path<String>,
+) -> ApiResult<Json<UnarchiveRequirementResponse>> {
+    validate_safe_id(&requirement_id, "requirement_id")?;
+    let req_lock = state.requirement_lock(&requirement_id)?;
+    let _req_guard = req_lock.lock().await;
+    let requirement = state
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?
+        .unarchive_queued_requirement_atomic(&requirement_id)?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "requirement_unarchived".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(UnarchiveRequirementResponse {
+        ok: true,
+        requirement,
+    }))
 }
 
 /// Archive a Requirement on ANY human step (including a stable final `completed` Run) and, when its
@@ -10036,4 +10063,89 @@ async fn post_project_test_this(
         project_id: project.id,
         entries,
     }))
+}
+
+#[cfg(test)]
+mod unarchive_requirement_tests {
+    use super::*;
+    use axum::{body::Body, http::StatusCode};
+    use factory_store::auth::AuthStore;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn only_loopback_can_restore_standalone_archived_requirements_once() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let mut backed = store
+            .get_requirement("req-atlas-checkout")
+            .unwrap()
+            .unwrap();
+        backed.status = RequirementStatus::Archived;
+        store.upsert_requirement(&backed).unwrap();
+        let mut standalone = Requirement {
+            id: "req-standalone".into(),
+            slug: "standalone".into(),
+            external_ref: None,
+            ..backed.clone()
+        };
+        store.upsert_requirement(&standalone).unwrap();
+        let state = AppState::new(
+            store,
+            Arc::new(factory_transport::LocalTransport::local()),
+            Arc::new(factory_mux::RexAdapter::local()),
+            Arc::new(factory_harness::PiHarnessAdapter::new()),
+            std::env::temp_dir().join("factory-unarchive-test"),
+            true,
+        );
+        let auth = AuthStore::open_in_memory().unwrap();
+        let token = auth
+            .create_token("ci", &[TokenScope::Read, TokenScope::IntakeWrite], 1)
+            .unwrap();
+        state.set_auth_store(auth);
+        let app = crate::build_app(state.clone());
+        let mut events = state.events_tx.subscribe();
+        let post = |id: &str| Request::post(format!("/api/requirements/{id}/unarchive"));
+        let denied = post(&standalone.id)
+            .header("authorization", format!("Bearer {}", token.plaintext_token))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(denied).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let restore = |id: &str| app.clone().oneshot(post(id).body(Body::empty()).unwrap());
+        assert_eq!(
+            restore("missing").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            restore(&backed.id).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(events.try_recv().is_err());
+
+        let response = restore(&standalone.id).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let result: UnarchiveRequirementResponse = serde_json::from_slice(&body).unwrap();
+        standalone.status = RequirementStatus::Queued;
+        assert!(result.ok);
+        assert_eq!(result.requirement, standalone);
+        assert!(
+            matches!(events.try_recv().unwrap(), DaemonSseEvent::StateUpdated { reason, .. } if reason == "requirement_unarchived")
+        );
+        assert_eq!(
+            restore(&standalone.id).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(events.try_recv().is_err());
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.get_requirement(&backed.id).unwrap(), Some(backed));
+        assert_eq!(
+            store.get_requirement(&standalone.id).unwrap(),
+            Some(standalone)
+        );
+    }
 }

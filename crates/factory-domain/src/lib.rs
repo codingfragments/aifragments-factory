@@ -669,6 +669,8 @@ mod tests {
         StageTerminalResponse::export_all_to(&out_dir).expect("export StageTerminalResponse");
         ArchiveRunRequest::export_all_to(&out_dir).expect("export ArchiveRunRequest");
         ArchiveRunResponse::export_all_to(&out_dir).expect("export ArchiveRunResponse");
+        UnarchiveRequirementResponse::export_all_to(&out_dir)
+            .expect("export UnarchiveRequirementResponse");
         DeleteProjectResponse::export_all_to(&out_dir).expect("export DeleteProjectResponse");
         StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
@@ -736,6 +738,7 @@ mod tests {
             "ArtifactContentResponse",
             "ArchiveRunRequest",
             "ArchiveRunResponse",
+            "UnarchiveRequirementResponse",
             "ArtifactRecord",
             "AskOption",
             "AskQuestion",
