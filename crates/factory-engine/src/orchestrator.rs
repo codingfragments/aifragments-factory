@@ -15591,6 +15591,38 @@ impl FactoryEngine {
         memory_proposals_json: Option<&str>,
     ) -> EngineResult<InterveneRunResponse> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+        if action == InterveneAction::Escalate {
+            return with_store(store, |s| {
+                let mut candidates = Vec::new();
+                for a in s.list_stage_attempts(Some(run_id))? {
+                    if matches!(
+                        a.status,
+                        StageAttemptStatus::Running
+                            | StageAttemptStatus::Queued
+                            | StageAttemptStatus::WaitingForExternal
+                            | StageAttemptStatus::NeedsIntervention
+                    ) && s.is_attempt_current_and_unconsumed(run_id, &a.id)?
+                    {
+                        candidates.push(a.id);
+                    }
+                }
+                let [id] = candidates.as_slice() else {
+                    return Err(EngineError::InvalidState(
+                        "escalation requires one current recoverable attempt".into(),
+                    ));
+                };
+                let reason = note.unwrap_or("Escalated by operator");
+                s.park_operator_attempt(run_id, id, reason, now_ms)?;
+                Ok(InterveneRunResponse {
+                    ok: true,
+                    run_id: run_id.into(),
+                    action,
+                    attempt_id: Some(id.clone()),
+                    gate_id: None,
+                    message: reason.into(),
+                })
+            });
+        }
         let stuck_attempt = self.find_current_stuck_attempt_for_run_scoped(
             store,
             run_id,
@@ -15817,6 +15849,7 @@ impl FactoryEngine {
                     ),
                 })
             }
+            InterveneAction::Escalate => unreachable!("handled before stuck-attempt lookup"),
             InterveneAction::Abort => Err(EngineError::InvalidState(
                 "InterveneAction::Abort must be dispatched through daemon abort_run_locked".into(),
             )),

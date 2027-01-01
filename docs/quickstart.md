@@ -140,6 +140,9 @@ Both the embedded Web UI and `factory` CLI talk strictly to the loopback HTTP + 
 | `GET /api/harnesses/{id}/models`, `POST /refresh-catalog`, `/copy-host-catalog` | Live model catalog discovery, dry-run/apply refresh & host `models.json` copy (never `auth.json`) |
 | `PUT /api/nodes/{id}/harnesses`, `PUT /api/projects/{id}/harness` | Configure which Harness Profiles a compute Node advertises and optional Project default harness |
 | `POST /api/projects`, `POST /api/requirements/start` | Project/repo onboarding & Requirement pipeline launch |
+| `GET /api/runs/{run_id}/diagnostics`, `POST /api/runs/{run_id}/unblock` | [Inspect and safely recover a Run](diagnostics-and-unblocking.md) (409 during Human Takeover) |
+| `GET /api/external-waits`, `GET /api/external-events`, `GET /api/gates`, `GET /api/gates/{gate_id}`, `GET /api/nodes/health` | Waits, PR ledger, gate payloads and stored node health |
+| `GET /api/stages/{attempt_id}/artifacts`, `GET /api/stages/{attempt_id}/artifacts/{name}/content` | Stage metadata and verified content (256 KiB maximum) |
 | `GET /api/runs/{run_id}/events`, `GET /api/artifacts/{id}/content` | Persisted `HarnessEvent[]` history & bounded artifact viewer |
 | `POST /api/stages/launch` | Quick single-stage interactive `pi` launch inside Rex |
 | `POST /api/stages/{attempt_id}/steer`, `/handback`, `/focus-rex` | Stage steering/abort, takeover handback & Rex client focus (`abort` on a human step closes the Run) |

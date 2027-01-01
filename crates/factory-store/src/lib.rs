@@ -5759,6 +5759,41 @@ impl FactoryStore {
         Ok(latest.as_deref() == Some(attempt_id))
     }
 
+    /// Keep an operator-stopped attempt retryable without consuming a completion or closing siblings.
+    pub fn park_operator_attempt(
+        &self,
+        run_id: &str,
+        attempt_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        Self::assert_no_run_takeover_tx(&self.conn, run_id)?;
+        let recoverable: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM stage_attempts a
+                LEFT JOIN changes c ON c.id = a.change_id AND c.run_id = a.run_id
+                WHERE a.run_id = ?1 AND a.id = ?2
+                  AND a.status IN ('running', 'queued', 'waiting_for_external', 'needs_intervention')
+                  AND (a.change_id IS NULL OR c.status NOT IN ('merged', 'cancelled', 'superseded'))
+             )",
+            params![run_id, attempt_id], |row| row.get(0),
+        )?;
+        if !recoverable
+            || !self.is_run_advanceable(run_id)?
+            || !self.escalate_run_if_attempt_current_unconsumed(
+                run_id,
+                attempt_id,
+                Some(reason),
+                now_ms,
+            )?
+        {
+            return Err(StoreError::TransitionConflict(
+                "attempt is stale or not recoverable".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Atomically escalate `runs.status = 'needs_intervention'` ONLY if `attempt_id` is STILL
     /// the latest attempt within its `(run_id, change_id)` scope AND unconsumed (P1 & P1 #13),
     /// persisting `reason` on BOTH the stuck `stage_attempts` row and `runs` row (PR 0).

@@ -655,6 +655,10 @@ mod tests {
             .expect("export UpdateRepositorySettingsRequest");
         UpdateRepositorySettingsResponse::export_all_to(&out_dir)
             .expect("export UpdateRepositorySettingsResponse");
+        RunDiagnosticsResponse::export_all_to(&out_dir).unwrap();
+        NodeHealthEntry::export_all_to(&out_dir).unwrap();
+        UnblockRunRequest::export_all_to(&out_dir).unwrap();
+        UnblockRunResponse::export_all_to(&out_dir).unwrap();
         InterveneAction::export_all_to(&out_dir).expect("export InterveneAction");
         InterveneRunRequest::export_all_to(&out_dir).expect("export InterveneRunRequest");
         InterveneRunResponse::export_all_to(&out_dir).expect("export InterveneRunResponse");
@@ -931,6 +935,13 @@ mod tests {
             "UpdateProjectResponse",
             "UpdateRepositorySettingsRequest",
             "UpdateRepositorySettingsResponse",
+            "OperatorAuditEntry",
+            "PendingPrFeedbackReply",
+            "RunDiagnosticsResponse",
+            "NodeHealthEntry",
+            "UnblockAction",
+            "UnblockRunRequest",
+            "UnblockRunResponse",
             "InterveneAction",
             "InterveneRunRequest",
             "InterveneRunResponse",
