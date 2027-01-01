@@ -231,6 +231,7 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "todo".into(),
                             name: "Todo".into(),
                             memory_root: None,
@@ -675,6 +676,7 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "stack".into(),
                             name: "Stack".into(),
                             memory_root: None,

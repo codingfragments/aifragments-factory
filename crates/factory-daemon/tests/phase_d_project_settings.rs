@@ -210,6 +210,7 @@ async fn phase_d_project_and_repository_settings_crud_validation_and_auth() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "delta".into(),
                         name: "Delta Original".into(),
                         memory_root: None,
@@ -618,6 +619,7 @@ async fn phase_d_memory_root_safety_workflow_precedence_and_branch_concurrency()
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "gamma".into(),
                         name: "Gamma".into(),
                         memory_root: None,
@@ -1061,6 +1063,7 @@ async fn phase_d_nested_roots_cross_repo_preflight_and_queued_branch_rollback_re
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "omega".into(),
                         name: "Omega".into(),
                         memory_root: None,
@@ -1376,6 +1379,7 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "bad-nested".into(),
                         name: "Bad Nested".into(),
                         memory_root: Some(nested_reg.to_string_lossy().into_owned()),
@@ -1420,6 +1424,7 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "bad-traversed".into(),
                         name: "Bad Traversed".into(),
                         memory_root: Some(traversed_raw),
@@ -1458,6 +1463,7 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "sigma".into(),
                         name: "Sigma".into(),
                         memory_root: Some(custom_mem.to_string_lossy().into_owned()),
@@ -1779,6 +1785,7 @@ async fn phase_d_missing_git_ref_custom_root_nesting_registration_overlap_and_ro
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "url-only".into(),
                         name: "URL Only".into(),
                         memory_root: Some(url_only_mem.to_string_lossy().into_owned()),

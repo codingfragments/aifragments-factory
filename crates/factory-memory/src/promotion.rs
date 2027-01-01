@@ -54,6 +54,13 @@ pub fn apply_memory_promotion(
                 .into(),
         });
     }
+    if proposal.target_layer == MemoryLayer::ProjectTemplate && proposal.scope_id != target_slug {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: "template scope must match target slug".into(),
+        });
+    }
     if proposal.target_layer == MemoryLayer::Global
         && (target_slug != "global" || proposal.scope_id != "global")
     {
@@ -144,6 +151,12 @@ pub fn write_memory_doc_direct(
             path: target_path.to_string(),
             reason: "Ephemeral Task memory cannot be written as a durable Factory Memory document"
                 .into(),
+        });
+    }
+    if layer == MemoryLayer::ProjectTemplate && target_slug != scope_owner_id {
+        return Err(MemoryError::UnsafePath {
+            path: target_path.into(),
+            reason: "template scope must match target slug".into(),
         });
     }
     if layer == MemoryLayer::Global && (target_slug != "global" || scope_owner_id != "global") {
@@ -359,6 +372,11 @@ pub(crate) fn resolve_safe_promotion_target(
                 && segments.len() >= 3
                 && segments[0] == "projects"
                 && segments[1] == slug_parts[0]
+        }
+        MemoryLayer::ProjectTemplate => {
+            slug_parts.len() == 1
+                && segments.len() >= 4
+                && segments[..3] == ["templates", "projects", target_slug]
         }
         MemoryLayer::Repository => match slug_parts.as_slice() {
             [repo_slug] => {

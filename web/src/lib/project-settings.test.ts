@@ -22,6 +22,7 @@ function makeProject(overrides: Partial<Project> = {}): Project {
 		strict_arch_blocking: false,
 		pr_auto_reply: true,
 		workflow_param_defaults: {},
+		memory_templates: [],
 		default_harness_id: 'pi-plain',
 		pr_plugin_id: null,
 		created_at_ms: 1000,

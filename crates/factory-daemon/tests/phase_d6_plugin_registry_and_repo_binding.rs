@@ -552,6 +552,7 @@ enabled: true
         pr_auto_reply: true,
         default_harness_id: None,
         pr_plugin_id: None,
+        memory_templates: Vec::new(),
         workflow_param_defaults: BTreeMap::new(),
         created_at_ms: now,
     };
@@ -1192,6 +1193,7 @@ env:
                 pr_auto_reply: false,
                 default_harness_id: None,
                 pr_plugin_id: None,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -1792,6 +1794,7 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
                 pr_auto_reply: true,
                 default_harness_id: None,
                 pr_plugin_id: Some("gh-ui-1".into()),
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -2453,6 +2456,7 @@ sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "result": re
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "remote-only-proj".into(),
                         name: "Remote Only Proj".into(),
                         workflow_id: Some("feature-sdlc-v2".into()),
@@ -2670,6 +2674,7 @@ sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": req.get("id"), "result": r
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "bad-wf-proj".into(),
                         name: "Bad WF".into(),
                         workflow_id: Some("does-not-exist-v9".into()),

@@ -2278,6 +2278,7 @@ mod tests {
                     default_harness_id: None,
                     pr_plugin_id: None,
                     created_at_ms: 1,
+                    memory_templates: Vec::new(),
                     workflow_param_defaults: Default::default(),
                 },
                 &[Repository {

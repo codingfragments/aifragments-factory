@@ -172,6 +172,7 @@ async fn pr2_session_transcript_terminal_tail_and_raw_input_guards() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "sess".into(),
                         name: "Sess".into(),
                         memory_root: None,
@@ -544,6 +545,7 @@ async fn pr2_raw_key_takeover_survives_stale_watcher_projection_and_resumes_defe
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "race".into(),
                         name: "Race".into(),
                         memory_root: None,

@@ -189,6 +189,7 @@ async fn pr1_completed_stage_archives_ansi_scrollback_kills_rex_block_and_respec
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "demo".into(),
                         name: "Demo".into(),
                         memory_root: None,
@@ -496,6 +497,7 @@ async fn pr1_cleanup_negative_paths_mid_capture_takeover_retained_exited_and_con
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "neg".into(),
                         name: "Neg".into(),
                         memory_root: None,

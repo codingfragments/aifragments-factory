@@ -278,6 +278,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: now,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
             })
             .unwrap();
@@ -453,6 +454,21 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
         (props, arts, gate)
     };
 
+    // A run with a custom project root must still promote shared packs to the indexed root.
+    let resolve_pack = |slug: &str| {
+        state.resolve_memory_target_context(
+            &run_id,
+            MemoryLayer::ProjectTemplate,
+            slug,
+            "templates/projects/ui/note.md",
+        )
+    };
+    assert_eq!(
+        Path::new(&resolve_pack("ui").unwrap().0),
+        work_root.join("memory")
+    );
+    assert!(resolve_pack("../ui").is_err());
+
     // #24: Allowed proposals persisted (`repository` + `project`), disallowed `global` filtered out.
     assert_eq!(proposals.len(), 2, "expected 2 allowed memory proposals");
     assert!(
@@ -609,6 +625,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: now,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
             })
             .unwrap();
@@ -1079,6 +1096,7 @@ stages:
                     default_harness_id: None,
                     pr_plugin_id: None,
                     created_at_ms: now,
+                    memory_templates: Vec::new(),
                     workflow_param_defaults: BTreeMap::new(),
                 })
                 .unwrap();
@@ -1297,6 +1315,7 @@ fn phase_d1_change_transitions_sync_runs_current_stage_and_increment_review_cycl
             default_harness_id: None,
             pr_plugin_id: None,
             created_at_ms: now,
+            memory_templates: Vec::new(),
             workflow_param_defaults: BTreeMap::new(),
         })
         .unwrap();

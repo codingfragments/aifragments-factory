@@ -152,6 +152,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "alpha".into(),
                             name: "Alpha".into(),
                             memory_root: None,
@@ -187,6 +188,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "beta".into(),
                             name: "Beta".into(),
                             memory_root: None,

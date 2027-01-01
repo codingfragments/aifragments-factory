@@ -28,6 +28,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_harness_id: null,
 				pr_plugin_id: null,
 				workflow_param_defaults: {},
+				memory_templates: [],
 				created_at_ms: BASE
 			},
 			{
@@ -43,6 +44,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_harness_id: null,
 				pr_plugin_id: null,
 				workflow_param_defaults: {},
+				memory_templates: [],
 				created_at_ms: BASE + 1_000
 			}
 		],

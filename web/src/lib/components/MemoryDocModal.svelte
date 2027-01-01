@@ -48,6 +48,8 @@
 		switch (layer) {
 			case 'global':
 				return 'global';
+			case 'project_template':
+				return '';
 			case 'project':
 				return projects[0]?.id ?? '';
 			case 'repository':
@@ -73,6 +75,7 @@
 				if (p && r) return `${p.slug}/${r.slug}`;
 				return r?.slug ?? scopeId;
 			}
+			case 'project_template':
 			case 'workflow_type':
 			case 'persona':
 				return scopeId;

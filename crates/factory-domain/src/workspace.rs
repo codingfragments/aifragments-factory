@@ -238,6 +238,9 @@ pub struct Project {
     pub name: String,
     pub workflow_id: String,
     pub memory_root: String,
+    /// Shared memory pack slugs in descending priority order.
+    #[serde(default)]
+    pub memory_templates: Vec<String>,
     #[serde(default)]
     pub trust_project_pi: bool,
     #[serde(default)]

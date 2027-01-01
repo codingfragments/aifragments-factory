@@ -195,6 +195,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: now,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
             })
             .unwrap();

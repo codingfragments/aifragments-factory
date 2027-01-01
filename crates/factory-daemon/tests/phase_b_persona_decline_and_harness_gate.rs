@@ -228,6 +228,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "beta".into(),
                         name: "Beta".into(),
                         memory_root: None,

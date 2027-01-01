@@ -217,6 +217,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "gamma".into(),
                         name: "Gamma".into(),
                         memory_root: None,

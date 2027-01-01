@@ -731,7 +731,17 @@ mod tests {
         MemoryDocActionResponse::export_all_to(&out_dir).expect("export MemoryDocActionResponse");
         DeleteMemoryDocResponse::export_all_to(&out_dir).expect("export DeleteMemoryDocResponse");
 
+        ApplyMemoryToProjectsRequest::export_all_to(&out_dir).expect("export memory apply request");
+        ApplyMemoryToProjectsResponse::export_all_to(&out_dir)
+            .expect("export memory apply response");
         let mut stems = vec![
+            "ApplyMemoryToProjectsRequest",
+            "ApplyMemoryToProjectsResponse",
+            "ApplyMemoryProjectOutcome",
+            "MemoryApplySource",
+            "MemoryApplyMode",
+            "MemoryApplyConflictPolicy",
+            "MemoryLinkChange",
             "ArchCheckReport",
             "ArchCheckVerdict",
             "ArchViolation",
@@ -1030,6 +1040,13 @@ mod tests {
         assert_eq!(legacy, MemoryLayer::Task);
         assert_eq!(serde_json::to_string(&legacy).unwrap(), "\"task\"");
         assert!(!MemoryLayer::Task.is_durable());
+        let template = MemoryLayer::ProjectTemplate;
+        assert!(template.is_durable());
+        assert_eq!(serde_json::to_value(template).unwrap(), "project_template");
+        assert_eq!(
+            template.default_governance(),
+            MemoryGovernancePolicy::ApprovalGate
+        );
         assert!(MemoryLayer::WorkflowType.is_durable());
         assert!(MemoryLayer::Persona.is_durable());
 

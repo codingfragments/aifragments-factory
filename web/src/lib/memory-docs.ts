@@ -4,7 +4,7 @@ export type DurableMemoryLayer = Exclude<MemoryLayer, 'task'>;
 
 export const MAX_MEMORY_DOC_BYTES = 256 * 1024;
 const ALLOWED_EXT_RE = /\.(md|markdown|ya?ml)$/i;
-const KNOWN_LAYER_PREFIXES = ['global/', 'projects/', 'repos/', 'workflows/', 'personas/'] as const;
+const KNOWN_LAYER_PREFIXES = ['global/', 'templates/', 'projects/', 'repos/', 'workflows/', 'personas/'] as const;
 
 export function isMemoryDocEditable(doc: MemoryDoc): boolean {
 	return doc.source_kind === 'factory_repo' && doc.layer !== 'task';
@@ -25,6 +25,8 @@ export function expectedLayerPrefix(layer: DurableMemoryLayer, scopeSlug: string
 	switch (layer) {
 		case 'global':
 			return 'global/';
+		case 'project_template':
+			return `templates/projects/${scopeSlug}/`;
 		case 'project':
 			return `projects/${scopeSlug}/`;
 		case 'repository':

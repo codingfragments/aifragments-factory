@@ -261,6 +261,7 @@ export function buildCreateProjectRequest(
 			name,
 			workflow_id: draft.workflow_id.trim() || undefined,
 			memory_root: memRoot || null,
+			memory_templates: [],
 			trust_project_pi: draft.trust_project_pi,
 			strict_arch_blocking: draft.strict_arch_blocking,
 			default_harness_id: draft.default_harness_id.trim() || null,

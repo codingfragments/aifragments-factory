@@ -232,6 +232,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0022_operator_audit_log.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 23,
+        sql: include_str!("../migrations/0023_project_memory_templates.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -248,6 +253,20 @@ pub const MAX_MEMORY_SEARCH_LIMIT: usize = 200;
 
 pub struct FactoryStore {
     conn: Connection,
+}
+
+fn normalize_memory_templates(templates: &[String]) -> StoreResult<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for slug in templates {
+        let slug = slug.trim();
+        validate_safe_domain_id(slug, "project.memory_templates")
+            .map_err(StoreError::CorruptRecord)?;
+        if seen.insert(slug) {
+            normalized.push(slug.to_owned());
+        }
+    }
+    Ok(normalized)
 }
 
 impl FactoryStore {
@@ -553,13 +572,14 @@ impl FactoryStore {
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         let params_json = serde_json::to_string(&project.workflow_param_defaults)?;
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
                workflow_id = excluded.workflow_id,
                memory_root = excluded.memory_root,
+               memory_templates_json = excluded.memory_templates_json,
                trust_project_pi = excluded.trust_project_pi,
                trust_project_workflows = excluded.trust_project_workflows,
                strict_arch_blocking = excluded.strict_arch_blocking,
@@ -581,6 +601,7 @@ impl FactoryStore {
                 project.pr_plugin_id,
                 params_json,
                 project.created_at_ms,
+                serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
             ],
         )?;
         Ok(())
@@ -588,7 +609,7 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -606,6 +627,7 @@ impl FactoryStore {
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, String>(11)?,
                 row.get::<_, i64>(12)?,
+                row.get::<_, String>(13)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -623,9 +645,11 @@ impl FactoryStore {
             pr_plugin_id,
             params_s,
             created_at_ms,
+            templates_json,
         ) in raw
         {
             out.push(Project {
+                memory_templates: serde_json::from_str(&templates_json)?,
                 id,
                 slug,
                 name,
@@ -642,6 +666,27 @@ impl FactoryStore {
             });
         }
         Ok(out)
+    }
+
+    /// Replace ordered subscriptions atomically. A missing project rolls back the entire batch.
+    pub fn update_project_memory_templates_bulk(
+        &self,
+        updates: &[(String, Vec<String>)],
+    ) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let mut stmt =
+                tx.prepare("UPDATE projects SET memory_templates_json = ?2 WHERE id = ?1")?;
+            for (id, templates) in updates {
+                let normalized = normalize_memory_templates(templates)?;
+                if stmt.execute(params![id, serde_json::to_string(&normalized)?])? == 0 {
+                    return Err(StoreError::NotFound {
+                        entity: "project",
+                        id: id.clone(),
+                    });
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn update_project_default_harness(
@@ -717,6 +762,9 @@ impl FactoryStore {
                 validate_safe_domain_id(wf, "project.workflow_id")
                     .map_err(StoreError::CorruptRecord)?;
                 project.workflow_id = wf.to_string();
+            }
+            if let Some(templates) = &req.memory_templates {
+                project.memory_templates = normalize_memory_templates(templates)?;
             }
             if let Some(ref raw_mem) = req.memory_root {
                 let mem = raw_mem.trim();
@@ -808,7 +856,8 @@ impl FactoryStore {
                      pr_auto_reply = ?8,
                      default_harness_id = ?9,
                      pr_plugin_id = ?10,
-                     workflow_param_defaults_json = ?11
+                     workflow_param_defaults_json = ?11,
+                     memory_templates_json = ?12
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -822,6 +871,7 @@ impl FactoryStore {
                     project.default_harness_id,
                     project.pr_plugin_id,
                     params_json,
+                    serde_json::to_string(&project.memory_templates)?,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -5916,8 +5966,8 @@ impl FactoryStore {
                 }
             }
             tx.execute(
-                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, pr_plugin_id, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     project.id,
                     project.slug,
@@ -5930,6 +5980,7 @@ impl FactoryStore {
                     project.default_harness_id,
                     project.pr_plugin_id,
                     project.created_at_ms,
+                    serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
                 ],
             )?;
             for repo in repositories {
@@ -7002,7 +7053,7 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             let existing_proj: Option<Project> = tx
                 .query_row(
-                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, created_at_ms
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json
                      FROM projects WHERE slug = ?1",
                     params![default_project.slug],
                     |row| {
@@ -7019,6 +7070,7 @@ impl FactoryStore {
                             default_harness_id: row.get(9)?,
                             pr_plugin_id: row.get(10)?,
                             created_at_ms: row.get(11)?,
+                            memory_templates: serde_json::from_str(&row.get::<_,String>(12)?).map_err(|err| rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(err)))?,
                             workflow_param_defaults: Default::default(),
                         })
                     },
@@ -9065,6 +9117,72 @@ mod tests {
     }
 
     #[test]
+    fn project_templates_round_trip_and_bulk_updates_are_atomic() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let projects = store.list_projects().unwrap();
+        let id = projects[0].id.clone();
+        let packs = vec!["ui".to_owned(), "api".to_owned()];
+        store
+            .update_project_memory_templates_bulk(&[
+                (id.clone(), vec![" ui ".into(), "api".into(), "ui".into()]),
+                (projects[1].id.clone(), vec!["api".into()]),
+            ])
+            .unwrap();
+        assert!(
+            store
+                .update_project_memory_templates_bulk(&[
+                    (id.clone(), vec![]),
+                    ("missing".into(), vec![])
+                ])
+                .is_err()
+        );
+        assert_eq!(store.list_projects().unwrap()[0].memory_templates, packs);
+        let bundle = store
+            .export_bundle(&portability::ExportBundleOptions {
+                entities: vec!["projects".into()],
+                with_deps: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let imported = FactoryStore::open_in_memory().unwrap();
+        imported
+            .import_bundle(&bundle, &Default::default())
+            .unwrap();
+        assert_eq!(imported.list_projects().unwrap()[0].memory_templates, packs);
+        assert!(matches!(
+            store.update_project_memory_templates_bulk(&[
+                (id.clone(), vec![]),
+                (projects[1].id.clone(), vec!["../bad".into()]),
+            ]),
+            Err(StoreError::CorruptRecord(_))
+        ));
+        let settings = |templates| UpdateProjectRequest {
+            memory_templates: Some(templates),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.update_project_settings(&id, &settings(vec!["  ".into()])),
+            Err(StoreError::CorruptRecord(_))
+        ));
+        assert_eq!(store.list_projects().unwrap()[0].memory_templates, packs);
+        let updated = store
+            .update_project_settings(&id, &settings(vec![" api".into(), "api ".into()]))
+            .unwrap();
+        assert_eq!(updated.memory_templates, ["api"]);
+        let clear = UpdateProjectRequest {
+            memory_templates: Some(vec![]),
+            ..Default::default()
+        };
+        store.update_project_settings(&id, &clear).unwrap();
+        assert!(
+            store.list_projects().unwrap()[0]
+                .memory_templates
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn demo_seed_is_repeatable_and_populates_canonical_workflows_and_all_pending_gates() {
         let store = FactoryStore::open_in_memory().expect("open in-memory store");
         demo::seed_demo(&store).expect("seed demo data first time");
@@ -10194,6 +10312,7 @@ mod tests {
                 slug: "wk".into(),
                 name: "WorkKind Test".into(),
                 workflow_id: "feature-sdlc-v2".into(),
+                memory_templates: Vec::new(),
                 memory_root: String::new(),
                 trust_project_pi: false,
                 trust_project_workflows: false,

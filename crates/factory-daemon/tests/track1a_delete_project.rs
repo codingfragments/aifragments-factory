@@ -154,6 +154,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "delproj".into(),
                             name: "Delete Me".into(),
                             memory_root: None,
@@ -340,6 +341,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "surviving".into(),
                             name: "Surviving".into(),
                             memory_root: None,
@@ -515,6 +517,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "third".into(),
                         name: "Third".into(),
                         memory_root: None,
@@ -573,6 +576,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "roota".into(),
                             name: "RootA".into(),
                             memory_root: Some(root_a.to_string_lossy().into_owned()),
@@ -609,6 +613,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "rootb".into(),
                             name: "RootB".into(),
                             memory_root: Some(root_b.to_string_lossy().into_owned()),
@@ -662,6 +667,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "rootc".into(),
                         name: "RootC".into(),
                         memory_root: Some(root_a.to_string_lossy().into_owned()),
@@ -737,6 +743,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                         .header("content-type", "application/json")
                         .body(Body::from(
                             serde_json::to_vec(&CreateProjectRequest {
+                                memory_templates: Vec::new(),
                                 slug: "readonlyproj".into(),
                                 name: "ReadOnlyProj".into(),
                                 memory_root: Some(root_ro.to_string_lossy().into_owned()),
@@ -845,6 +852,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "seqalpha".into(),
                             name: "SeqAlpha".into(),
                             memory_root: Some(root_seq.to_string_lossy().into_owned()),
@@ -892,6 +900,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "seqbeta".into(),
                             name: "SeqBeta".into(),
                             memory_root: Some(root_seq.to_string_lossy().into_owned()),
@@ -971,6 +980,7 @@ async fn delete_project_guards_active_runs_cleans_fk_and_fts_preserves_feedback_
                         .header("content-type", "application/json")
                         .body(Body::from(
                             serde_json::to_vec(&CreateProjectRequest {
+                                memory_templates: Vec::new(),
                                 slug: "rbproj".into(),
                                 name: "RollbackProj".into(),
                                 memory_root: Some(root_rb.to_string_lossy().into_owned()),
