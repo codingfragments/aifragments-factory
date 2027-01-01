@@ -359,6 +359,46 @@ function mapLinearPriority(priorityNum) {
 	}
 }
 
+function hierarchyLine(value) {
+	return typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cs}]+/gu, ' ').trim() : '';
+}
+
+function hierarchyKey(issue) {
+	const key = hierarchyLine(issue?.identifier);
+	return LINEAR_DISPLAY_KEY_RE.test(key) ? key : null;
+}
+
+function inlineSubIssues(node) {
+	const children = node.children;
+	const childKeys = [];
+	const sections = [];
+	for (const child of Array.isArray(children?.nodes) ? children.nodes : []) {
+		const key = hierarchyKey(child);
+		const title = hierarchyLine(child?.title);
+		if (!key || !title) continue;
+		childKeys.push(key);
+		const status = hierarchyLine(child.state?.name);
+		sections.push(`### ${key}: ${title}${status ? ` [${status}]` : ''}`);
+		if (typeof child.description === 'string') {
+			// Preserve Markdown line breaks and indentation, including code blocks.
+			const body = child.description.replace(/(?![\t\r\n])[\p{Cc}\p{Cs}]/gu, '').trimEnd();
+			if (body) sections.push(body);
+		}
+	}
+	const metadata = { parent_key: hierarchyKey(node.parent) };
+	const description = node.description || '';
+	if (!childKeys.length) return { description, metadata };
+	metadata.child_keys = childKeys;
+	if (children.pageInfo?.hasNextPage === true) {
+		metadata.children_truncated = true;
+		sections.push('[Sub-issues truncated after 25 — see remaining sub-issues in Linear]');
+	}
+	return {
+		description: [String(description).trim(), '## Sub-Issues', ...sections].join('\n\n'),
+		metadata
+	};
+}
+
 const POLL_ISSUES_QUERY = `
 query FactoryPollIssues($first: Int!, $after: String, $filter: IssueFilter) {
   issues(first: $first, after: $after, orderBy: updatedAt, filter: $filter) {
@@ -367,6 +407,11 @@ query FactoryPollIssues($first: Int!, $after: String, $filter: IssueFilter) {
       identifier
       title
       description
+      parent { id identifier title }
+      children(first: 25) {
+        nodes { id identifier title description state { name type } }
+        pageInfo { hasNextPage }
+      }
       url
       priority
       createdAt
@@ -729,7 +774,7 @@ async function handleTrackerPollIssues(params) {
 	};
 
 	const issues = [];
-	let approxBytes = 256; // JSON-RPC envelope + cursor baseline overhead
+	let approxBytes = 512; // JSON-RPC envelope + fixed cursor fields
 	for (const node of candidates) {
 		const { labels, modified: labelsTruncated } = normalizeLinearLabels(node.labels?.nodes);
 		let urlStr = null;
@@ -747,8 +792,9 @@ async function handleTrackerPollIssues(params) {
 			MAX_TITLE_BYTES,
 			TITLE_TRUNCATION_SUFFIX
 		);
+		const hierarchy = inlineSubIssues(node);
 		const { text: safeDescription, truncated: descriptionTruncated } = truncateUtf8Bytes(
-			node.description || '',
+			String(hierarchy.description).toWellFormed(),
 			MAX_DESCRIPTION_BYTES,
 			DESCRIPTION_TRUNCATION_SUFFIX
 		);
@@ -765,6 +811,7 @@ async function handleTrackerPollIssues(params) {
 			metadata_json: {
 				id: node.canonicalId,
 				identifier: node.identifier.trim(),
+				...hierarchy.metadata,
 				state: node.state?.name || null,
 				state_type: node.state?.type || null,
 				team_key: node.team?.key || null,
@@ -780,7 +827,9 @@ async function handleTrackerPollIssues(params) {
 		};
 		// Pass 2 P1: Bound serialized UTF-8 response size strictly below coordinator's 1 MiB cap!
 		const itemBytes = Buffer.byteLength(JSON.stringify(mapped), 'utf8') + 2;
-		if (approxBytes + itemBytes > MAX_RESPONSE_BYTES) {
+		// Each UUID in the JSON-encoded cursor costs 36 bytes plus escaped quotes and a comma.
+		const cursorBytes = 41 * (node.updatedAt === curSince ? curSeen.size + 1 : 1);
+		if (approxBytes + itemBytes + cursorBytes >= MAX_RESPONSE_BYTES) {
 			if (issues.length === 0) {
 				throw new Error(
 					`Linear issue ${node.identifier} exceeds maximum single-response payload budget (${MAX_RESPONSE_BYTES} bytes)`
@@ -996,7 +1045,11 @@ async function main() {
 			);
 			return;
 		}
-		process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n');
+		const response = JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n';
+		if (req.method === 'tracker.poll_issues' && Buffer.byteLength(response) >= MAX_RESPONSE_BYTES) {
+			throw new Error('Linear poll response exceeds payload budget');
+		}
+		process.stdout.write(response);
 	} catch (err) {
 		process.stdout.write(
 			JSON.stringify({
