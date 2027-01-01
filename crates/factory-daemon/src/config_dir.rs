@@ -100,10 +100,10 @@ pub struct ConfigManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_harness_id: Option<String>,
     /// SHA-256 digests of unmodified built-in workflow files written by `config init`/`config update`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_workflow_hashes: BTreeMap<String, String>,
     /// SHA-256 digests of unmodified built-in persona files written by `config init`/`config update`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_persona_hashes: BTreeMap<String, String>,
 }
 
@@ -1027,6 +1027,36 @@ pub fn resolve_harness_type_file_path(
     Ok((canonical, false))
 }
 
+/// Compact only disk YAML, not the shared JSON/TypeScript contracts. Visit known
+/// records rather than removing user-defined map entries (e.g. persona model chains).
+fn settings_yaml(settings: &impl Serialize) -> Result<String, serde_yaml::Error> {
+    use serde_yaml::Value;
+
+    fn compact(record: &mut Value) {
+        if let Some(fields) = record.as_mapping_mut() {
+            fields.retain(|_, value| match value {
+                Value::Null => false,
+                Value::Sequence(items) => !items.is_empty(),
+                Value::Mapping(entries) => !entries.is_empty(),
+                _ => true,
+            });
+        }
+    }
+
+    let mut value = serde_yaml::to_value(settings)?;
+    if let Some(allowlist) = value.get_mut("mcp_allowlist") {
+        if let Some(Value::Sequence(servers)) = allowlist.get_mut("servers") {
+            servers.iter_mut().for_each(compact);
+        }
+        compact(allowlist);
+    }
+    if let Some(refresh) = value.get_mut("catalog_refresh") {
+        compact(refresh);
+    }
+    compact(&mut value);
+    serde_yaml::to_string(&value)
+}
+
 /// Atomically write `<config_dir>/harness-types/<resolved_filename>` (preserving `.yml`/custom
 /// filenames and rejecting collisions with unrelated kinds).
 pub fn write_harness_type_yaml(
@@ -1036,7 +1066,7 @@ pub fn write_harness_type_yaml(
     let dir = harness_types_dir(config_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let (target, _) = resolve_harness_type_file_path(config_dir, cfg.kind)?;
-    let yaml = serde_yaml::to_string(cfg).map_err(|e| {
+    let yaml = settings_yaml(cfg).map_err(|e| {
         format!(
             "failed to serialize harness-type `{}`: {e}",
             cfg.kind.slug()
@@ -1171,7 +1201,7 @@ pub fn write_harness_profile_yaml(
     let dir = harnesses_dir(config_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let (target, _) = resolve_harness_file_path(config_dir, &profile.id)?;
-    let yaml = serde_yaml::to_string(profile)
+    let yaml = settings_yaml(profile)
         .map_err(|e| format!("failed to serialize harness `{}`: {e}", profile.id))?;
     write_file_atomic(&target, yaml.as_bytes())?;
     Ok(target)
@@ -1294,7 +1324,7 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 pub fn serialize_persona_yaml(persona: &ResolvedPersona) -> Result<String, String> {
-    serde_yaml::to_string(persona)
+    settings_yaml(persona)
         .map_err(|e| format!("failed to serialize persona `{}` to YAML: {e}", persona.id))
 }
 
@@ -2281,6 +2311,73 @@ mod tests {
     use factory_mux::RexAdapter;
     use factory_transport::LocalTransport;
     use tower::ServiceExt;
+
+    fn assert_clean_yaml<T: std::fmt::Debug + PartialEq + serde::de::DeserializeOwned>(
+        value: &T,
+        yaml: &str,
+    ) {
+        for token in [": null", ": []", ": {}"] {
+            assert!(!yaml.contains(token), "{yaml}");
+        }
+        assert_eq!(&serde_yaml::from_str::<T>(yaml).unwrap(), value);
+    }
+
+    #[test]
+    fn sparse_manifest_and_plugin_round_trip() {
+        let manifest = ConfigManifest::new(1);
+        let yaml = serde_yaml::to_string(&manifest).unwrap();
+        assert_clean_yaml(&manifest, &yaml);
+        assert!(!yaml.contains("managed_"));
+
+        let plugin: PluginProfileConfig =
+            serde_yaml::from_str("id: sample\nprogram: sample\n").unwrap();
+        let yaml =
+            String::from_utf8(serialize_plugin_profile_yaml_bounded(&plugin).unwrap()).unwrap();
+        assert_clean_yaml(&plugin, &yaml);
+        assert!(!yaml.contains("default:"));
+    }
+
+    #[test]
+    fn compact_settings_round_trip_without_changing_json() {
+        let kind = HarnessTypeConfig::empty(factory_domain::HarnessKind::Pi);
+        let yaml = settings_yaml(&kind).unwrap();
+        assert_clean_yaml(&kind, &yaml);
+        assert_eq!(yaml.trim(), "kind: pi");
+        assert_eq!(
+            serde_json::to_value(&kind).unwrap()["skills"],
+            serde_json::json!([])
+        );
+
+        let profile = factory_domain::builtin_pi_plain_profile();
+        assert_clean_yaml(&profile, &settings_yaml(&profile).unwrap());
+        let json = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            json.get("managed_agent_dir"),
+            Some(&serde_json::Value::Null)
+        );
+
+        let mut persona = default_live_personas().remove(0);
+        persona.models.clear();
+        persona.stage_budget_cap_usd = None;
+        persona.skills.clear();
+        persona.extensions.clear();
+        persona.mcp_allowlist = McpAllowlist::default();
+        assert_clean_yaml(&persona, &serialize_persona_yaml(&persona).unwrap());
+        assert_eq!(
+            serde_json::to_value(&persona)
+                .unwrap()
+                .get("stage_budget_cap_usd"),
+            Some(&serde_json::Value::Null)
+        );
+        persona.mcp_allowlist.servers.push(McpServerSpec {
+            name: "example".into(),
+            command: Some("example".into()),
+            args: vec![],
+            url: None,
+            env_passthrough: vec![],
+        });
+        assert_clean_yaml(&persona, &serialize_persona_yaml(&persona).unwrap());
+    }
 
     fn fresh_tmp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

@@ -50,31 +50,31 @@ pub enum PluginEnvValueKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginProfileConfig {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
     pub kind: PluginKind,
     pub program: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional glob patterns matching normalized repository remotes/slugs
-    /// (e.g. `github.com/codingfragments/*`, `codingfragments/*`, `todoapp`).
-    #[serde(default)]
+    /// (e.g. `github.com/org/*`, `org/*`, `todoapp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_repos: Vec<String>,
     /// Environment variables injected strictly into the plugin child process:
     /// - `"!<shell command>"` -> lazy `!command` secret resolver (TTL cached, 5s timeout, 8 KiB cap)
     /// - `"env:<VAR_NAME>"` -> read from Coordinator process environment
     /// - plain text -> literal non-secret env value
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Optional per-request timeout in milliseconds (clamped to 1_000..=120_000 ms).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Marks this profile as the explicit global default for its `kind` when no
     /// Repository -> Project -> `match_repos` rule applies.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
 }
 
@@ -194,9 +194,9 @@ pub struct PluginHealthTestResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RemoteRepoCandidate {
-    /// Canonical repository identifier (e.g. `codingfragments/aifragments-factory`).
+    /// Canonical repository identifier (e.g. `org/repo`).
     pub full_name: String,
-    /// Short repository slug (e.g. `aifragments-factory`).
+    /// Short repository slug (e.g. `repo`).
     pub slug: String,
     /// Default integration branch (e.g. `main`).
     pub default_branch: String,
@@ -407,7 +407,7 @@ pub fn validate_plugin_profile_config(cfg: &PluginProfileConfig) -> Result<(), S
 }
 
 /// Extract normalized lowercase match candidates from a repository's remote URL and slug:
-/// - `git@github.com:codingfragments/todoapp.git` -> `["github.com/codingfragments/todoapp", "codingfragments/todoapp", "<slug>"]`
+/// - `git@github.com:org/todoapp.git` -> `["github.com/org/todoapp", "org/todoapp", "<slug>"]`
 /// - `https://github.com/org/repo.git` -> `["github.com/org/repo", "org/repo", "<slug>"]`
 /// - `ssh://git@github.enterprise.local/org/repo.git` -> `["github.enterprise.local/org/repo", "org/repo", "<slug>"]`
 pub fn normalize_repo_match_candidates(remote_url: Option<&str>, slug: &str) -> Vec<String> {
@@ -503,37 +503,28 @@ mod tests {
 
     #[test]
     fn normalizes_ssh_and_https_remotes_and_matches_globs() {
-        let ssh_cands = normalize_repo_match_candidates(
-            Some("git@github.com:codingfragments/aifactory-todoapp.git"),
-            "todoapp",
-        );
+        let ssh_cands =
+            normalize_repo_match_candidates(Some("git@github.com:org/sample-app.git"), "todoapp");
         assert_eq!(
             ssh_cands,
-            vec![
-                "github.com/codingfragments/aifactory-todoapp",
-                "codingfragments/aifactory-todoapp",
-                "todoapp"
-            ]
+            vec!["github.com/org/sample-app", "org/sample-app", "todoapp"]
         );
         assert!(matches_any_repo_pattern(
-            &["github.com/codingfragments/*".into()],
+            &["github.com/org/*".into()],
             &ssh_cands
         ));
-        assert!(matches_any_repo_pattern(
-            &["codingfragments/*".into()],
-            &ssh_cands
-        ));
+        assert!(matches_any_repo_pattern(&["org/*".into()], &ssh_cands));
         assert!(!matches_any_repo_pattern(
-            &["github.com/DataDog/*".into()],
+            &["github.com/OtherOrg/*".into()],
             &ssh_cands
         ));
 
         let https_cands = normalize_repo_match_candidates(
-            Some("https://github.com/DataDog/my-service.git"),
+            Some("https://github.com/OtherOrg/my-service.git"),
             "my-service",
         );
         assert!(matches_any_repo_pattern(
-            &["github.com/datadog/*".into()],
+            &["github.com/otherorg/*".into()],
             &https_cands
         ));
     }
@@ -541,7 +532,10 @@ mod tests {
     #[test]
     fn redacts_command_and_sensitive_literal_env_entries() {
         let mut env = BTreeMap::new();
-        env.insert("GH_TOKEN".into(), "!gh auth token --user leika".into());
+        env.insert(
+            "GH_TOKEN".into(),
+            "!gh auth token --user example-user".into(),
+        );
         env.insert("GITHUB_HOST".into(), "github.com".into());
         env.insert("API_SECRET".into(), "super-secret-value".into());
         env.insert("WORK_TOKEN".into(), "env:WORK_GH_TOKEN".into());
@@ -550,7 +544,7 @@ mod tests {
         let map: BTreeMap<_, _> = redacted.into_iter().map(|e| (e.key.clone(), e)).collect();
         assert_eq!(map["GH_TOKEN"].kind, PluginEnvValueKind::Command);
         assert_eq!(map["GH_TOKEN"].display, "!command (redacted)");
-        assert!(!map["GH_TOKEN"].display.contains("leika"));
+        assert!(!map["GH_TOKEN"].display.contains("example-user"));
         assert_eq!(map["GITHUB_HOST"].display, "github.com");
         assert_eq!(map["API_SECRET"].display, "<redacted>");
         assert_eq!(map["WORK_TOKEN"].display, "env:WORK_GH_TOKEN");

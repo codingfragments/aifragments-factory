@@ -2050,7 +2050,7 @@ impl AppState {
             .find(|n| n.id == NodeId::local());
         let mut node = existing.unwrap_or_else(|| Node {
             id: NodeId::local(),
-            label: "Local Node (M0 Single-Node)".into(),
+            label: "Local Node".into(),
             transport_kind: TransportKind::Local,
             mux_kind: MuxKind::Rex,
             ssh_host: None,
@@ -2078,7 +2078,7 @@ impl AppState {
         if store.list_nodes()?.is_empty() {
             store.upsert_node(&Node {
                 id: NodeId::local(),
-                label: "Local Node (M0 Single-Node)".into(),
+                label: "Local Node".into(),
                 transport_kind: TransportKind::Local,
                 mux_kind: MuxKind::Rex,
                 ssh_host: None,
