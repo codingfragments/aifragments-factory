@@ -1,7 +1,7 @@
 use super::*;
 use factory_engine::SensorEvaluationOutcome;
 
-fn db(state: &AppState) -> ApiResult<std::sync::MutexGuard<'_, FactoryStore>> {
+pub(super) fn db(state: &AppState) -> ApiResult<std::sync::MutexGuard<'_, FactoryStore>> {
     state
         .store
         .lock()
@@ -80,7 +80,7 @@ pub(super) async fn get_run_diagnostics(
             .collect(),
         artifacts,
         run_comments: store.list_run_comments(Some(&id))?,
-        operator_audit_log: Vec::new(),
+        operator_audit_log: store.list_operator_audit(Some(&id))?,
     }))
 }
 
@@ -198,7 +198,7 @@ pub(super) async fn post_unblock_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
     payload: Result<Json<UnblockRunRequest>, JsonRejection>,
-) -> ApiResult<Json<UnblockRunResponse>> {
+) -> ApiResult<(Extension<audit::ResolvedTarget>, Json<UnblockRunResponse>)> {
     validate_safe_id(&run_id, "run_id")?;
     let Json(req) = payload.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let lock = state.run_lock(&run_id)?;
@@ -354,11 +354,17 @@ pub(super) async fn post_unblock_run(
         reason: "run_unblocked".into(),
         ts_ms: now,
     });
-    Ok(Json(UnblockRunResponse {
-        ok: true,
-        run_id,
-        action: req.action,
-        message,
-        attempt_id,
-    }))
+    Ok((
+        Extension(audit::ResolvedTarget {
+            attempt_id: attempt_id.clone(),
+            gate_id: None,
+        }),
+        Json(UnblockRunResponse {
+            ok: true,
+            run_id,
+            action: req.action,
+            message,
+            attempt_id,
+        }),
+    ))
 }

@@ -170,6 +170,7 @@ export function createEmptyLiveSnapshot(): FactorySnapshot {
 		plugins: [],
 		plugin_profiles: [],
 		feedback_items: [],
+		operator_audit_log: [],
 		run_comments: []
 	};
 }

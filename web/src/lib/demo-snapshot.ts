@@ -2039,6 +2039,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				created_at_ms: BASE + 49_000
 			}
 		],
+		operator_audit_log: [],
 		run_comments: [
 			{
 				id: 'rc-demo-1',

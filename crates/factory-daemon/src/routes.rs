@@ -28,6 +28,7 @@ use crate::state::{
     is_attempt_completed_or_terminal, read_pi_bridge_takeover_state, validate_safe_id,
 };
 
+mod audit;
 mod diagnostics;
 pub(crate) use diagnostics::ensure_run_not_paused_for_takeover;
 use diagnostics::*;
@@ -244,13 +245,31 @@ pub fn api_router(state: Arc<AppState>) -> Router {
 ///   - `GET`/`HEAD` on `/api/*` require `TokenScope::Read`.
 ///   - `POST /api/requirements`, `POST /api/requirements/import`, and `PATCH /api/requirements/{id}`
 ///     require `TokenScope::IntakeWrite`.
-///   - All other mutating routes (`*/start`, `gates/*/resolve`, `stages/*`, `personas*`, `projects`,
-///     `memory/*`, `feedback/*`) are ALWAYS forbidden (`403`) for scoped bearer tokens!
+///   - Operational mutations require operator; all remaining writes require admin.
 async fn enforce_scoped_token_auth(
     State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
-) -> Response {
+) -> ApiResult<Response> {
+    let rejection = match authenticate(&state, &req) {
+        Err(err) => Some(err),
+        Ok(None) => None,
+        Ok(Some(token)) => {
+            let denied = !allowed(&req, &token);
+            req.extensions_mut().insert(token);
+            denied.then(|| {
+                ApiError::Forbidden(format!(
+                    "token lacks permission for `{} {}`",
+                    req.method(),
+                    req.uri().path()
+                ))
+            })
+        }
+    };
+    audit::dispatch(&state, req, next, rejection).await
+}
+
+fn authenticate(state: &AppState, req: &Request) -> ApiResult<Option<VerifiedToken>> {
     let Some(raw_auth) = req.headers().get(header::AUTHORIZATION) else {
         // P0 #1: Allow unauthenticated requests ONLY for verified loopback peers!
         let peer_addr = req
@@ -258,96 +277,75 @@ async fn enforce_scoped_token_auth(
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| *addr);
         match peer_addr {
-            Some(addr) if addr.ip().is_loopback() => return next.run(req).await,
+            Some(addr) if addr.ip().is_loopback() => return Ok(None),
             Some(addr) => {
-                return ApiError::Unauthorized(format!(
+                return Err(ApiError::Unauthorized(format!(
                     "non-loopback peer `{}` must authenticate with a scoped Bearer token",
                     addr.ip()
-                ))
-                .into_response();
+                )));
             }
             None => {
                 if state.require_peer_connect_info.load(Ordering::SeqCst) {
-                    return ApiError::Unauthorized(
+                    return Err(ApiError::Unauthorized(
                         "peer socket address unavailable; refusing unauthenticated request".into(),
-                    )
-                    .into_response();
+                    ));
                 }
-                return next.run(req).await;
+                return Ok(None);
             }
         }
     };
     let Ok(auth_str) = raw_auth.to_str() else {
-        return ApiError::Unauthorized("invalid Authorization header encoding".into())
-            .into_response();
+        return Err(ApiError::Unauthorized(
+            "invalid Authorization header encoding".into(),
+        ));
     };
     let Some(bearer) = auth_str
         .strip_prefix("Bearer ")
         .or_else(|| auth_str.strip_prefix("bearer "))
     else {
-        return ApiError::Unauthorized("Authorization header must use `Bearer <token>`".into())
-            .into_response();
+        return Err(ApiError::Unauthorized(
+            "Authorization header must use `Bearer <token>`".into(),
+        ));
     };
 
-    let verified = {
-        let Ok(guard) = state.auth_store.lock() else {
-            return ApiError::Internal("auth_store mutex poisoned".into()).into_response();
-        };
-        let Some(ref auth_store) = *guard else {
-            return ApiError::Unauthorized(
-                "bearer token authentication is not enabled in this mode".into(),
-            )
-            .into_response();
-        };
-        match auth_store.verify_bearer_token(bearer) {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                return ApiError::Unauthorized("invalid or revoked bearer token".into())
-                    .into_response();
-            }
-            Err(err) => {
-                return ApiError::Internal(format!("auth token verification failed: {err}"))
-                    .into_response();
-            }
-        }
-    };
-
-    let method = req.method();
-    let path = req.uri().path();
-    let allowed = match *method {
-        Method::GET | Method::HEAD => verified.has_scope(TokenScope::Read),
-        // P0 #1 (RFC-006 §2.3): Scoped `intake:write` tokens may ONLY push caller-supplied tickets
-        // (`POST /api/requirements`, `POST /api/requirements/import`, `PATCH /api/requirements/{id}`).
-        // Outbound coordinator-credentialed tracker sync (`/sync-tracker`) and PR commenting
-        // (`/comment-pr-link`) remain strictly loopback-only so scoped tokens can never use
-        // coordinator credentials to read arbitrary upstream repositories!
-        Method::POST if path == "/api/requirements" || path == "/api/requirements/import" => {
-            verified.has_scope(TokenScope::IntakeWrite)
-        }
-        Method::PATCH if is_single_requirement_path(path) => {
-            verified.has_scope(TokenScope::IntakeWrite)
-        }
-        _ => false,
-    };
-
-    if !allowed {
-        return ApiError::Forbidden(format!(
-            "token `{}` lacks permission for `{method} {path}` (scoped tokens may only read or enqueue/update queued requirements)",
-            verified.id
-        ))
-        .into_response();
-    }
-
-    // Propagate verified token capabilities to handlers (e.g. rejecting `force_update_non_queued`).
-    req.extensions_mut().insert(verified);
-    next.run(req).await
+    let guard = state
+        .auth_store
+        .lock()
+        .map_err(|_| ApiError::Internal("auth_store mutex poisoned".into()))?;
+    let auth = guard.as_ref().ok_or_else(|| {
+        ApiError::Unauthorized("bearer token authentication is not enabled in this mode".into())
+    })?;
+    auth.verify_bearer_token(bearer)
+        .map_err(|e| ApiError::Internal(format!("auth token verification failed: {e}")))?
+        .map(Some)
+        .ok_or_else(|| ApiError::Unauthorized("invalid or revoked bearer token".into()))
 }
 
-fn is_single_requirement_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/requirements/") else {
-        return false;
+fn allowed(req: &Request, token: &VerifiedToken) -> bool {
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("", |p| p.as_str());
+    let scope = match (req.method(), route) {
+        (&Method::GET | &Method::HEAD, _) => TokenScope::ReadOnly,
+        (&Method::POST, "/api/requirements" | "/api/requirements/import")
+        | (&Method::PATCH, "/api/requirements/{id}") => TokenScope::Intake,
+        (
+            &Method::POST,
+            "/api/requirements/start"
+            | "/api/requirements/{id}/start"
+            | "/api/requirements/{id}/archive",
+        ) => TokenScope::Operator,
+        (_, path)
+            if ["/api/runs/", "/api/stages/", "/api/gates/", "/api/prs/"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix)) =>
+        {
+            TokenScope::Operator
+        }
+        _ => TokenScope::Admin,
     };
-    !rest.is_empty() && !rest.contains('/')
+    token.has_scope(scope)
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
@@ -1573,6 +1571,7 @@ async fn post_launch_stage(
 
 async fn post_steer_stage(
     State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
     Path(attempt_id): Path<String>,
     Json(req): Json<SteerStageRequest>,
 ) -> ApiResult<Json<CommandAck>> {
@@ -1666,6 +1665,9 @@ async fn post_steer_stage(
             };
             let run_lock = state.run_lock(&attempt.run_id)?;
             let _run_guard = run_lock.lock().await;
+            if token.is_some() {
+                ensure_run_not_paused_for_takeover(&state, &attempt.run_id)?;
+            }
             let requirement_id = {
                 let store = state
                     .store
@@ -3346,7 +3348,7 @@ async fn post_import_requirements(
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     // P0 #2: Scoped `intake:write` tokens are strictly restricted to Queued requirements and MUST
     // NEVER force mutations to Active/Completed/Archived requirements!
-    if token.is_some() && req.force_update_non_queued {
+    if token.is_some_and(|t| !t.has_scope(TokenScope::Admin)) && req.force_update_non_queued {
         return Err(ApiError::Forbidden(
             "scoped bearer tokens cannot set `force_update_non_queued=true` (only Queued requirements may be modified)".into(),
         ));
@@ -3740,7 +3742,7 @@ async fn post_sync_tracker_requirements(
 }
 
 /// Explicitly post an idempotent PR link comment back to a Requirement's originating tracker issue
-/// (`POST /api/requirements/{id}/comment-pr-link`, RFC-006 Phase 4/5). Loopback-only!
+/// (`POST /api/requirements/{id}/comment-pr-link`, RFC-006 Phase 4/5). Requires loopback or admin.
 async fn post_comment_tracker_pr_link(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -4367,7 +4369,7 @@ async fn post_archive_requirement(
 /// Mid-run `"Stack Next Change Now"` promotion (`POST /api/runs/{run_id}/stack-next`, Track 2C).
 /// Upgrades active Plan `delivery_override_json` to `stacked`, promotes Queued successor Changes,
 /// records an audit comment, and immediately dispatches Change N+1.
-/// Loopback-only (`demo_mode` rejected; serialized under `state.run_lock`).
+/// Loopback or operator (`demo_mode` rejected; serialized under `state.run_lock`).
 async fn post_stack_next_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
@@ -4393,7 +4395,7 @@ async fn post_stack_next_run(
 }
 
 /// Toggle per-Run opt-in `"Auto-Merge Stack When Green"` (`PUT /api/runs/{run_id}/auto-merge`, Track 2C).
-/// Loopback-only (`demo_mode` rejected; serialized under `state.run_lock`).
+/// Loopback or operator (`demo_mode` rejected; serialized under `state.run_lock`).
 async fn put_run_auto_merge(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
@@ -4438,7 +4440,7 @@ async fn put_run_auto_merge(
 }
 
 /// Archive or restore a finished (terminal) Run in the Board DONE column (`POST /api/runs/{run_id}/archive`, PR 3 / #28).
-/// Loopback-only (scoped tokens receive `403 Forbidden`).
+/// Requires loopback or operator privileges.
 async fn post_archive_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
@@ -4573,6 +4575,7 @@ async fn abort_run_holding_lock(
 
 async fn post_abort_run(
     State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
     Path(run_id): Path<String>,
     payload: Option<Json<CloseRunRequest>>,
 ) -> ApiResult<Json<CloseRunResponse>> {
@@ -4586,7 +4589,7 @@ async fn post_abort_run(
     let run_lock = state.run_lock(&run_id)?;
     let _run_guard = run_lock.lock().await;
 
-    let resp = abort_run_holding_lock(&state, &run_id, &reason, false).await?;
+    let resp = abort_run_holding_lock(&state, &run_id, &reason, token.is_some()).await?;
     Ok(Json(resp))
 }
 
@@ -4594,7 +4597,7 @@ async fn post_intervene_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
     payload: Result<Json<InterveneRunRequest>, JsonRejection>,
-) -> ApiResult<Json<InterveneRunResponse>> {
+) -> ApiResult<(Extension<audit::ResolvedTarget>, Json<InterveneRunResponse>)> {
     validate_safe_id(&run_id, "run_id")?;
     let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
     if state.demo_mode {
@@ -4607,7 +4610,14 @@ async fn post_intervene_run(
     let _run_guard = run_lock.lock().await;
 
     ensure_run_not_paused_for_takeover(&state, &run_id)?;
-    intervene_locked(&state, run_id, req).await
+    let result = intervene_locked(&state, run_id, req).await?;
+    Ok((
+        Extension(audit::ResolvedTarget {
+            attempt_id: result.attempt_id.clone(),
+            gate_id: result.gate_id.clone(),
+        }),
+        result,
+    ))
 }
 
 async fn intervene_locked(
@@ -7284,7 +7294,7 @@ async fn put_project_harness(
 }
 
 /// Delete a Project and its SQLite-owned records (`DELETE /api/projects/{id}`, Track 1A / `fb-047ebbda`).
-/// Loopback-only (`403` on scoped tokens), refuses `409 Conflict` if any non-terminal Runs exist,
+/// Requires loopback or admin; refuses `409 Conflict` if any non-terminal Runs exist,
 /// and NEVER deletes or modifies user source git repositories on disk.
 async fn delete_project(
     State(state): State<Arc<AppState>>,

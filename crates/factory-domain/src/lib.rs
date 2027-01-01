@@ -86,6 +86,8 @@ pub struct FactorySnapshot {
     /// later stage prompts — feedback `fb-37dc8f1d`).
     #[serde(default)]
     pub run_comments: Vec<RunComment>,
+    #[serde(default)]
+    pub operator_audit_log: Vec<OperatorAuditEntry>,
 }
 
 #[cfg(test)]

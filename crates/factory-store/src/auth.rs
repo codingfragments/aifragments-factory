@@ -17,26 +17,40 @@ pub const AUTH_DB_FILENAME: &str = "auth.db";
 /// Runs, resolve gates, steer agents, or mutate Personas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TokenScope {
-    #[serde(rename = "read")]
-    Read,
-    #[serde(rename = "intake:write")]
-    IntakeWrite,
+    #[serde(rename = "read_only", alias = "read")]
+    ReadOnly,
+    #[serde(rename = "intake", alias = "intake:write")]
+    Intake,
+    #[serde(rename = "operator")]
+    Operator,
+    #[serde(rename = "admin")]
+    Admin,
 }
 
 impl TokenScope {
+    // Source compatibility for existing integrations.
+    #[allow(non_upper_case_globals)]
+    pub const Read: Self = Self::ReadOnly;
+    #[allow(non_upper_case_globals)]
+    pub const IntakeWrite: Self = Self::Intake;
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Read => "read",
-            Self::IntakeWrite => "intake:write",
+            Self::ReadOnly => "read_only",
+            Self::Intake => "intake",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
-            "read" => Ok(Self::Read),
-            "intake:write" => Ok(Self::IntakeWrite),
+            "read_only" | "read" => Ok(Self::ReadOnly),
+            "intake" | "intake:write" => Ok(Self::Intake),
+            "operator" => Ok(Self::Operator),
+            "admin" => Ok(Self::Admin),
             other => Err(format!(
-                "unknown token scope `{other}` (valid scopes: read, intake:write)"
+                "unknown token scope `{other}` (valid scopes: read_only, intake, operator, admin)"
             )),
         }
     }
@@ -69,6 +83,8 @@ pub struct VerifiedToken {
 impl VerifiedToken {
     pub fn has_scope(&self, scope: TokenScope) -> bool {
         self.scopes.contains(&scope)
+            || self.scopes.contains(&TokenScope::Admin)
+            || (scope != TokenScope::Admin && self.scopes.contains(&TokenScope::Operator))
     }
 }
 
@@ -142,7 +158,7 @@ impl AuthStore {
             .collect();
         if unique_scopes.is_empty() {
             return Err(StoreError::CorruptRecord(
-                "token must grant at least one scope (read, intake:write)".into(),
+                "token must grant at least one scope (read_only, intake, operator, admin)".into(),
             ));
         }
 
@@ -299,6 +315,16 @@ fn enforce_owner_only_permissions(path: &Path) -> StoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_scope_rows_decode_and_serialize_canonically() {
+        let scopes: Vec<TokenScope> = serde_json::from_str(r#"["read","intake:write"]"#).unwrap();
+        assert_eq!(scopes, [TokenScope::ReadOnly, TokenScope::Intake]);
+        assert_eq!(
+            serde_json::to_string(&scopes).unwrap(),
+            r#"["read_only","intake"]"#
+        );
+    }
 
     #[test]
     fn auth_store_hashes_tokens_enforces_0600_and_revokes_cleanly() {

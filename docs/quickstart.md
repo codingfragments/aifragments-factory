@@ -109,7 +109,8 @@ Every subcommand accepts global flags:
 | | `factory memory awareness [--unacked] \| ack <id> \| revert <id>` | Tier-3 Awareness Feed management |
 | | `factory node list` / `factory plugin list` | Inspect compute node probes & plugins |
 | **Feedback** | `factory feedback add <title> [--kind idea\|bug\|feature\|polish] [--notes]` / `list` / `promote <id> [--project <p>]` / `export [-o file.md]` | Global local SQLite feedback backlog + promotion to `Queued` Requirements |
-| **Auth Tokens** | `factory token create [--scope intake:write,read] [--label <name>]` / `list` / `revoke <id>` | Scoped local-only bearer tokens (`auth.db`, mode `0600`) |
+| **Auth Tokens** | `factory token create --scope operator --label on-call` / `list` / `revoke <id>` | [Scopes, credential handling and audit](auth-and-audit.md) |
+| **Recovery** | `factory --token-file <path> run diagnose <run_id>` / `run unblock <run_id> retry-stage --reason <text>` | Read diagnostics or request operator recovery |
 | **Portability** | `factory export --format sqlite\|bundle [-o file] [--project <p>] [--entities <csv>] [--include-runs] [--redact-paths]` | Online SQLite backup or sanitized secret-free config/history bundle |
 | | `factory import <file\|-> [--dry-run] [--mode merge\|skip-existing\|replace-project] [--remap-node old=new]` | Preview or import a portable bundle (imported Runs stay inert) |
 | **Utilities** | `factory completions <fish\|zsh\|bash>` / `factory version` | Generate shell completions or check CLI & daemon versions |

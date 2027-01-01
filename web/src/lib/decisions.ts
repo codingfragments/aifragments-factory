@@ -81,6 +81,7 @@ export interface DecisionTrailItem {
 		| 'harness_selection'
 		| 'ai_verdict'
 		| 'pr_feedback'
+		| 'operator_audit'
 		| 'operator_steer'
 		| 'operator_handback'
 		| 'operator_comment';
@@ -630,6 +631,31 @@ export function buildDecisionTrail(params: {
 			tsMs: rc.created_at_ms,
 			headline,
 			detail: detail || null,
+			qaPairs: [],
+			note: null
+		});
+	}
+
+	// Run-wide operations have no single stage to navigate to.
+	for (const entry of snapshot.operator_audit_log ?? []) {
+		if (entry.run_id !== runId) continue;
+		if (selectedAttemptId && entry.attempt_id && !scopeIds.has(entry.attempt_id)) continue;
+		const attempt = entry.attempt_id ? attemptById.get(entry.attempt_id) : undefined;
+		items.push({
+			id: `audit:${entry.id}`,
+			kind: 'operator_audit',
+			kindLabel: 'Operator Audit',
+			actor: 'human',
+			attemptId: attempt?.id ?? '',
+			stageId: attempt?.stage_id ?? 'run',
+			stageName: attempt ? formatFriendlyStageName(attempt.stage_id, attempt.stage_label) : 'Run',
+			attemptNo: attempt?.attempt_no ?? 0,
+			changeSlug: attempt?.change_id ? changeSlugById.get(attempt.change_id) ?? attempt.change_id : null,
+			isFromParentStage: Boolean(selectedAttemptId && attempt && attempt.id !== selectedAttemptId),
+			status: entry.outcome === 'pending' ? 'pending' : 'recorded',
+			tsMs: entry.created_at_ms,
+			headline: `${entry.actor_label} · ${entry.action} · ${entry.outcome}`,
+			detail: entry.reason,
 			qaPairs: [],
 			note: null
 		});
