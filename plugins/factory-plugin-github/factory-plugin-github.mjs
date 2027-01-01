@@ -748,20 +748,21 @@ function handlePoll(params) {
 		});
 	}
 
-	// Strict check-outcome evaluation (missing/non-array rollup or CANCELLED/unrecognized conclusions
-	// are NEVER treated as green — P1 #10 & P1 #11 fail-closed!).
+	// Strict check-outcome evaluation (missing/non-array rollup, malformed check entries, or
+	// CANCELLED/unrecognized conclusions are NEVER treated as green or pending — P1 fail-closed!).
 	const hasRollupArray = Array.isArray(pr.statusCheckRollup);
 	const checks = hasRollupArray ? pr.statusCheckRollup : [];
 	const failedChecks = [];
 	let passedChecksCount = 0;
 	let pendingChecksCount = 0;
 	let pendingChecks = false;
+	let unverifiableChecks = !hasRollupArray;
 	let allChecksAcceptable = hasRollupArray;
 
 	for (const ck of checks) {
 		if (!ck || typeof ck !== 'object') {
 			allChecksAcceptable = false;
-			pendingChecksCount += 1;
+			unverifiableChecks = true;
 			continue;
 		}
 		const name = ck.name || ck.context || 'check';
@@ -775,21 +776,22 @@ function handlePoll(params) {
 			failedChecks.push(name);
 			allChecksAcceptable = false;
 		} else if (!ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
-			pendingChecksCount += 1;
+			unverifiableChecks = true;
 			allChecksAcceptable = false;
 		} else {
 			passedChecksCount += 1;
 		}
 	}
 
-	const checksSummary = hasRollupArray
-		? {
-				passed: passedChecksCount,
-				failed: failedChecks.length,
-				pending: pendingChecksCount,
-				total: checks.length
-			}
-		: null;
+	const checksSummary =
+		hasRollupArray && !unverifiableChecks
+			? {
+					passed: passedChecksCount,
+					failed: failedChecks.length,
+					pending: pendingChecksCount,
+					total: checks.length
+				}
+			: null;
 
 	const hasReviewDecision = Object.prototype.hasOwnProperty.call(pr, 'reviewDecision');
 	const reviewStatus = !hasReviewDecision

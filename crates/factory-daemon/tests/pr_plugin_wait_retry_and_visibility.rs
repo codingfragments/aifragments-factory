@@ -1269,8 +1269,9 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
 enum PendingCiMergeMode {
     SoloPending,
     SoloFailed,
-    StrictApprovedPending,
-    StrictApprovedGreen,
+    SoloUnverifiable,
+    StrictApprovedPendingWithComment,
+    StrictApprovedGreenReplayOnly,
     StrictApprovedFailed,
 }
 
@@ -1307,7 +1308,8 @@ impl PrSensorPlugin for PendingCiMergePlugin {
                     total: 2,
                 }),
             ),
-            PendingCiMergeMode::StrictApprovedPending => (
+            PendingCiMergeMode::SoloUnverifiable => (Some(false), Some(PrReviewStatus::None), None),
+            PendingCiMergeMode::StrictApprovedPendingWithComment => (
                 Some(false),
                 Some(PrReviewStatus::Approved),
                 Some(PrChecksSummary {
@@ -1317,7 +1319,7 @@ impl PrSensorPlugin for PendingCiMergePlugin {
                     total: 2,
                 }),
             ),
-            PendingCiMergeMode::StrictApprovedGreen => (
+            PendingCiMergeMode::StrictApprovedGreenReplayOnly => (
                 Some(true),
                 Some(PrReviewStatus::Approved),
                 Some(PrChecksSummary {
@@ -1348,8 +1350,32 @@ impl PrSensorPlugin for PendingCiMergePlugin {
             merge_commit_sha: "4c22af2f3736c3ae80633ba417ca894e1ad6cf08".into(),
             ts_ms: 1_798_825_415_000,
         };
+        let events = match mode {
+            // P2: Emit a competing PrReviewComment alongside deferred PrMerged on Poll #1 to verify
+            // `deferred_merged_pr_ids` suppresses spurious review backtracks on already-merged PRs!
+            PendingCiMergeMode::StrictApprovedPendingWithComment => vec![
+                merged_ev,
+                ExternalEvent::PrReviewComment {
+                    change_id: req.change_id.clone(),
+                    repo_id: req.repo_id.clone(),
+                    pr_number: req.pr_number,
+                    external_event_id: format!("comment-after-merge-{}", req.pr_number),
+                    author: "reviewer".into(),
+                    body: "post-merge note".into(),
+                    path: None,
+                    line: None,
+                    comment_url: None,
+                    head_sha: "13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52".into(),
+                    ts_ms: 1_798_825_420_000,
+                },
+            ],
+            // P2: Return ZERO new events on Poll #2 so advancing to Merged MUST come strictly from
+            // durable replay of the unconsumed PrMerged ledger entry!
+            PendingCiMergeMode::StrictApprovedGreenReplayOnly => vec![],
+            _ => vec![merged_ev],
+        };
         Ok(PrPollResponse {
-            events: vec![merged_ev],
+            events,
             next_cursor_json: "{}".into(),
             live_head_sha: Some("13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52".into()),
             live_base_branch: Some("main".into()),
@@ -1658,10 +1684,41 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
         assert_eq!(ch.status, ChangeStatus::NeedsIntervention);
     }
 
+    // 2b. P1 Solo (`AllowGreenWithoutReviewRule`) + unverifiable checks (`checks_summary: None, checks_green: false`)
+    //     -> MUST fail closed to NeedsIntervention (never treated as pending CI)!
+    *mode.lock().unwrap() = PendingCiMergeMode::SoloUnverifiable;
+    let (run2b, ch2b, _, t2b) = setup_wait_run(
+        "Solo unverifiable CI",
+        104,
+        RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+    )
+    .await;
+    state
+        .engine
+        .poll_external_waits_for_run(&state.store, &run2b, t2b + 1000)
+        .await
+        .unwrap();
+    {
+        let s = state.store.lock().unwrap();
+        let ch = s
+            .list_changes(Some(&run2b), None)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == ch2b)
+            .unwrap();
+        assert_eq!(
+            ch.status,
+            ChangeStatus::NeedsIntervention,
+            "unverifiable checks (checks_summary: None) MUST fail closed even under Solo policy"
+        );
+    }
+
     // 3. Strict (`RequireApproved`) + Approved + external merge while CI is IN_PROGRESS (`pending: 1, failed: 0`)
-    //    -> Poll #1 MUST stay `WaitingForExternal` (keeping ExternalWait Pending, NO NeedsIntervention),
-    //       and once CI finishes green (`StrictApprovedGreen`), Poll #2 replays the ledger event and merges!
-    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedPending;
+    //    AND a competing PrReviewComment arrives:
+    //    -> Poll #1 MUST suppress the review comment, keep ExternalWait Pending (`WaitingForExternal`),
+    //       and keep PrMerged unconsumed in the ledger;
+    //    -> Poll #2 returns green CI with EMPTY `events: []` -> MUST advance to `Merged` strictly via ledger replay!
+    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedPendingWithComment;
     let (run3, ch3, wait3, t3) = setup_wait_run(
         "Strict pending CI",
         102,
@@ -1684,7 +1741,7 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
         assert_eq!(
             run.status,
             RunStatus::WaitingForExternal,
-            "RequireApproved + pending CI on merged PR MUST keep waiting instead of escalating"
+            "RequireApproved + pending CI on merged PR MUST suppress review comment & keep waiting"
         );
         let wait = s
             .list_external_waits(Some(&run3), false)
@@ -1693,8 +1750,17 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
             .find(|w| w.id == wait3)
             .unwrap();
         assert_eq!(wait.status, ExternalWaitStatus::Pending);
+        let unconsumed = s
+            .list_unconsumed_external_events_for_pr("pr-sensor", &repo_id, 102)
+            .unwrap();
+        assert!(
+            unconsumed
+                .iter()
+                .any(|e| e.external_event_id == "merged-102"),
+            "deferred PrMerged ledger entry MUST remain unconsumed for replay"
+        );
     }
-    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedGreen;
+    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedGreenReplayOnly;
     state
         .engine
         .poll_external_waits_for_run(&state.store, &run3, t3 + 120_000)
@@ -1711,12 +1777,12 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
         assert_eq!(
             ch.status,
             ChangeStatus::Merged,
-            "once pending CI turns green under RequireApproved, deferred PrMerged must advance automatically!"
+            "once pending CI turns green under RequireApproved, deferred PrMerged must advance via ledger replay!"
         );
     }
 
     // 4. Strict (`RequireApproved`) + Approved + pending -> CI finishes FAILED -> escalates cleanly!
-    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedPending;
+    *mode.lock().unwrap() = PendingCiMergeMode::StrictApprovedPendingWithComment;
     let (run4, ch4, _, t4) = setup_wait_run(
         "Strict pending then failed",
         103,
@@ -1743,6 +1809,85 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
             .find(|c| c.id == ch4)
             .unwrap();
         assert_eq!(ch.status, ChangeStatus::NeedsIntervention);
+    }
+
+    // 5. P1 End-to-End GitHub Plugin Rollup Verification: invoke real `factory-plugin-github.mjs`
+    //    with a stub `gh` returning (a) unrecognized COMPLETED conclusion + genuinely IN_PROGRESS check,
+    //    and (b) malformed check entry -> BOTH MUST return `checks_green: false` AND `checks_summary: null`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = tmp.join("fake-gh-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_gh = fake_bin.join("gh");
+        std::fs::write(
+            &fake_gh,
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  if [ "$FAKE_GH_CASE" = "unknown_mixed" ]; then
+    cat <<'JSON'
+{"number":105,"title":"Unknown Mixed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""},{"name":"weird-check","status":"COMPLETED","conclusion":"UNRECOGNIZED"}]}
+JSON
+  else
+    cat <<'JSON'
+{"number":106,"title":"Malformed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[null,{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""}]}
+JSON
+  fi
+  exit 0
+fi
+echo "[]"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plugin_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/factory-plugin-github/factory-plugin-github.mjs");
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let merged_path = format!("{}:{orig_path}", fake_bin.display());
+        for case_name in ["unknown_mixed", "malformed"] {
+            let mut child = std::process::Command::new("node")
+                .arg(&plugin_script)
+                .env("PATH", &merged_path)
+                .env("FAKE_GH_CASE", case_name)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                let stdin = child.stdin.as_mut().unwrap();
+                writeln!(
+                    stdin,
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "pr.poll",
+                        "params": {
+                            "change_id": "ch-1",
+                            "repo_id": "repo-1",
+                            "repo_path": repo_dir.to_string_lossy(),
+                            "pr_number": 105,
+                            "cursor_json": "{}"
+                        }
+                    })
+                )
+                .unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "case {case_name} failed: {out:?}");
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let res = &parsed["result"];
+            assert_eq!(
+                res["checks_green"],
+                serde_json::json!(false),
+                "case {case_name}"
+            );
+            assert!(
+                res["checks_summary"].is_null(),
+                "P1: case {case_name} MUST emit null checks_summary when any check is unverifiable: {res}"
+            );
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
