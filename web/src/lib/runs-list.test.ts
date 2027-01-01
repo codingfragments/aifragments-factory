@@ -13,15 +13,9 @@ describe('runs-list helpers (Track 1B PR 2)', () => {
 	it('builds enriched rows, filters by status/project/workflow/query, and excludes archived runs from non-archived buckets', () => {
 		const snap = createStaticDemoSnapshot();
 
-		// Seed a second completed (non-archived) run so BOTH archived AND terminal buckets are non-empty!
-		const doneRun = snap.runs.find((r) => r.status === 'completed')!;
-		const archivedDoneRun = {
-			...doneRun,
-			id: 'run-archived-done',
-			archived_at_ms: Date.now() - 10_000,
-			updated_at_ms: doneRun.updated_at_ms - 5_000
-		};
-		snap.runs.push(archivedDoneRun);
+		const archivedDoneRun = snap.runs.find((r) => r.archived_at_ms != null)!;
+		const doneRun = { ...archivedDoneRun, id: 'run-visible-done', archived_at_ms: undefined };
+		snap.runs.push(doneRun);
 
 		const rows = buildRunListRows(snap);
 		const counts = countRunListStatusBuckets(rows, {

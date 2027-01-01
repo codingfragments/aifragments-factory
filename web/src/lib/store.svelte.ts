@@ -1,4 +1,5 @@
 import { DEFAULT_API_BASE, factoryApi } from './api';
+import { queuedWorkflowId } from './intake';
 import { formatFeedbackMarkdown } from './board';
 import { deepClonePlain } from './harnesses';
 import { isBuiltinPersonaId } from './hub';
@@ -54,7 +55,10 @@ import type {
 	ResolvedPersona,
 	RunComment,
 	StartHarnessTestRequest,
+	StartQueuedRequirementRequest,
 	StartRequirementRequest,
+	SyncTrackerRequest,
+	SyncTrackerResponse,
 	SteerMode,
 	TestThisRequest,
 	TestThisResponse,
@@ -848,9 +852,156 @@ export class FactoryMissionStore {
 		}
 	}
 
+	private async intakeMutation<T>(send: (signal?: AbortSignal) => Promise<T>, refresh = true) {
+		const gen = this.modeGeneration;
+		const result = await send(this.modeAbortController?.signal);
+		if (refresh && gen === this.modeGeneration) await this.refreshState();
+		if (gen !== this.modeGeneration) throw new Error('Connection mode changed.');
+		return result;
+	}
+
+	async syncTracker(payload: SyncTrackerRequest): Promise<SyncTrackerResponse> {
+		if (!this.staticMode) {
+			return this.intakeMutation(
+				(signal) => factoryApi.syncTracker(payload, DEFAULT_API_BASE, signal),
+				!payload.dry_run
+			);
+		}
+		const { project_id, plugin_id, dry_run } = payload;
+		const id = `demo-sync-${project_id}-${plugin_id}`;
+		const exists = this.snapshot.requirements.some((r) => r.id === id);
+		const item: Requirement = {
+			id,
+			project_id,
+			slug: id,
+			title: `Investigate sync latency (${plugin_id})`,
+			description: 'Simulated tracker issue',
+			status: 'queued',
+			priority: 'normal',
+			labels: [],
+			work_kind: 'story',
+			workflow_family: 'feature-sdlc',
+			target_repo_ids: [...payload.target_repo_ids],
+			preferred_workflow_id: payload.preferred_workflow_id,
+			preferred_workflow_params: {},
+			preferred_harness_id: null,
+			external_metadata_json: null,
+			external_ref: {
+				source_plugin: plugin_id,
+				external_id: id,
+				external_key: 'DEMO-42',
+				external_url: null
+			},
+			created_at_ms: Date.now()
+		};
+		if (!dry_run && !exists) this.snapshot.requirements.push(item);
+		return {
+			ok: true,
+			plugin_id,
+			dry_run,
+			fetched: 1,
+			created: exists ? 0 : 1,
+			updated: 0,
+			skipped: exists ? 1 : 0,
+			next_cursor_json: '{}',
+			items: exists ? [] : [item]
+		};
+	}
+
+	async unarchiveRequirement(id: string): Promise<boolean> {
+		try {
+			if (this.staticMode) {
+				const req = this.snapshot.requirements.find((r) => r.id === id);
+				if (req?.status !== 'archived' || this.snapshot.runs.some((r) => r.requirement_id === id))
+					throw new Error('Only standalone archived requirements can be restored.');
+				req.status = 'queued';
+			} else {
+				await this.intakeMutation((signal) =>
+					factoryApi.unarchiveRequirement(id, DEFAULT_API_BASE, signal)
+				);
+			}
+			this.showNotice('success', 'Requirement restored to Intake');
+			return true;
+		} catch (error) {
+			this.showNotice('error', 'Failed to restore requirement', String(error));
+			return false;
+		}
+	}
+
+	async startQueuedRequirement(
+		id: string,
+		payload?: StartQueuedRequirementRequest
+	): Promise<string> {
+		if (!this.staticMode) {
+			const result = await this.intakeMutation((signal) =>
+				factoryApi.startQueuedRequirement(id, payload, DEFAULT_API_BASE, signal)
+			);
+			return result.run_id;
+		}
+		const req = this.snapshot.requirements.find((r) => r.id === id);
+		if (req?.status !== 'queued' || this.snapshot.runs.some((r) => r.requirement_id === id))
+			throw new Error('Requirement is no longer queued.');
+		const project = this.snapshot.projects.find((p) => p.id === req.project_id);
+		const targets = payload?.target_repo_ids ?? req.target_repo_ids;
+		const workflowId = payload?.workflow_id ?? queuedWorkflowId(req, project?.workflow_id);
+		const workflow = this.workflows.find((w) => w.id === workflowId);
+		if (
+			!project ||
+			!workflow ||
+			!targets.length ||
+			!targets.every((target) =>
+				this.snapshot.repositories.some((r) => r.id === target && r.project_id === project.id)
+			)
+		)
+			throw new Error('Select a valid workflow and target repositories.');
+		const now = Date.now();
+		const runId = `demo-run-${id}-${now}`;
+		this.snapshot.runs.push({
+			id: runId,
+			requirement_id: id,
+			workflow_id: workflow.id,
+			workflow_yaml: payload?.workflow_yaml ?? JSON.stringify(workflow),
+			workflow_params: { ...req.preferred_workflow_params, ...payload?.workflow_params },
+			pinned_delivery_modes: {},
+			auto_merge_when_green: false,
+			harness_id:
+				payload?.harness_id ??
+				req.preferred_harness_id ??
+				project.default_harness_id ??
+				this.snapshot.default_harness_id ??
+				'pi-plain',
+			node_id: payload?.node_id ?? 'local',
+			node_group_id: payload?.node_group_id ?? null,
+			status: 'waiting_for_human',
+			current_stage: 'enqueue',
+			workspace: { root: '', active_cwd: '', repos: [] },
+			workspace_materialized: false,
+			pr_set: [],
+			created_at_ms: now,
+			updated_at_ms: now
+		});
+		req.status = 'waiting_for_human';
+		req.target_repo_ids = [...targets];
+		return runId;
+	}
+
+	async bulkPatchRequirements(ids: readonly string[], patch: PatchRequirementRequest) {
+		if (!this.staticMode)
+			return this.intakeMutation((signal) =>
+				factoryApi.bulkPatchRequirements(ids, patch, DEFAULT_API_BASE, signal)
+			);
+		return Promise.all(
+			[...new Set(ids)].map(async (id) => {
+				const result = await this.updateRequirement(id, patch, true);
+				return { id, error: result.ok ? undefined : result.error };
+			})
+		);
+	}
+
 	async updateRequirement(
 		requirementId: string,
-		patch: PatchRequirementRequest
+		patch: PatchRequirementRequest,
+		quiet = false
 	): Promise<{ ok: true; requirement: Requirement } | { ok: false; error: string }> {
 		if (this.staticMode) {
 			const req = this.snapshot.requirements.find((r) => r.id === requirementId);
@@ -859,7 +1010,7 @@ export class FactoryMissionStore {
 			}
 			if (req.status !== 'queued') {
 				const error = `Only queued requirements can be edited (status is ${req.status}).`;
-				this.showNotice('error', 'Cannot edit requirement (Demo)', error);
+				if (!quiet) this.showNotice('error', 'Cannot edit requirement (Demo)', error);
 				return { ok: false, error };
 			}
 			if (patch.title !== undefined) {
@@ -939,11 +1090,12 @@ export class FactoryMissionStore {
 			if (patch.archive) {
 				req.status = 'archived';
 			}
-			this.showNotice(
-				'success',
-				patch.archive ? 'Queued requirement archived (Demo)' : 'Requirement updated (Demo)',
-				req.title
-			);
+			if (!quiet)
+				this.showNotice(
+					'success',
+					patch.archive ? 'Queued requirement archived (Demo)' : 'Requirement updated (Demo)',
+					req.title
+				);
 			return { ok: true, requirement: req };
 		}
 		const gen = this.modeGeneration;
