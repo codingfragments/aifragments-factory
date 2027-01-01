@@ -96,7 +96,7 @@ Every subcommand accepts global flags:
 | | `factory project add <path>... [--name] [--slug] [--memory-root] [--default-branch] [--in-repo-memory] [--arch-role] [--trust-pi] [--strict-arch]` | Register a 1..N-repo Git project |
 | **Intake Backlog** | `factory req add --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--priority] [--label] [--workflow] [--external-id]` | Enqueue or idempotently upsert a `Queued` Requirement (0 worktrees, 0 tokens) |
 | | `factory req list [--project] [--status] [--label] [--source]` / `import <file.json\|->` / `start <req-id> [--repo] [--workflow] [--skip-enqueue]` | List, batch-import, or start `Queued` Requirements into live Runs |
-| | `factory mcp` | Coordinator-local stdio MCP server (loopback-only; read-only + safe enqueue tools) |
+| | `factory mcp --read-only` | [Coordinator Admin MCP](mcp.md) over stdio: inspect Runs and artifacts. Use `factory --token-file <path> mcp` for operator actions. |
 | **Runs** | `factory run start --project <p> --title <t> [--desc \| --desc-file] [--repo <r>]... [--workflow <id\|file.yaml>]` | Start a new Requirement pipeline |
 | | `factory run list [--project <p>] [--attention] [--column <col>]` | List runs (`intake\|discover\|plan\|implement\|verify\|pr_and_merge\|done`) |
 | | `factory run show <run-id>` / `factory run dag <run-id> [--all-plans]` | Inspect run details or print ASCII branching DAG |

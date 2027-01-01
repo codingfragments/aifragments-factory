@@ -44,6 +44,8 @@ factory up --demo
 
 ## Documentation Map (By Role & Goal)
 
+- **[Coordinator Admin MCP](docs/mcp.md)** — Connect a stdio client locally or via SSH forwarding. Inspect Runs with `factory mcp --read-only` or use scoped operator tools for recovery.
+
 ### Fast Start (5–15 Minutes)
 - **[Quickstart Cheat Sheet](docs/quickstart.md)** — Fast install, core `factory` CLI commands, global flags (`--url`, `--json`, `--no-color`), `brew services`, and HTTP/SSE reference.
 - **[Hands-On Tutorial](docs/tutorial.md)** — Step-by-step CLI walkthrough: 5-minute demo tour → onboarding your first local Git project (`factory project add`) → running a live Workflow v2 pipeline (`factory run start`).

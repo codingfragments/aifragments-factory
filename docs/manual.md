@@ -1,5 +1,7 @@
 # Complete User Manual — Web UI, Ratatui TUI, CLI & Advanced Settings
 
+For agent access, start [Coordinator Admin MCP](mcp.md) with `factory mcp --read-only`. This is separate from worker Harness MCP allowlists.
+
 For scoped recovery, issue `factory token create --scope operator` locally. Use `factory --token-file <path> run diagnose <run_id>` before `factory --token-file <path> run unblock <run_id> retry-stage --reason <text>`. Review outcomes in **Decisions & Q&A**. See [Auth and audit](auth-and-audit.md) for the route matrix and credential handling.
 
 This manual is the full operator reference for **`aifragments-factory` (`v0.1.0`)**. For a fast 5-minute start, see [Quickstart](quickstart.md) or the [Hands-On Tutorial](tutorial.md).
