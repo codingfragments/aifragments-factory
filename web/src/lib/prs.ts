@@ -1,3 +1,4 @@
+import { CONTROLLER_RECOVER_STAGE_ID, isLiveAttemptStatus } from './dag';
 import type {
 	ChangePrState,
 	ChangeRepoPr,
@@ -23,13 +24,27 @@ export function canAcceptExternalMergeIntervention(snapshot: FactorySnapshot, ru
 	// Intervention targets the most recent stuck scope, not any historical failure.
 	const latest = new Map<string | null, (typeof attempts)[number]>();
 	for (const attempt of attempts) {
+		if (attempt.stage_id === CONTROLLER_RECOVER_STAGE_ID) continue;
 		const previous = latest.get(attempt.change_id);
 		if (!previous || previous.started_at_ms <= attempt.started_at_ms) {
 			latest.set(attempt.change_id, attempt);
 		}
 	}
+	// Offside diagnoses never replace the wait. Only block their own scope while
+	// live or when the current failure still has an unresolved controller.
+	const blocked = new Set<string | null>();
+	for (const controller of attempts) {
+		if (controller.stage_id !== CONTROLLER_RECOVER_STAGE_ID) continue;
+		const current = latest.get(controller.change_id);
+		if (
+			isLiveAttemptStatus(controller.status) ||
+			(controller.parent_attempt_id === current?.id &&
+				(controller.status === 'failed' ||
+					(controller.status === 'needs_intervention' && controller.ended_at_ms === null)))
+		) blocked.add(controller.change_id);
+	}
 	const stuck = [...latest.values()]
-		.filter((a) => a.status === 'needs_intervention')
+		.filter((a) => a.status === 'needs_intervention' && !blocked.has(a.change_id))
 		.sort((a, b) => b.started_at_ms - a.started_at_ms)[0];
 	if (stuck?.stage_kind !== 'wait' || !stuck.intervention_reason) return false;
 	const reason = stuck.intervention_reason;

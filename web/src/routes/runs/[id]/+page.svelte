@@ -1050,7 +1050,7 @@
 								type="button"
 								disabled={!missionStore.canMutate || intervening !== null}
 								onclick={() => void triggerIntervention('accept_external_merge')}
-								class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 							>
 								{intervening === 'accept_external_merge' ? 'Accepting…' : 'Accept External Merge & Continue'}
 							</button>

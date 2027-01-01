@@ -43,6 +43,27 @@ describe('canAcceptExternalMergeIntervention', () => {
 		expect(visible()).toBe(false);
 	});
 
+	it.each([
+		['succeeded', true, true],
+		['needs_intervention', true, true],
+		['needs_intervention', false, false],
+		['running', false, false],
+		['failed', true, false]
+	] as const)('handles offside controller %s (exited: %s)', (status, exited, expected) => {
+		const { snap, wait, visible } = drift();
+		snap.stage_attempts.push({
+			...wait,
+			id: 'controller',
+			stage_id: 'factory-controller-recover',
+			parent_attempt_id: wait.id,
+			intervention_reason: undefined,
+			started_at_ms: wait.started_at_ms + 1,
+			ended_at_ms: exited ? wait.started_at_ms + 2 : null,
+			status
+		});
+		expect(visible()).toBe(expected);
+	});
+
 	it('hides stale waits, unrelated failures and takeover', () => {
 		const { snap, run, wait, change, visible } = drift();
 		run.status = 'running';
