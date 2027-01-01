@@ -237,6 +237,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0023_project_memory_templates.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 24,
+        sql: include_str!("../migrations/0024_pr_mergeable_state.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -9992,6 +9997,35 @@ mod tests {
     }
 
     #[test]
+    fn pr_mergeability_survives_non_poll_updates_until_replaced_or_cleared() {
+        use factory_domain::PrMergeableState::{Clean, Conflicting};
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let original = store.list_change_repo_prs(None).unwrap().pop().unwrap();
+        let stored_state = || {
+            store
+                .get_change_repo_pr(&original.id)
+                .unwrap()
+                .unwrap()
+                .mergeable_state
+        };
+        assert_eq!(stored_state(), None);
+        let mut poll = original.clone();
+        poll.last_polled_at_ms = Some(1);
+        poll.mergeable_state = Some(Conflicting);
+        store.upsert_change_repo_pr(&poll).unwrap();
+        store.upsert_change_repo_pr(&original).unwrap();
+        assert_eq!(stored_state(), Some(Conflicting));
+        poll.last_polled_at_ms = Some(2);
+        poll.mergeable_state = Some(Clean);
+        store.upsert_change_repo_pr(&poll).unwrap();
+        assert_eq!(stored_state(), Some(Clean));
+        poll.mergeable_state = None;
+        store.upsert_change_repo_pr(&poll).unwrap();
+        assert_eq!(stored_state(), None);
+    }
+
+    #[test]
     fn rfc004_acceptance_check_2_partial_indexes_and_composite_fk_invariants() {
         let store = FactoryStore::open_in_memory().unwrap();
         demo::seed_demo(&store).unwrap();
@@ -10164,6 +10198,7 @@ mod tests {
             updated_at_ms: 130,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),

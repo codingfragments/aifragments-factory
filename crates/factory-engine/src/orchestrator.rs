@@ -12360,6 +12360,7 @@ impl FactoryEngine {
                         updated_at_ms: now_ms,
                         pr_title: None,
                         checks_summary: None,
+                        mergeable_state: None,
                         last_polled_at_ms: None,
                         last_poll_error: None,
                         delivery_mode: Default::default(),

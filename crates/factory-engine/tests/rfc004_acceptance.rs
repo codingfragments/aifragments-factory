@@ -53,6 +53,7 @@ impl PrSensorPlugin for MockPrPlugin {
             return Ok(resp.clone());
         }
         Ok(PrPollResponse {
+            mergeable_state: None,
             events: vec![],
             next_cursor_json: "{}".into(),
             live_head_sha: None,
@@ -383,6 +384,7 @@ stages:
         updated_at_ms: 1,
         pr_title: None,
         checks_summary: None,
+        mergeable_state: None,
         last_polled_at_ms: None,
         last_poll_error: None,
         delivery_mode: Default::default(),
@@ -581,6 +583,7 @@ changes:
             updated_at_ms: 115,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -612,6 +615,7 @@ changes:
             updated_at_ms: 115,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -899,6 +903,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
     let partial_merge = vec![(
         "pr-ch2-sdk".to_string(),
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrMerged {
                 change_id: "ch-2".into(),
                 repo_id: "repo-atlas-sdk".into(),
@@ -946,6 +951,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
     let ci_fail_batch = vec![(
         "pr-ch2-web".to_string(),
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrChecksFailed {
                 change_id: "ch-2".into(),
                 repo_id: "repo-atlas-web".into(),
@@ -1063,6 +1069,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
     let comment_batch = vec![(
         "pr-ch2-web".to_string(),
         PrPollResponse {
+            mergeable_state: None,
             events: vec![comment_ev.clone()],
             next_cursor_json: "{\"c\":2}".into(),
             live_head_sha: Some("web-sha-1".into()),
@@ -1243,6 +1250,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
             updated_at_ms: 154,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -1274,6 +1282,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
             updated_at_ms: 155,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -1319,6 +1328,7 @@ fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_r
     let bad_stacked_merge = vec![(
         "pr-ch1-api".to_string(),
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrMerged {
                 change_id: "ch-1".into(),
                 repo_id: "repo-atlas-api".into(),
@@ -1742,6 +1752,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -1773,6 +1784,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -1804,6 +1816,7 @@ async fn acceptance_check_5_three_deep_squash_stack_crash_recovery_takeover_and_
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),

@@ -115,6 +115,7 @@ impl PrSensorPlugin for MockPrPlugin {
             .get(&req.pr_number)
             .cloned()
             .unwrap_or(PrPollResponse {
+                mergeable_state: None,
                 events: Vec::new(),
                 next_cursor_json: "{}".into(),
                 live_head_sha: Some("sha-default".into()),
@@ -699,6 +700,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
                 pr_url: Some("https://github.com/org/repo/pull/42".into()),
                 pr_title: Some("Add D2 feature".into()),
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 expected_head_sha: Some("head-sha-42".into()),
@@ -792,6 +794,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
                 pr_url: Some("https://github.com/org/repo/pull/43".into()),
                 pr_title: Some("Old cancelled PR".into()),
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 expected_head_sha: Some("head-sha-43".into()),
@@ -815,6 +818,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
     plugin.set_poll(
         42,
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrReviewComment {
                 change_id: ch_id.clone(),
                 repo_id: repo_id.clone(),
@@ -952,6 +956,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
     plugin.set_poll(
         43,
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrClosedWithoutMerge {
                 change_id: cancelled_ch_id.clone(),
                 repo_id: repo_id.clone(),
@@ -996,6 +1001,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
     plugin.set_poll(
         43,
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrMerged {
                 change_id: cancelled_ch_id.clone(),
                 repo_id: repo_id.clone(),
@@ -1072,6 +1078,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
     plugin.set_poll(
         42,
         PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrApprovedAndGreen {
                 change_id: ch_id.clone(),
                 repo_id: repo_id.clone(),

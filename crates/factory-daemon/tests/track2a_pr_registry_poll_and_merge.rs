@@ -141,6 +141,7 @@ impl PrSensorPlugin for ProgrammablePrPlugin {
             vec![]
         };
         Ok(PrPollResponse {
+            mergeable_state: None,
             events,
             next_cursor_json: format!("{{\"polls\":{}}}", st.poll_calls),
             live_head_sha: Some(st.head_sha.clone()),
@@ -491,6 +492,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         pr_url: Some("https://github.com/org/api/pull/99".into()),
         pr_title: None,
         checks_summary: None,
+        mergeable_state: None,
         last_polled_at_ms: None,
         last_poll_error: None,
         expected_head_sha: Some("sha-old".into()),
@@ -521,6 +523,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         pr_url: Some("https://github.com/org/api/pull/101".into()),
         pr_title: None,
         checks_summary: None,
+        mergeable_state: None,
         last_polled_at_ms: None,
         last_poll_error: None,
         expected_head_sha: Some("sha-head-101".into()),
@@ -551,6 +554,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         pr_url: Some("https://github.com/org/api/pull/102".into()),
         pr_title: None,
         checks_summary: None,
+        mergeable_state: None,
         last_polled_at_ms: None,
         last_poll_error: None,
         expected_head_sha: Some("sha-head-102".into()),

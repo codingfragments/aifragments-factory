@@ -176,6 +176,7 @@ export type * from './PluginStatus';
 export type * from './PollPrRequest';
 export type * from './PollPrResponse';
 export type * from './PrChecksSummary';
+export type * from './PrMergeableState';
 export type * from './PrRegistryEntry';
 export type * from './PrReviewStatus';
 export type * from './PrSetEntry';

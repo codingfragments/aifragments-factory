@@ -940,6 +940,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                 pr_url: Some("https://github.com/org/app/pull/42?token=PR_URL_QUERY_SECRET".into()),
                 pr_title: None,
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 expected_head_sha: None,
