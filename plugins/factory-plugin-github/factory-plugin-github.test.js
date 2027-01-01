@@ -27,6 +27,53 @@ function invokePlugin(rpcRequest, fakeBinDir, extraEnv = {}) {
 	return JSON.parse(stdout.trim());
 }
 
+test('pr.poll reports mergeability and stable open-only conflict events', () => {
+	const fakeDir = makeFakeGhDir(`
+		const fields = process.argv.at(-1).split(',');
+		if (!fields.includes('mergeable') || !fields.includes('mergeStateStatus')) process.exit(1);
+		if (process.env.OLD_GH && fields.includes('baseRefOid')) {
+			console.error('Unknown JSON field: baseRefOid');
+			process.exit(1);
+		}
+		console.log(process.env.TEST_PR);
+	`);
+	const poll = (overrides, old = false) => invokePlugin({
+		jsonrpc: '2.0', id: 1, method: 'pr.poll',
+		params: { change_id: 'c', repo_id: 'r', pr_number: 42 }
+	}, fakeDir, {
+		OLD_GH: old ? '1' : '',
+		TEST_PR: JSON.stringify({
+			state: 'OPEN', headRefOid: 'head', baseRefName: 'main', reviewDecision: 'APPROVED',
+			statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+			mergeable: 'MERGEABLE', ...overrides
+		})
+	}).result;
+	try {
+		const dirty = { mergeStateStatus: 'DIRTY', baseRefOid: 'base' };
+		const result = poll(dirty);
+		expect(result.mergeable_state).toBe('conflicting');
+		expect(result.approved_and_green_for_head_and_base).toBe(false);
+		expect(result.events).toEqual([{
+			type: 'pr_merge_conflict', change_id: 'c', repo_id: 'r', pr_number: 42,
+			head_sha: 'head', base_branch: 'main', ts_ms: expect.any(Number),
+			external_event_id: 'conflict:42:head:main:base'
+		}]);
+		expect(poll(dirty).events[0].external_event_id).toBe(result.events[0].external_event_id);
+		expect(poll({ mergeable: 'CONFLICTING' }, true).events[0].external_event_id).toBe('conflict:42:head:main');
+		const computing = poll({ ...dirty, mergeable: 'UNKNOWN' });
+		expect(computing.mergeable_state).toBe('unknown');
+		expect(computing.events.some(e => e.type === 'pr_merge_conflict')).toBe(false);
+		expect(poll({ mergeStateStatus: 'BEHIND' }).mergeable_state).toBe('behind');
+		expect(poll({}).mergeable_state).toBe('clean');
+		expect(poll({ ...dirty, state: 'CLOSED' }).events[0].type).toBe('pr_closed_without_merge');
+		const merged = poll({ ...dirty, state: 'MERGED', mergeCommit: { oid: 'merge' } });
+		expect(merged.events[0].type).toBe('pr_merged');
+		expect(merged.approved_and_green_for_head_and_base).toBe(true);
+	} finally {
+		rmSync(fakeDir, { recursive: true, force: true });
+	}
+});
+
 describe('factory-plugin-github tracker JSON-RPC 2.0 methods', () => {
 	test('tracker.poll_issues handles equal-timestamp changing limits, 10 filtered pages without stalling, case normalization & strict validation', () => {
 		const fakeDir = makeFakeGhDir(`
