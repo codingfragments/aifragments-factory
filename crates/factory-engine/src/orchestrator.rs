@@ -6341,9 +6341,23 @@ impl FactoryEngine {
                 "PR #{pr_number} externally merged head `{live_head}` does not match Factory expected head `{recorded_sha}`"
             )));
         }
-        // P0 #1 / P1 #10: Normalized `RepoApprovalPolicy` + CI checks are authoritative; never
-        // let the legacy aggregate boolean override an explicit `RequireApproved` rejection!
-        Self::check_active_merge_policy_and_checks(repo, pr_number, live)?;
+        // P0 #1 / P1 #10 + Hybrid External Merge: Honor the exact same `classify_external_merge_policy`
+        // rule used by `sensor.rs` so Solo (`AllowGreenWithoutReviewRule`) accepts a valid external
+        // merge while CI is still pending, while Strict (`RequireApproved`) waits for checks to complete!
+        match crate::sensor::classify_external_merge_policy(repo.approval_policy, live) {
+            crate::sensor::ExternalMergeCheckDecision::Accept => {}
+            crate::sensor::ExternalMergeCheckDecision::DeferPendingChecks => {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} is merged on remote, but CI checks are still in progress under require_approved policy; wait for checks to complete"
+                )));
+            }
+            crate::sensor::ExternalMergeCheckDecision::Reject => {
+                Self::check_active_merge_policy_and_checks(repo, pr_number, live)?;
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} external merge failed approval/check policy verification"
+                )));
+            }
+        }
         if !pr.is_final_external_merge(
             parent_pr_state,
             &repo.default_branch,
