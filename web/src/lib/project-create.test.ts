@@ -16,10 +16,10 @@ function makeRow(overrides: Partial<CreateRepoRowDraft> = {}): CreateRepoRowDraf
 		mode: 'local',
 		slug: 'app',
 		slugTouched: true,
-		local_path: '/Users/dev/app',
+		local_path: '/workspace/app',
 		git_url: '',
 		default_branch: 'main',
-		arch_role: 'service',
+		arch_role: '',
 		delivery_mode: 'auto',
 		pr_plugin_id: '',
 		prPluginTouched: false,
@@ -34,10 +34,10 @@ describe('project-create helpers', () => {
 		expect(deriveRepoSlugFromGitUrl('git@git.example.org:acme/core-service.git')).toBe(
 			'core-service'
 		);
-		expect(deriveRepoSlugFromGitUrl('https://git.example.org/acme/dd-trace-rs/')).toBe(
-			'dd-trace-rs'
+		expect(deriveRepoSlugFromGitUrl('https://git.example.org/acme/core-lib/')).toBe(
+			'core-lib'
 		);
-		expect(deriveRepoSlugFromLocalPath('/Users/dev/workspace/my-app/')).toBe('my-app');
+		expect(deriveRepoSlugFromLocalPath('/workspace/my-app/')).toBe('my-app');
 	});
 
 	it('enforces daemon/domain URL and slug parity (no creds, no query/fragment, no dotted slugs)', () => {
@@ -103,13 +103,40 @@ describe('project-create helpers', () => {
 		expect(dottedRepo.ok).toBe(false);
 	});
 
+	it('leaves optional project and repository overrides unset for daemon defaults', () => {
+		const built = buildCreateProjectRequest({
+			name: 'App',
+			slug: 'app',
+			workflow_id: '',
+			default_harness_id: '',
+			pr_plugin_id: '',
+			memory_root: '',
+			trust_project_pi: false,
+			strict_arch_blocking: false,
+			repositories: [makeRow({ arch_role: '  ' })]
+		});
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		const payload = JSON.parse(JSON.stringify(built.payload));
+		expect(payload).toMatchObject({ memory_root: null, default_harness_id: null });
+		expect(payload).not.toHaveProperty('workflow_id');
+		expect(payload).not.toHaveProperty('pr_plugin_id');
+		expect(payload.repositories[0]).not.toHaveProperty('pr_plugin_id');
+		expect(payload.repositories[0]).toMatchObject({
+			arch_role: '',
+			git_url: null,
+			rel_path: null,
+			in_repo_memory_paths: []
+		});
+	});
+
 	it('builds a valid CreateProjectRequest for mixed local + zero-checkout git_url repos', () => {
 		const draft: CreateProjectDraft = {
 			name: 'Demo Platform',
 			slug: 'demo-platform',
 			workflow_id: 'feature-sdlc-v2',
-			default_harness_id: 'pi-dd',
-			pr_plugin_id: 'pr-personal',
+			default_harness_id: 'pi-custom',
+			pr_plugin_id: 'pr-primary',
 			memory_root: '',
 			trust_project_pi: false,
 			strict_arch_blocking: true,
@@ -118,8 +145,8 @@ describe('project-create helpers', () => {
 					uid: 1,
 					mode: 'local',
 					slug: 'api',
-					local_path: '/Users/dev/api',
-					arch_role: 'backend',
+					local_path: '/workspace/api',
+					arch_role: ' backend ',
 					in_repo_memory_text: 'AGENTS.md\ndocs/arch.md'
 				}),
 				makeRow({
@@ -139,9 +166,10 @@ describe('project-create helpers', () => {
 		expect(built.ok).toBe(true);
 		if (!built.ok) return;
 		expect(built.payload.workflow_id).toBe('feature-sdlc-v2');
-		expect(built.payload.pr_plugin_id).toBe('pr-personal');
+		expect(built.payload.pr_plugin_id).toBe('pr-primary');
 		expect(built.payload.repositories).toHaveLength(2);
-		expect(built.payload.repositories[0].local_path).toBe('/Users/dev/api');
+		expect(built.payload.repositories[0].local_path).toBe('/workspace/api');
+		expect(built.payload.repositories[0].arch_role).toBe('backend');
 		expect(built.payload.repositories[0].git_url).toBeNull();
 		expect(built.payload.repositories[0].in_repo_memory_paths).toEqual(['AGENTS.md', 'docs/arch.md']);
 		expect(built.payload.repositories[1].local_path).toBe('');
@@ -163,7 +191,8 @@ describe('project-create helpers', () => {
 				makeRow({
 					mode: 'local',
 					slug: 'repo-b',
-					local_path: '/Users/dev/repo-b',
+					local_path: '/workspace/repo-b',
+					arch_role: '  ',
 					// Leftover remote from earlier remote mode (even an invalid one) MUST NOT leak or block!
 					git_url: 'https://bad:secret@git.example.org/org/repo-a.git'
 				})
@@ -171,7 +200,7 @@ describe('project-create helpers', () => {
 		});
 		expect(built.ok).toBe(true);
 		if (!built.ok) return;
-		expect(built.payload.repositories[0].local_path).toBe('/Users/dev/repo-b');
+		expect(built.payload.repositories[0].local_path).toBe('/workspace/repo-b');
 		expect(built.payload.repositories[0].git_url).toBeNull();
 	});
 
@@ -182,16 +211,16 @@ describe('project-create helpers', () => {
 		const after1 = applyAutocompleteSelection(
 			row1,
 			{
-				full_name: 'personal-org/api',
+				full_name: 'org-a/api',
 				slug: 'api',
 				default_branch: 'main',
-				clone_url: 'https://git.example.org/personal-org/api.git',
-				ssh_url: 'git@git.example.org:personal-org/api.git',
+				clone_url: 'https://git.example.org/org-a/api.git',
+				ssh_url: 'git@git.example.org:org-a/api.git',
 				private: false,
 				description: null
 			},
 			{
-				selectedPluginId: 'pr-personal',
+				selectedPluginId: 'pr-primary',
 				preferredProto: 'ssh',
 				projectName: '',
 				projectSlug: '',
@@ -199,7 +228,7 @@ describe('project-create helpers', () => {
 				projectPrPluginId: ''
 			}
 		);
-		expect(after1.projectPrPluginId).toBe('pr-personal');
+		expect(after1.projectPrPluginId).toBe('pr-primary');
 		expect(row1.pr_plugin_id).toBe(''); // inherits project default
 
 		const after2 = applyAutocompleteSelection(
@@ -222,7 +251,7 @@ describe('project-create helpers', () => {
 				projectPrPluginId: after1.projectPrPluginId
 			}
 		);
-		expect(after2.projectPrPluginId).toBe('pr-personal');
+		expect(after2.projectPrPluginId).toBe('pr-primary');
 		expect(row2.pr_plugin_id).toBe('pr-work');
 		expect(row2.default_branch).toBe('develop');
 
@@ -283,8 +312,8 @@ describe('project-create helpers', () => {
 			trust_project_pi: false,
 			strict_arch_blocking: false,
 			repositories: [
-				makeRow({ uid: 1, slug: 'shared', local_path: '/Users/dev/a' }),
-				makeRow({ uid: 2, slug: 'shared', local_path: '/Users/dev/b' })
+				makeRow({ uid: 1, slug: 'shared', local_path: '/workspace/a' }),
+				makeRow({ uid: 2, slug: 'shared', local_path: '/workspace/b' })
 			]
 		});
 		expect(dupRes.ok).toBe(false);

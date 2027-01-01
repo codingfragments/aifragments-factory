@@ -80,7 +80,8 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 
 		const releaseAudit = catalog.mcpAudit.find((r) => r.personaId === 'release-operator');
 		expect(releaseAudit?.hasPersonaAdditions).toBe(true);
-		expect(releaseAudit?.servers[0].name).toBe('github-ro');
+		const release = snap.personas.find((p) => p.id === 'release-operator')!;
+		expect(releaseAudit?.servers[0].name).toBe(release.mcp_allowlist.servers[0].name);
 
 		const verifierAudit = catalog.mcpAudit.find((r) => r.personaId === 'merge-verifier');
 		expect(verifierAudit?.hasPersonaAdditions).toBe(false);
@@ -124,6 +125,19 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(rollup.totalCostUsd).toBeCloseTo(0.75, 6);
 		expect(rollup.totalFailovers).toBe(1);
 		expect(rollup.totalRetries).toBe(3);
+	});
+
+	it('leaves the stage budget unlimited unless explicitly set', () => {
+		const draft = { ...emptyPersonaFormDraft(), id: 'writer', name: 'Writer', role: 'Writes docs' };
+		expect(draft.stage_budget_cap_usd).toBe('');
+		expect(parsePersonaFormDraft(draft)).toMatchObject({
+			ok: true,
+			persona: { stage_budget_cap_usd: null }
+		});
+		expect(parsePersonaFormDraft({ ...draft, stage_budget_cap_usd: '3.25' })).toMatchObject({
+			ok: true,
+			persona: { stage_budget_cap_usd: 3.25 }
+		});
 	});
 
 	it('matches backend validation rules (P0-2 numeric coercion, P1-5 UTF-8/ID bounds, P1-6 lossless MCP, P2-1/P2-2)', () => {
@@ -267,11 +281,11 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 			}).ok
 		).toBe(false);
 
-		// P2-6: Model IDs containing ':' (e.g. ollama/llama3:8b:medium) round-trip losslessly
+		// P2-6: Model IDs containing ':' round-trip losslessly
 		const colonModelPersona = {
 			...rel,
-			id: 'local-ollama',
-			models: [{ provider: 'ollama', id: 'llama3:8b', thinking: 'medium' as const }],
+			id: 'local-model',
+			models: [{ provider: 'local', id: 'model:8b', thinking: 'medium' as const }],
 			mcp_allowlist: { servers: [] }
 		};
 		const colonRoundTrip = parsePersonaFormDraft(personaToFormDraft(colonModelPersona));

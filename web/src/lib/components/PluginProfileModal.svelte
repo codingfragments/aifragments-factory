@@ -32,7 +32,7 @@
 	let idDraft = $state('');
 	let nameDraft = $state('');
 	let kindDraft = $state<PluginKind>('pr_sensor');
-	let programDraft = $state('node');
+	let programDraft = $state('');
 	let argsText = $state('');
 	let originalArgs = $state<string[]>([]);
 	let argsTouched = $state(false);
@@ -74,7 +74,7 @@
 				makeEnvRow(ek.key, '', true, ek.display)
 			);
 		} else {
-			applyPreset('github-pr');
+			applyPreset('custom');
 		}
 	}
 
@@ -119,7 +119,7 @@
 			idDraft = '';
 			nameDraft = '';
 			kindDraft = 'tracker';
-			programDraft = 'node';
+			programDraft = '';
 			argsText = '';
 			matchReposText = '';
 			timeoutMsDraft = null;
@@ -354,7 +354,7 @@
 								required
 								disabled={Boolean(editing)}
 								bind:value={idDraft}
-								placeholder="github-work"
+								placeholder="my-plugin"
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text disabled:opacity-60"
 							/>
 						</label>
@@ -364,7 +364,7 @@
 							<input
 								type="text"
 								bind:value={nameDraft}
-								placeholder="GitHub Work EMU"
+								placeholder="My Plugin"
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
 							/>
 						</label>
@@ -414,7 +414,7 @@
 							rows="2"
 							bind:value={argsText}
 							oninput={() => (argsTouched = true)}
-							placeholder="/path/to/plugins/factory-plugin-github/factory-plugin-github.mjs"
+							placeholder="/path/to/plugin.mjs"
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] text-ctp-text resize-y"
 						></textarea>
 					</label>
@@ -427,7 +427,7 @@
 							<textarea
 								rows="2"
 								bind:value={matchReposText}
-								placeholder={"github.com/codingfragments/*\ncodingfragments/*"}
+								placeholder={"github.com/org/*\norg/*"}
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base p-2 font-mono text-[11px] text-ctp-text resize-y"
 							></textarea>
 							<p class="text-[10.5px] text-ctp-overlay1">
@@ -456,7 +456,7 @@
 								</div>
 								<p class="text-[10.5px] text-ctp-overlay1">
 									Use <code class="font-mono text-ctp-lavender">!command</code> (e.g.
-									<code class="font-mono text-ctp-text">!gh auth token --user leika</code>),
+									<code class="font-mono text-ctp-text">!gh auth token --user &lt;username&gt;</code>),
 									<code class="font-mono text-ctp-blue">env:VAR</code>, or a literal. Injected strictly into child process env.
 								</p>
 							</div>
@@ -502,7 +502,7 @@
 												<input
 													type="text"
 													bind:value={row.value}
-													placeholder="!gh auth token --user leika"
+													placeholder="!gh auth token --user <username>"
 													aria-label="Environment variable value or !command resolver"
 													class="flex-1 min-w-0 rounded border border-ctp-surface1 bg-ctp-mantle px-2 py-1 font-mono text-[11px] text-ctp-text"
 												/>

@@ -18,14 +18,20 @@ import {
 } from './harnesses';
 
 describe('harnesses helpers & harness-owned persona model alignment', () => {
+	it('omits the harness override from JSON when no preference is set', () => {
+		const harness_id = resolveQueuedStartHarnessId('  ', undefined, 'pi-plain');
+		expect(harness_id).toBeUndefined();
+		expect(JSON.stringify({ harness_id })).toBe('{}');
+	});
+
 	it('splits qualified model IDs strictly on the first slash for gateway models', () => {
-		expect(splitQualifiedModelId('gw-anthropic/anthropic/claude-sonnet-5-5')).toEqual({
-			provider: 'gw-anthropic',
-			id: 'anthropic/claude-sonnet-5-5'
+		expect(splitQualifiedModelId('gateway/provider/model-a')).toEqual({
+			provider: 'gateway',
+			id: 'provider/model-a'
 		});
-		expect(splitQualifiedModelId('openai/gpt-6.3-astra')).toEqual({
-			provider: 'openai',
-			id: 'gpt-6.3-astra'
+		expect(splitQualifiedModelId('provider/model-b')).toEqual({
+			provider: 'provider',
+			id: 'model-b'
 		});
 		expect(splitQualifiedModelId('invalid')).toBeNull();
 	});
@@ -38,12 +44,12 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 
 		const rArch = resolveModelsForPersonaOnHarness(plain, architect);
 		expect(rArch.source).toBe('persona_mapping');
-		expect(rArch.models[0].id).toBe('claude-opus-4-6');
+		expect(rArch.models).toEqual(plain.persona_models[architect.id]);
 
 		// docs-curator has no explicit entry in demo pi-plain -> uses harness default_models!
 		const rDocs = resolveModelsForPersonaOnHarness(plain, docs);
 		expect(rDocs.source).toBe('harness_default');
-		expect(rDocs.models[0].id).toBe('claude-sonnet-4-6');
+		expect(rDocs.models).toEqual(plain.default_models);
 	});
 
 	it('detects aligned, missing, and direct-API bypass states accurately', () => {
@@ -107,7 +113,7 @@ describe('harnesses helpers & harness-owned persona model alignment', () => {
 
 	it('filters catalog models by search query, source, reasoning, and curated flag', () => {
 		const models = STATIC_DEMO_HARNESS_CATALOGS['pi-plain'].models;
-		expect(filterHarnessModels(models, { query: 'astra' })).toHaveLength(1);
+		expect(filterHarnessModels(models, { query: models[0].id })).toEqual([models[0]]);
 		expect(filterHarnessModels(models, { source: 'custom' })).toHaveLength(0);
 		expect(filterHarnessModels(models, { source: 'builtin', reasoningOnly: true })).toHaveLength(3);
 		expect(formatContextWindow(1_000_000)).toBe('1M');
