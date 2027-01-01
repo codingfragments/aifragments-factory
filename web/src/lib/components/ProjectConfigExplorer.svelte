@@ -282,6 +282,20 @@
 						strict_arch_blocking: {String(model.memory.strictArchBlocking)}
 					</span>
 				</div>
+				<div class="space-y-1 text-xs" data-testid="linked-memory-templates">
+					<h4 class="font-medium">Linked Project Memory Templates</h4>
+					{#each model.memory.templates as pack (pack.slug)}
+						<p class="break-words text-ctp-subtext1">
+							<code>{pack.slug}</code> · {pack.docCount} {pack.docCount === 1 ? 'doc' : 'docs'}
+							(including {pack.skillCount} {pack.skillCount === 1 ? 'skill' : 'skills'})
+							{#if !pack.docCount}
+								<span class="text-ctp-yellow">Missing template: no indexed documents</span>
+							{/if}
+						</p>
+					{:else}
+						<p class="text-ctp-subtext0">No subscriptions</p>
+					{/each}
+				</div>
 				<div class="flex flex-wrap gap-1.5 font-mono text-[10px]">
 					{#each Object.entries(model.memory.countsByLayer) as [layer, count]}
 						<span class="rounded bg-ctp-base border border-ctp-surface0 px-2 py-0.5 text-ctp-subtext1">

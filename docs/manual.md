@@ -320,6 +320,15 @@ Projects can be registered from the **Web UI** (**Hub → Projects → `+ New Pr
 | `--trust-pi` (`trust_project_pi`) | `false` | When `false`, Pi runs with `--no-approve` so untrusted repo `.pi/` scripts cannot auto-execute. Enable only for repos you fully trust. |
 | `--strict-arch` (`strict_arch_blocking`) | `false` | Persisted project policy elevating LLM-inferred architecture advisories to blocking violations (active on the M1a check runner; stored for v2 wiring). |
 
+#### Project Memory Templates
+
+1. In **Hub → Memory**, create a `project_template` note. Choose a pack slug such as `ui-review` and a relative path like `screenshots.md`. Files live under `<work_root>/memory/templates/projects/<template_slug>/`, not in a subscriber’s custom memory root. Use **Insert Skill Template** for a bundled `kind: skill` playbook at `skills/visual-review/SKILL.md`. COD-60 init modules can ship the same directory structure; installing files alone does not subscribe projects.
+2. Open **Apply to Projects…** on a template card. **Link / Subscribe** synchronizes the *whole pack’s full roster*: leave every intended subscriber checked. Unchecking a project unlinks all files in that pack. Check the link/unlink totals and duplicate-rule warnings before applying.
+3. Starting from a project note instead? **Promote to Template & Link** keeps the local original and adds the selected projects to the destination pack, preserving existing subscribers. Review any overlapping local rules before subscribing the source project.
+4. For independent edits choose **Copy / Fork**. Copy a single note or a template’s whole pack into each target’s `memory_root/projects/<project_slug>/`, preserving `skills/` paths. Matching files need no change. **Skip** (default) protects differing files; choose **Overwrite** only after reviewing out-of-date copies. Copies receive no automatic updates. Copying does not remove an existing link.
+
+In **Hub → Projects**, **+ New Project** starts with no templates checked. Use **Project Memory Templates** there or in project settings to subscribe one project. Save changes and check **Effective Config Explorer** for ordered slugs, indexed document and skill counts, or missing packs. If a pack has no indexed files, verify its slug and directory and refresh the memory index. Future stages reading `scope: project` pick up linked updates automatically, with local notes first.
+
 ### 3.4 Persona YAML Schema (`factory persona apply persona.yaml`)
 ```yaml
 id: security_auditor               # 1..=128 chars: [A-Za-z0-9_-]

@@ -118,7 +118,7 @@ describe('project-create helpers', () => {
 		expect(built.ok).toBe(true);
 		if (!built.ok) return;
 		const payload = JSON.parse(JSON.stringify(built.payload));
-		expect(payload).toMatchObject({ memory_root: null, default_harness_id: null });
+		expect(payload).toMatchObject({ memory_root: null, memory_templates: [], default_harness_id: null });
 		expect(payload).not.toHaveProperty('workflow_id');
 		expect(payload).not.toHaveProperty('pr_plugin_id');
 		expect(payload.repositories[0]).not.toHaveProperty('pr_plugin_id');
@@ -137,6 +137,7 @@ describe('project-create helpers', () => {
 			workflow_id: 'feature-sdlc-v2',
 			default_harness_id: 'pi-custom',
 			pr_plugin_id: 'pr-primary',
+			memory_templates: ['ui-review', 'api'],
 			memory_root: '',
 			trust_project_pi: false,
 			strict_arch_blocking: true,
@@ -167,6 +168,7 @@ describe('project-create helpers', () => {
 		if (!built.ok) return;
 		expect(built.payload.workflow_id).toBe('feature-sdlc-v2');
 		expect(built.payload.pr_plugin_id).toBe('pr-primary');
+		expect(built.payload.memory_templates).toEqual(['ui-review', 'api']);
 		expect(built.payload.repositories).toHaveLength(2);
 		expect(built.payload.repositories[0].local_path).toBe('/workspace/api');
 		expect(built.payload.repositories[0].arch_role).toBe('backend');

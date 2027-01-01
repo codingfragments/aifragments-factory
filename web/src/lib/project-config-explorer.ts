@@ -92,6 +92,7 @@ export interface ProjectConfigExplorerModel {
 	personas: ExplorerPersonaResolution[];
 	memory: {
 		memoryRoot: string;
+		templates: { slug: string; docCount: number; skillCount: number }[];
 		trustProjectPi: boolean;
 		trustProjectWorkflows: boolean;
 		strictArchBlocking: boolean;
@@ -319,7 +320,11 @@ export function buildProjectConfigExplorerModel(
 			? LEGACY_V1_PERSONA_IDS
 			: new Set<string>();
 
+	const templates = new Map(project.memory_templates.map((slug) => [
+		slug, { slug, docCount: 0, skillCount: 0 }
+	]));
 	const countsByLayer: Record<string, number> = {
+		project_template: 0,
 		global: 0,
 		project: 0,
 		repository: 0,
@@ -337,6 +342,12 @@ export function buildProjectConfigExplorerModel(
 			(doc.scope_id === project.id || doc.scope_id === project.slug)
 		) {
 			countsByLayer.project += 1;
+		} else if (doc.layer === 'project_template') {
+			const pack = templates.get(doc.scope_id);
+			if (!pack) continue;
+			countsByLayer.project_template++;
+			pack.docCount++;
+			if (doc.rel_path.startsWith(`templates/projects/${pack.slug}/skills/`)) pack.skillCount++;
 		} else if (doc.layer === 'repository') {
 			const matchedRepo = projectRepos.find(
 				(r) =>
@@ -390,6 +401,7 @@ export function buildProjectConfigExplorerModel(
 		personas,
 		memory: {
 			memoryRoot: project.memory_root,
+			templates: [...templates.values()],
 			trustProjectPi: project.trust_project_pi,
 			trustProjectWorkflows: project.trust_project_workflows,
 			strictArchBlocking: project.strict_arch_blocking,
