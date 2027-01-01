@@ -404,9 +404,11 @@
 <div class="space-y-4">
 	{#if projects.length === 0}
 		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 flex flex-wrap items-center justify-between gap-3 text-xs text-ctp-subtext0">
-			<div>
-				No projects registered yet. Register a project here (local path or remote Git URL) or via
-				<code class="font-mono">factory project add</code>.
+			<div class="space-y-2">
+				<h2 class="text-base font-semibold text-ctp-text">Add your first project</h2>
+				<p>Choose a local Git checkout or enter a remote Git URL. Group related repositories in the same project.</p>
+				<p>Prefer the CLI? Run <code class="font-mono text-ctp-text">factory project add .</code> from your checkout.</p>
+				<p>Once registered, start a requirement on the <a class="text-ctp-lavender hover:underline" href="/">board</a>.</p>
 			</div>
 			{#if !missionStore.staticMode}
 				<button

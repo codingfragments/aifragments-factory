@@ -864,6 +864,12 @@
 	</div>
 
 	<!-- PILLAR 0: PROJECTS & REPOSITORY SETTINGS -->
+	{#if activeTab !== 'projects' && missionStore.snapshot.projects.length === 0}
+		<p class="rounded-lg border border-ctp-surface1 bg-ctp-mantle px-4 py-3 text-xs text-ctp-subtext1">
+			No projects yet. <a class="text-ctp-lavender hover:underline" href="/hub?tab=projects">Add your first project</a> to start running requirements.
+		</p>
+	{/if}
+
 	{#if activeTab === 'projects'}
 		<ProjectSettingsPanel
 			createTrigger={newProjectTrigger}
@@ -992,6 +998,10 @@
 						</span>
 					</div>
 				</div>
+			{:else}
+				<p class="col-span-full rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext1">
+					No personas configured. Select <strong>+ New Persona</strong> to define instructions and tools for a stage.
+				</p>
 			{/each}
 		</div>
 
@@ -2383,6 +2393,12 @@
 								</td>
 								<td class="px-4 py-2.5 text-right font-mono text-ctp-subtext1">
 									{t.retry_count}
+								</td>
+							</tr>
+						{:else}
+							<tr>
+								<td colspan="7" class="p-6 text-center text-ctp-subtext1">
+									No telemetry yet. Token usage and costs appear here when runs report them.
 								</td>
 							</tr>
 						{/each}
