@@ -776,8 +776,17 @@ function handlePoll(params) {
 			continue;
 		}
 		const name = ck.name || ck.context || 'check';
-		const status = (ck.status || '').toUpperCase();
-		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
+		const status = (ck.status || '').trim().toUpperCase();
+		const rawConclusion = (ck.conclusion || '').trim().toUpperCase();
+		const rawState = (ck.state || '').trim().toUpperCase();
+		if (rawConclusion && rawState && rawConclusion !== rawState) {
+			// Conflicting outcome fields within one check record (e.g. conclusion=PENDING, state=FAILURE):
+			// fail closed as unverifiable instead of masking as pending!
+			unverifiableChecks = true;
+			allChecksAcceptable = false;
+			continue;
+		}
+		const conclusion = rawConclusion || rawState;
 		// Complete fail-closed `(status, conclusion)` classification:
 		// - CheckRun with pending status (`IN_PROGRESS`/`QUEUED`/etc.): valid ONLY with empty or pending conclusion.
 		// - CheckRun with non-empty non-pending status: MUST be `COMPLETED` with a known non-pending conclusion.

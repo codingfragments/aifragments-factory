@@ -1865,6 +1865,10 @@ JSON
     cat <<'JSON'
 {"number":111,"title":"Malformed Field Type","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"bad-bool-conclusion","status":"IN_PROGRESS","conclusion":false}]}
 JSON
+  elif [ "$FAKE_GH_CASE" = "conflicting_conclusion_state" ]; then
+    cat <<'JSON'
+{"number":112,"title":"Conflicting Conclusion State","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"conflicting-fields","status":"IN_PROGRESS","conclusion":"PENDING","state":"FAILURE"}]}
+JSON
   else
     cat <<'JSON'
 {"number":106,"title":"Malformed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[null,{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""}]}
@@ -1889,6 +1893,7 @@ echo "[]"
             "contradictory_completed_pending",
             "unknown_status",
             "malformed_field_type",
+            "conflicting_conclusion_state",
         ] {
             let mut child = std::process::Command::new("node")
                 .arg(&plugin_script)

@@ -5890,7 +5890,7 @@ impl FactoryEngine {
                 .await?;
             // P0 #1b & P0 #5: Shared strict confirmation (rejects whitespace SHAs and revalidates
             // `already_merged_externally` via a fresh poll + RFC-004 §5.2 validator!).
-            let Ok((confirmed_merge_sha, _)) =
+            let Ok((confirmed_merge_sha, _, revalidated_poll)) =
                 Self::confirm_merge_response_and_revalidate_external(
                     plugin.as_ref(),
                     &pr,
@@ -5905,6 +5905,15 @@ impl FactoryEngine {
             else {
                 return Ok(false);
             };
+            if let Some(ref vlive) = revalidated_poll {
+                if let Some(ref checks) = vlive.checks_summary {
+                    pr.checks_summary = Some(checks.clone());
+                } else if vlive.checks_green == Some(false) {
+                    pr.checks_summary = None;
+                }
+                pr.last_polled_at_ms = Some(now_ms);
+                pr.last_poll_error = None;
+            }
             pr.state = ChangePrState::Merged;
             pr.merge_commit_sha = Some(confirmed_merge_sha);
             pr.updated_at_ms = now_ms;
@@ -6242,7 +6251,7 @@ impl FactoryEngine {
         pr_number: u32,
         expected_sha: &str,
         resp: &factory_plugins::PrMergeResponse,
-    ) -> EngineResult<(String, bool)> {
+    ) -> EngineResult<(String, bool, Option<factory_plugins::PrPollResponse>)> {
         if resp.pending {
             return Err(EngineError::InvalidState(format!(
                 "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
@@ -6276,9 +6285,9 @@ impl FactoryEngine {
                 .await?;
             let validated_sha =
                 Self::validate_live_external_merge_for_pr(pr, repo, parent_pr_state, &verify_live)?;
-            Ok((validated_sha, true))
+            Ok((validated_sha, true, Some(verify_live)))
         } else {
-            Ok((confirmed_sha.unwrap().to_string(), false))
+            Ok((confirmed_sha.unwrap().to_string(), false, None))
         }
     }
 
@@ -7123,7 +7132,7 @@ impl FactoryEngine {
                     config: serde_json::json!({}),
                 })
                 .await?;
-            let (confirmed_sha, was_external) =
+            let (confirmed_sha, was_external, revalidated_poll) =
                 Self::confirm_merge_response_and_revalidate_external(
                     plugin.as_ref(),
                     &pr,
@@ -7135,6 +7144,13 @@ impl FactoryEngine {
                     &resp,
                 )
                 .await?;
+            if let Some(ref vlive) = revalidated_poll {
+                if let Some(ref checks) = vlive.checks_summary {
+                    refreshed_pr.checks_summary = Some(checks.clone());
+                } else if vlive.checks_green == Some(false) {
+                    refreshed_pr.checks_summary = None;
+                }
+            }
             already_merged_externally = was_external;
             merge_commit_sha = confirmed_sha;
         }
