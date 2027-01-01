@@ -1836,6 +1836,14 @@ JSON
     cat <<'JSON'
 {"number":108,"title":"Contradictory Cancelled","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"cancelled-in-progress","status":"IN_PROGRESS","conclusion":"CANCELLED"}]}
 JSON
+  elif [ "$FAKE_GH_CASE" = "contradictory_completed_pending" ]; then
+    cat <<'JSON'
+{"number":109,"title":"Completed Pending","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"completed-pending","status":"COMPLETED","conclusion":"PENDING"}]}
+JSON
+  elif [ "$FAKE_GH_CASE" = "unknown_status" ]; then
+    cat <<'JSON'
+{"number":110,"title":"Unknown Status","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"mystery-status","status":"MYSTERY","conclusion":"SUCCESS"}]}
+JSON
   else
     cat <<'JSON'
 {"number":106,"title":"Malformed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[null,{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""}]}
@@ -1857,6 +1865,8 @@ echo "[]"
             "malformed",
             "contradictory_pending",
             "contradictory_cancelled",
+            "contradictory_completed_pending",
+            "unknown_status",
         ] {
             let mut child = std::process::Command::new("node")
                 .arg(&plugin_script)

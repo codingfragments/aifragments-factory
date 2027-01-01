@@ -768,23 +768,44 @@ function handlePoll(params) {
 		const name = ck.name || ck.context || 'check';
 		const status = (ck.status || '').toUpperCase();
 		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
-		if (PENDING_STATES.has(status) && conclusion && !PENDING_STATES.has(conclusion)) {
-			// Contradictory record (e.g. status=IN_PROGRESS with conclusion=UNRECOGNIZED or CANCELLED):
-			// fail closed as unverifiable instead of masking as pending CI!
-			unverifiableChecks = true;
-			allChecksAcceptable = false;
-		} else if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
+		// Complete fail-closed `(status, conclusion)` classification:
+		// - CheckRun with pending status (`IN_PROGRESS`/`QUEUED`/etc.): valid ONLY with empty or pending conclusion.
+		// - CheckRun with non-empty non-pending status: MUST be `COMPLETED` with a known non-pending conclusion.
+		// - StatusContext (empty `status`, uses `state`): classified strictly by `conclusion`.
+		if (PENDING_STATES.has(status)) {
+			if (conclusion && !PENDING_STATES.has(conclusion)) {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			} else {
+				pendingChecks = true;
+				pendingChecksCount += 1;
+				allChecksAcceptable = false;
+			}
+		} else if (status) {
+			if (status !== 'COMPLETED' || PENDING_STATES.has(conclusion)) {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			} else if (FAILED_CONCLUSIONS.has(conclusion)) {
+				failedChecks.push(name);
+				allChecksAcceptable = false;
+			} else if (ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+				passedChecksCount += 1;
+			} else {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			}
+		} else if (PENDING_STATES.has(conclusion)) {
 			pendingChecks = true;
 			pendingChecksCount += 1;
 			allChecksAcceptable = false;
 		} else if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(name);
 			allChecksAcceptable = false;
-		} else if (!ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+		} else if (ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+			passedChecksCount += 1;
+		} else {
 			unverifiableChecks = true;
 			allChecksAcceptable = false;
-		} else {
-			passedChecksCount += 1;
 		}
 	}
 
