@@ -534,6 +534,70 @@ pub fn evaluate_poll_batch_in_store_on_node(
     )
 }
 
+/// Outcome of evaluating CI checks + review approval on an **already-merged** external PR
+/// under a repository's configured `RepoApprovalPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalMergeCheckDecision {
+    /// Checks & review satisfy policy — OR under Solo/Default (`AllowGreenWithoutReviewRule`),
+    /// the operator merged externally while CI checks are merely `IN_PROGRESS` (`pending > 0 && failed == 0`).
+    Accept,
+    /// Under Strict (`RequireApproved`), review is `Approved` and zero checks failed, but CI checks
+    /// are still `IN_PROGRESS` (`pending > 0 && failed == 0`). Keep `ExternalWait` open in
+    /// `WaitingForExternal` and re-evaluate on the next poll instead of escalating prematurely.
+    DeferPendingChecks,
+    /// Policy or checks failed (failed/cancelled/unverifiable checks, missing required approval,
+    /// or `ChangesRequested`/`ReviewRequired`).
+    Reject,
+}
+
+/// Evaluate whether an **already externally merged** PR's live check & review status should be
+/// accepted, deferred while pending CI finishes, or rejected under `repo_policy`.
+pub(crate) fn classify_external_merge_policy(
+    repo_policy: RepoApprovalPolicy,
+    resp: &PrPollResponse,
+) -> ExternalMergeCheckDecision {
+    // Legacy aggregate-only fallback when BOTH normalized fields are absent (`None`):
+    if resp.review_status.is_none() && resp.checks_green.is_none() {
+        return if resp.approved_and_green_for_head_and_base {
+            ExternalMergeCheckDecision::Accept
+        } else {
+            ExternalMergeCheckDecision::Reject
+        };
+    }
+
+    let review_st = resp.review_status.unwrap_or(PrReviewStatus::Unknown);
+    let review_ok = matches!(
+        (repo_policy, review_st),
+        (
+            RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+            PrReviewStatus::Approved | PrReviewStatus::None,
+        ) | (
+            RepoApprovalPolicy::RequireApproved,
+            PrReviewStatus::Approved
+        )
+    );
+    if !review_ok {
+        return ExternalMergeCheckDecision::Reject;
+    }
+
+    if resp.checks_green.unwrap_or(false) {
+        return ExternalMergeCheckDecision::Accept;
+    }
+
+    let pending_only = resp
+        .checks_summary
+        .as_ref()
+        .is_some_and(|cs| cs.pending > 0 && cs.failed == 0);
+    if pending_only {
+        match repo_policy {
+            RepoApprovalPolicy::AllowGreenWithoutReviewRule => ExternalMergeCheckDecision::Accept,
+            RepoApprovalPolicy::RequireApproved => ExternalMergeCheckDecision::DeferPendingChecks,
+        }
+    } else {
+        ExternalMergeCheckDecision::Reject
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_poll_batch_in_store_with_providers_on_node(
     store: &Mutex<FactoryStore>,
@@ -668,6 +732,8 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
 
     let mut new_ledger_entries: Vec<ExternalEventLedgerEntry> = Vec::new();
     let mut approved_verified_by_pr_id: BTreeMap<String, bool> = BTreeMap::new();
+    let mut external_merge_decision_by_pr_id: BTreeMap<String, ExternalMergeCheckDecision> =
+        BTreeMap::new();
     let mut live_head_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
     let mut live_base_by_pr_id: BTreeMap<String, String> = BTreeMap::new();
     let mut live_closed_pr_ids: BTreeSet<String> = BTreeSet::new();
@@ -686,6 +752,9 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
         }
         if let Some(ref checks) = resp.checks_summary {
             pr_row.checks_summary = Some(checks.clone());
+        } else if resp.checks_green == Some(false) {
+            // Explicitly unverifiable check rollup: clear any stale green summary so `/prs` never lies!
+            pr_row.checks_summary = None;
         }
         pr_row.last_polled_at_ms = Some(now_ms);
         pr_row.last_poll_error = None;
@@ -706,33 +775,33 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
         if resp.live_state == Some(ChangePrState::ClosedWithoutMerge) {
             live_closed_pr_ids.insert(pr_row.id.clone());
         }
-        // P0 #1a / P1 #10: Fall back to the legacy aggregate boolean ONLY when BOTH normalized
-        // fields (`review_status` and `checks_green`) are absent (`None`). Whenever either
-        // normalized field is supplied, any missing normalized field fails closed!
-        let policy_verified = {
-            let repo_policy = repos_by_id
-                .get(&pr_row.repo_id)
-                .map(|r| r.approval_policy)
-                .unwrap_or_default();
-            if resp.review_status.is_none() && resp.checks_green.is_none() {
-                resp.approved_and_green_for_head_and_base
-            } else {
-                let checks_ok = resp.checks_green.unwrap_or(false);
-                let review_st = resp.review_status.unwrap_or(PrReviewStatus::Unknown);
-                let review_ok = matches!(
-                    (repo_policy, review_st),
-                    (
-                        RepoApprovalPolicy::AllowGreenWithoutReviewRule,
-                        PrReviewStatus::Approved | PrReviewStatus::None,
-                    ) | (
-                        RepoApprovalPolicy::RequireApproved,
-                        PrReviewStatus::Approved
-                    )
-                );
-                checks_ok && review_ok
-            }
+        let repo_policy = repos_by_id
+            .get(&pr_row.repo_id)
+            .map(|r| r.approval_policy)
+            .unwrap_or_default();
+        // Strict verification for OPEN PR `approved_and_green` / automated merge (NEVER allows pending checks!):
+        let open_pr_approved_green = if resp.review_status.is_none() && resp.checks_green.is_none()
+        {
+            resp.approved_and_green_for_head_and_base
+        } else {
+            let checks_ok = resp.checks_green.unwrap_or(false);
+            let review_st = resp.review_status.unwrap_or(PrReviewStatus::Unknown);
+            let review_ok = matches!(
+                (repo_policy, review_st),
+                (
+                    RepoApprovalPolicy::AllowGreenWithoutReviewRule,
+                    PrReviewStatus::Approved | PrReviewStatus::None,
+                ) | (
+                    RepoApprovalPolicy::RequireApproved,
+                    PrReviewStatus::Approved
+                )
+            );
+            checks_ok && review_ok
         };
-        approved_verified_by_pr_id.insert(pr_row.id.clone(), policy_verified);
+        approved_verified_by_pr_id.insert(pr_row.id.clone(), open_pr_approved_green);
+        // Hybrid classification strictly for ALREADY-MERGED external `PrMerged` events:
+        let merge_decision = classify_external_merge_policy(repo_policy, resp);
+        external_merge_decision_by_pr_id.insert(pr_row.id.clone(), merge_decision);
         pr_row.updated_at_ms = now_ms;
         updated_pr_ids.insert(pr_row.id.clone());
 
@@ -823,10 +892,12 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
         });
     }
 
-    // 5. Evaluate `PrMerged` events strictly under the COMPLETE RFC-004 §5.2 Merge Eligibility Invariant!
-    //    Fail closed on missing live head OR missing approval evidence (NO default `true` — P1 #8)!
+    // 5. Evaluate `PrMerged` events strictly under RFC-004 §5.2 structural merge invariants +
+    //    Hybrid `RepoApprovalPolicy` handling for externally merged PRs whose CI checks are still
+    //    `IN_PROGRESS` (`pending > 0 && failed == 0`).
     let mut non_final_merge_violation: Option<(String, Vec<String>)> = None;
     let mut consumed_ledger_ids: Vec<String> = Vec::new();
+    let mut deferred_merged_pr_ids: BTreeSet<String> = BTreeSet::new();
 
     for (lid, ev) in &candidate_events {
         if let ExternalEvent::PrMerged {
@@ -854,7 +925,7 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
                     .map(|p| p.state)
             });
             // P1 #6 / P1 #8: Fail closed — require non-empty merge_commit_sha, matching LIVE base
-            // branch AND matching event destination, real live head SHA, and verified approval/green!
+            // branch AND matching event destination, real live head SHA, and valid structural state!
             let live_head = live_head_by_pr_id
                 .get(&pr_row.id)
                 .map(String::as_str)
@@ -863,24 +934,32 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
                 .get(&pr_row.id)
                 .map(String::as_str)
                 .unwrap_or("");
-            let approved_green = approved_verified_by_pr_id
+            let merge_decision = external_merge_decision_by_pr_id
                 .get(&pr_row.id)
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(ExternalMergeCheckDecision::Reject);
             let live_base_matches =
                 live_base == default_branch && merged_into_branch == default_branch;
             let has_merge_commit = !merge_commit_sha.trim().is_empty();
-
-            if !has_merge_commit
-                || !live_base_matches
-                || !pr_row.is_final_external_merge(
+            let structural_ok = has_merge_commit
+                && live_base_matches
+                && pr_row.is_final_external_merge(
                     parent_state,
                     default_branch,
                     merged_into_branch,
                     live_head,
-                    approved_green,
-                )
-            {
+                    true,
+                );
+
+            if structural_ok && merge_decision == ExternalMergeCheckDecision::DeferPendingChecks {
+                // Under Strict (`RequireApproved`): review is APPROVED and 0 checks failed, but
+                // CI checks are still IN_PROGRESS. Keep ExternalWait open & re-evaluate next poll!
+                deferred_merged_pr_ids.insert(pr_row.id.clone());
+                continue;
+            }
+
+            let approved_green = merge_decision == ExternalMergeCheckDecision::Accept;
+            if !structural_ok || !approved_green {
                 let mut esc_ids = vec![change_id.to_string()];
                 // P1 #8 (RFC-004 §5.2): Escalate affected same-repo parent ONLY when the parent is
                 // NOT already cleanly integrated (`parent_state != Some(Merged)`) — never demote an
@@ -942,6 +1021,11 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
 
     for (lid, ev) in &candidate_events {
         let pr_row = change_prs.iter().find(|p| p.repo_id == ev.repo_id());
+        // Never emit review/check backtrack transitions for a PR whose external merge is already
+        // landed on GitHub and merely awaiting pending CI completion under `RequireApproved`!
+        if pr_row.is_some_and(|p| deferred_merged_pr_ids.contains(&p.id)) {
+            continue;
+        }
         match ev {
             ExternalEvent::PrClosedWithoutMerge { .. } => {
                 if let Some(p) = pr_row

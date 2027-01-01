@@ -5890,7 +5890,7 @@ impl FactoryEngine {
                 .await?;
             // P0 #1b & P0 #5: Shared strict confirmation (rejects whitespace SHAs and revalidates
             // `already_merged_externally` via a fresh poll + RFC-004 §5.2 validator!).
-            let Ok((confirmed_merge_sha, _)) =
+            let Ok((confirmed_merge_sha, _, revalidated_poll)) =
                 Self::confirm_merge_response_and_revalidate_external(
                     plugin.as_ref(),
                     &pr,
@@ -5905,6 +5905,15 @@ impl FactoryEngine {
             else {
                 return Ok(false);
             };
+            if let Some(ref vlive) = revalidated_poll {
+                if let Some(ref checks) = vlive.checks_summary {
+                    pr.checks_summary = Some(checks.clone());
+                } else if vlive.checks_green == Some(false) {
+                    pr.checks_summary = None;
+                }
+                pr.last_polled_at_ms = Some(now_ms);
+                pr.last_poll_error = None;
+            }
             pr.state = ChangePrState::Merged;
             pr.merge_commit_sha = Some(confirmed_merge_sha);
             pr.updated_at_ms = now_ms;
@@ -6242,7 +6251,7 @@ impl FactoryEngine {
         pr_number: u32,
         expected_sha: &str,
         resp: &factory_plugins::PrMergeResponse,
-    ) -> EngineResult<(String, bool)> {
+    ) -> EngineResult<(String, bool, Option<factory_plugins::PrPollResponse>)> {
         if resp.pending {
             return Err(EngineError::InvalidState(format!(
                 "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
@@ -6276,9 +6285,9 @@ impl FactoryEngine {
                 .await?;
             let validated_sha =
                 Self::validate_live_external_merge_for_pr(pr, repo, parent_pr_state, &verify_live)?;
-            Ok((validated_sha, true))
+            Ok((validated_sha, true, Some(verify_live)))
         } else {
-            Ok((confirmed_sha.unwrap().to_string(), false))
+            Ok((confirmed_sha.unwrap().to_string(), false, None))
         }
     }
 
@@ -6341,9 +6350,23 @@ impl FactoryEngine {
                 "PR #{pr_number} externally merged head `{live_head}` does not match Factory expected head `{recorded_sha}`"
             )));
         }
-        // P0 #1 / P1 #10: Normalized `RepoApprovalPolicy` + CI checks are authoritative; never
-        // let the legacy aggregate boolean override an explicit `RequireApproved` rejection!
-        Self::check_active_merge_policy_and_checks(repo, pr_number, live)?;
+        // P0 #1 / P1 #10 + Hybrid External Merge: Honor the exact same `classify_external_merge_policy`
+        // rule used by `sensor.rs` so Solo (`AllowGreenWithoutReviewRule`) accepts a valid external
+        // merge while CI is still pending, while Strict (`RequireApproved`) waits for checks to complete!
+        match crate::sensor::classify_external_merge_policy(repo.approval_policy, live) {
+            crate::sensor::ExternalMergeCheckDecision::Accept => {}
+            crate::sensor::ExternalMergeCheckDecision::DeferPendingChecks => {
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} is merged on remote, but CI checks are still in progress under require_approved policy; wait for checks to complete"
+                )));
+            }
+            crate::sensor::ExternalMergeCheckDecision::Reject => {
+                Self::check_active_merge_policy_and_checks(repo, pr_number, live)?;
+                return Err(EngineError::InvalidState(format!(
+                    "PR #{pr_number} external merge failed approval/check policy verification"
+                )));
+            }
+        }
         if !pr.is_final_external_merge(
             parent_pr_state,
             &repo.default_branch,
@@ -6584,6 +6607,8 @@ impl FactoryEngine {
             }
             if let Some(ref checks) = resp.checks_summary {
                 cur.checks_summary = Some(checks.clone());
+            } else if resp.checks_green == Some(false) {
+                cur.checks_summary = None;
             }
             if let Some(ref head) = resp.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());
@@ -6963,6 +6988,8 @@ impl FactoryEngine {
             }
             if let Some(ref checks) = live.checks_summary {
                 cur.checks_summary = Some(checks.clone());
+            } else if live.checks_green == Some(false) {
+                cur.checks_summary = None;
             }
             if let Some(ref head) = live.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());
@@ -7105,7 +7132,7 @@ impl FactoryEngine {
                     config: serde_json::json!({}),
                 })
                 .await?;
-            let (confirmed_sha, was_external) =
+            let (confirmed_sha, was_external, revalidated_poll) =
                 Self::confirm_merge_response_and_revalidate_external(
                     plugin.as_ref(),
                     &pr,
@@ -7117,6 +7144,13 @@ impl FactoryEngine {
                     &resp,
                 )
                 .await?;
+            if let Some(ref vlive) = revalidated_poll {
+                if let Some(ref checks) = vlive.checks_summary {
+                    refreshed_pr.checks_summary = Some(checks.clone());
+                } else if vlive.checks_green == Some(false) {
+                    refreshed_pr.checks_summary = None;
+                }
+            }
             already_merged_externally = was_external;
             merge_commit_sha = confirmed_sha;
         }

@@ -347,7 +347,10 @@ impl FactoryStore {
                     pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
                     pr_url = COALESCE(excluded.pr_url, change_repo_prs.pr_url),
                     pr_title = COALESCE(excluded.pr_title, change_repo_prs.pr_title),
-                    checks_summary_json = COALESCE(excluded.checks_summary_json, change_repo_prs.checks_summary_json),
+                    checks_summary_json = CASE
+                        WHEN excluded.last_polled_at_ms IS NOT NULL THEN excluded.checks_summary_json
+                        ELSE COALESCE(excluded.checks_summary_json, change_repo_prs.checks_summary_json)
+                    END,
                     last_polled_at_ms = COALESCE(excluded.last_polled_at_ms, change_repo_prs.last_polled_at_ms),
                     last_poll_error = excluded.last_poll_error,
                     expected_head_sha = excluded.expected_head_sha,

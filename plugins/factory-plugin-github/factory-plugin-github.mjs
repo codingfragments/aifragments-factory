@@ -748,48 +748,95 @@ function handlePoll(params) {
 		});
 	}
 
-	// Strict check-outcome evaluation (missing/non-array rollup or CANCELLED/unrecognized conclusions
-	// are NEVER treated as green — P1 #10 & P1 #11 fail-closed!).
+	// Strict check-outcome evaluation (missing/non-array rollup, malformed check entries, or
+	// CANCELLED/unrecognized conclusions are NEVER treated as green or pending — P1 fail-closed!).
 	const hasRollupArray = Array.isArray(pr.statusCheckRollup);
 	const checks = hasRollupArray ? pr.statusCheckRollup : [];
 	const failedChecks = [];
 	let passedChecksCount = 0;
 	let pendingChecksCount = 0;
 	let pendingChecks = false;
+	let unverifiableChecks = !hasRollupArray;
 	let allChecksAcceptable = hasRollupArray;
 
 	for (const ck of checks) {
 		if (!ck || typeof ck !== 'object') {
 			allChecksAcceptable = false;
-			pendingChecksCount += 1;
+			unverifiableChecks = true;
+			continue;
+		}
+		const isNullOrString = (v) => v === undefined || v === null || typeof v === 'string';
+		if (
+			!isNullOrString(ck.status) ||
+			!isNullOrString(ck.conclusion) ||
+			!isNullOrString(ck.state)
+		) {
+			allChecksAcceptable = false;
+			unverifiableChecks = true;
 			continue;
 		}
 		const name = ck.name || ck.context || 'check';
-		const status = (ck.status || '').toUpperCase();
-		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
-		if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
+		const status = (ck.status || '').trim().toUpperCase();
+		const rawConclusion = (ck.conclusion || '').trim().toUpperCase();
+		const rawState = (ck.state || '').trim().toUpperCase();
+		if (rawConclusion && rawState && rawConclusion !== rawState) {
+			// Conflicting outcome fields within one check record (e.g. conclusion=PENDING, state=FAILURE):
+			// fail closed as unverifiable instead of masking as pending!
+			unverifiableChecks = true;
+			allChecksAcceptable = false;
+			continue;
+		}
+		const conclusion = rawConclusion || rawState;
+		// Complete fail-closed `(status, conclusion)` classification:
+		// - CheckRun with pending status (`IN_PROGRESS`/`QUEUED`/etc.): valid ONLY with empty or pending conclusion.
+		// - CheckRun with non-empty non-pending status: MUST be `COMPLETED` with a known non-pending conclusion.
+		// - StatusContext (empty `status`, uses `state`): classified strictly by `conclusion`.
+		if (PENDING_STATES.has(status)) {
+			if (conclusion && !PENDING_STATES.has(conclusion)) {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			} else {
+				pendingChecks = true;
+				pendingChecksCount += 1;
+				allChecksAcceptable = false;
+			}
+		} else if (status) {
+			if (status !== 'COMPLETED' || PENDING_STATES.has(conclusion)) {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			} else if (FAILED_CONCLUSIONS.has(conclusion)) {
+				failedChecks.push(name);
+				allChecksAcceptable = false;
+			} else if (ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
+				passedChecksCount += 1;
+			} else {
+				unverifiableChecks = true;
+				allChecksAcceptable = false;
+			}
+		} else if (PENDING_STATES.has(conclusion)) {
 			pendingChecks = true;
 			pendingChecksCount += 1;
 			allChecksAcceptable = false;
 		} else if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(name);
 			allChecksAcceptable = false;
-		} else if (!ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
-			pendingChecksCount += 1;
-			allChecksAcceptable = false;
-		} else {
+		} else if (ACCEPTABLE_CONCLUSIONS.has(conclusion)) {
 			passedChecksCount += 1;
+		} else {
+			unverifiableChecks = true;
+			allChecksAcceptable = false;
 		}
 	}
 
-	const checksSummary = hasRollupArray
-		? {
-				passed: passedChecksCount,
-				failed: failedChecks.length,
-				pending: pendingChecksCount,
-				total: checks.length
-			}
-		: null;
+	const checksSummary =
+		hasRollupArray && !unverifiableChecks
+			? {
+					passed: passedChecksCount,
+					failed: failedChecks.length,
+					pending: pendingChecksCount,
+					total: checks.length
+				}
+			: null;
 
 	const hasReviewDecision = Object.prototype.hasOwnProperty.call(pr, 'reviewDecision');
 	const reviewStatus = !hasReviewDecision
