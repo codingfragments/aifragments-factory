@@ -4598,6 +4598,7 @@ async fn post_abort_run(
 async fn post_intervene_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
+    Extension(audit::AuditId(audit_id)): Extension<audit::AuditId>,
     payload: Result<Json<InterveneRunRequest>, JsonRejection>,
 ) -> ApiResult<(Extension<audit::ResolvedTarget>, Json<InterveneRunResponse>)> {
     validate_safe_id(&run_id, "run_id")?;
@@ -4612,7 +4613,7 @@ async fn post_intervene_run(
     let _run_guard = run_lock.lock().await;
 
     ensure_run_not_paused_for_takeover(&state, &run_id)?;
-    let result = intervene_locked(&state, run_id, req).await?;
+    let result = intervene_locked(&state, run_id, req, Some(&audit_id)).await?;
     Ok((
         Extension(audit::ResolvedTarget {
             attempt_id: result.attempt_id.clone(),
@@ -4626,6 +4627,7 @@ async fn intervene_locked(
     state: &Arc<AppState>,
     run_id: String,
     req: InterveneRunRequest,
+    audit_id: Option<&str>,
 ) -> ApiResult<Json<InterveneRunResponse>> {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
@@ -4668,16 +4670,25 @@ async fn intervene_locked(
 
     let resp = state
         .engine
-        .intervene_run_with_verified_inputs(
+        .intervene_run_audited(
             &state.store,
             &run_id,
+            audit_id,
             req.action,
             note,
             llm_arch,
             docs_diff.as_deref(),
             mem_props.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|err| match err {
+            factory_engine::EngineError::InvalidState(msg)
+                if req.action == InterveneAction::AcceptExternalMerge =>
+            {
+                ApiError::Conflict(msg)
+            }
+            other => ApiError::from(other),
+        })?;
 
     state.broadcast(DaemonSseEvent::StateUpdated {
         reason: "run_intervened".into(),

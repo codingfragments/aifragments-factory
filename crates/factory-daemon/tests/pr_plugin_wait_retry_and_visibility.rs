@@ -1269,6 +1269,13 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
 
 #[derive(Clone)]
 enum PendingCiMergeMode {
+    Remote {
+        approved: bool,
+        head: String,
+        merge: String,
+        state: ChangePrState,
+        base: String,
+    },
     SoloPending,
     SoloFailed,
     SoloUnverifiable,
@@ -1321,7 +1328,8 @@ impl PrSensorPlugin for PendingCiMergePlugin {
                     total: 2,
                 }),
             ),
-            PendingCiMergeMode::StrictApprovedGreenReplayOnly => (
+            PendingCiMergeMode::StrictApprovedGreenReplayOnly
+            | PendingCiMergeMode::Remote { approved: true, .. } => (
                 Some(true),
                 Some(PrReviewStatus::Approved),
                 Some(PrChecksSummary {
@@ -1331,7 +1339,10 @@ impl PrSensorPlugin for PendingCiMergePlugin {
                     total: 2,
                 }),
             ),
-            PendingCiMergeMode::StrictApprovedFailed => (
+            PendingCiMergeMode::StrictApprovedFailed
+            | PendingCiMergeMode::Remote {
+                approved: false, ..
+            } => (
                 Some(false),
                 Some(PrReviewStatus::Approved),
                 Some(PrChecksSummary {
@@ -1342,14 +1353,29 @@ impl PrSensorPlugin for PendingCiMergePlugin {
                 }),
             ),
         };
+        let (head, merge, state, base) = match &mode {
+            PendingCiMergeMode::Remote {
+                head,
+                merge,
+                state,
+                base,
+                ..
+            } => (head.as_str(), merge.as_str(), *state, base.as_str()),
+            _ => (
+                "13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52",
+                "4c22af2f3736c3ae80633ba417ca894e1ad6cf08",
+                ChangePrState::Merged,
+                "main",
+            ),
+        };
         let merged_ev = ExternalEvent::PrMerged {
             change_id: req.change_id.clone(),
             repo_id: req.repo_id.clone(),
             pr_number: req.pr_number,
             external_event_id: format!("merged-{}", req.pr_number),
             merged_by: Some("operator".into()),
-            merged_into_branch: "main".into(),
-            merge_commit_sha: "4c22af2f3736c3ae80633ba417ca894e1ad6cf08".into(),
+            merged_into_branch: base.into(),
+            merge_commit_sha: merge.into(),
             ts_ms: 1_798_825_415_000,
         };
         let events = match mode {
@@ -1379,9 +1405,9 @@ impl PrSensorPlugin for PendingCiMergePlugin {
         Ok(PrPollResponse {
             events,
             next_cursor_json: "{}".into(),
-            live_head_sha: Some("13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52".into()),
-            live_base_branch: Some("main".into()),
-            live_state: Some(ChangePrState::Merged),
+            live_head_sha: Some(head.into()),
+            live_base_branch: Some(base.into()),
+            live_state: Some(state),
             approved_and_green_for_head_and_base: checks_green.unwrap_or(false),
             pr_title: Some("Hybrid merge test PR".into()),
             checks_summary,
@@ -1408,6 +1434,15 @@ impl PrSensorPlugin for PendingCiMergePlugin {
 
 #[tokio::test]
 async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approved_policies() {
+    exercise_external_merge(false).await;
+}
+
+#[tokio::test]
+async fn pure_update_advances_but_direct_push_requires_audited_external_merge_acceptance() {
+    exercise_external_merge(true).await;
+}
+
+async fn exercise_external_merge(head_drift: bool) {
     let tmp = std::env::temp_dir().join(format!(
         "factoryd-hybrid-merge-{}",
         uuid::Uuid::new_v4().simple()
@@ -1631,6 +1666,190 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
             (started.run_id, ch_id, wait_id, now_ms)
         }
     };
+
+    if head_drift {
+        // Real integration commits: automatic branch update versus a direct unreviewed push.
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["remote", "add", "origin", "."]);
+        for (number, extra) in [(120, false), (121, true)] {
+            let branch = format!("factory/ch-{number}");
+            git(&["checkout", "-b", &branch]);
+            git(&["commit", "--allow-empty", "-m", "reviewed"]);
+            let expected = git(&["rev-parse", "HEAD"]);
+            git(&["checkout", "main"]);
+            git(&["commit", "--allow-empty", "-m", "main update"]);
+            git(&["checkout", &branch]);
+            git(&["merge", "--no-edit", "main"]);
+            if extra {
+                git(&["commit", "--allow-empty", "-m", "extra"]);
+            }
+            let head = git(&["rev-parse", "HEAD"]);
+            git(&["checkout", "main"]);
+            git(&["merge", "--no-ff", "--no-edit", &branch]);
+            let merge = git(&["rev-parse", "HEAD"]);
+            let green = |state, base: &str, sha: &str| PendingCiMergeMode::Remote {
+                approved: true,
+                head: head.clone(),
+                merge: sha.into(),
+                state,
+                base: base.into(),
+            };
+            *mode.lock().unwrap() = green(ChangePrState::Merged, "main", &merge);
+            let (run, ch, _, _) =
+                setup_wait_run(&branch, number, RepoApprovalPolicy::RequireApproved).await;
+            let pr = || {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_change_repo_prs(Some(&ch))
+                    .unwrap()
+                    .remove(0)
+            };
+            let mut row = pr();
+            row.expected_head_sha = Some(expected.clone());
+            row.remote_head_sha = Some(expected.clone());
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_change_repo_pr(&row)
+                .unwrap();
+            state
+                .engine
+                .poll_external_waits_for_run(
+                    &state.store,
+                    &run,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .await
+                .unwrap();
+            if extra {
+                let accept = || {
+                    app.clone().oneshot(
+                        Request::post(format!("/api/runs/{run}/intervene"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"action":"accept_external_merge"}"#))
+                            .unwrap(),
+                    )
+                };
+                let mut change = state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_changes(Some(&run), None)
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(change.status, ChangeStatus::NeedsIntervention);
+                change.status = ChangeStatus::PausedForTakeover;
+                state.store.lock().unwrap().upsert_change(&change).unwrap();
+                assert_eq!(accept().await.unwrap().status(), StatusCode::CONFLICT);
+                change.status = ChangeStatus::NeedsIntervention;
+                state.store.lock().unwrap().upsert_change(&change).unwrap();
+                for invalid in [
+                    PendingCiMergeMode::Remote {
+                        approved: false,
+                        state: ChangePrState::Merged,
+                        base: "main".into(),
+                        head: head.clone(),
+                        merge: merge.clone(),
+                    },
+                    green(ChangePrState::Open, "main", &merge),
+                    green(ChangePrState::Merged, "other", &merge),
+                    green(ChangePrState::Merged, "main", " "),
+                ] {
+                    *mode.lock().unwrap() = invalid;
+                    assert_eq!(accept().await.unwrap().status(), StatusCode::CONFLICT);
+                    assert_eq!(pr().expected_head_sha.as_ref(), Some(&expected));
+                }
+                *mode.lock().unwrap() = green(ChangePrState::Merged, "main", &merge);
+                // A missing audit row fails inside the transaction, after the new
+                // wait, head and comment writes. All must roll back together.
+                assert!(
+                    state
+                        .engine
+                        .intervene_run_audited(
+                            &state.store,
+                            &run,
+                            Some("missing"),
+                            InterveneAction::AcceptExternalMerge,
+                            None,
+                            None,
+                            None,
+                            None
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(pr().expected_head_sha.as_ref(), Some(&expected));
+                {
+                    let s = state.store.lock().unwrap();
+                    assert!(s.list_run_comments(Some(&run)).unwrap().is_empty());
+                    assert!(s.list_external_waits(Some(&run), true).unwrap().is_empty());
+                    assert_eq!(
+                        s.list_operator_audit(Some(&run))
+                            .unwrap()
+                            .iter()
+                            .filter(|a| a.action == "intervene:accept_external_merge"
+                                && a.outcome == "rejected")
+                            .count(),
+                        5
+                    );
+                }
+                let resp = accept().await.unwrap();
+                let status = resp.status();
+                let result: serde_json::Value = json_body(resp).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                let s = state.store.lock().unwrap();
+                assert!(
+                    s.list_run_comments(Some(&run))
+                        .unwrap()
+                        .iter()
+                        .any(|c| c.body.contains(&expected) && c.body.contains(&head))
+                );
+                let audit = s.list_operator_audit(Some(&run)).unwrap();
+                assert!(
+                    audit
+                        .iter()
+                        .any(|a| a.action == "intervene:accept_external_merge"
+                            && a.outcome == "success"
+                            && a.attempt_id.as_deref() == result["attempt_id"].as_str())
+                );
+                assert!(
+                    s.list_stage_attempts(Some(&run))
+                        .unwrap()
+                        .iter()
+                        .any(|a| a.id == result["attempt_id"] && a.attempt_no == 2)
+                );
+            }
+            assert_eq!(pr().expected_head_sha, Some(head));
+            assert_eq!(
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .list_changes(Some(&run), None)
+                    .unwrap()[0]
+                    .status,
+                ChangeStatus::Merged
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        return;
+    }
 
     // 1. Solo (`AllowGreenWithoutReviewRule`) + external merge while CI is IN_PROGRESS (`pending: 1, failed: 0`)
     //    -> MUST immediately accept the human merge with ZERO NeedsIntervention!

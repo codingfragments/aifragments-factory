@@ -1181,6 +1181,8 @@ pub enum InterveneAction {
     Escalate,
     /// Launch a fresh retry attempt of the stuck stage with optional operator instructions.
     RetryStage,
+    /// Accept a verified external merge despite head drift and retry PR review.
+    AcceptExternalMerge,
     /// Re-validate and re-ingest the stuck stage's artifacts on disk and advance the workflow.
     ReingestAndAdvance,
     /// Spawn an offside `factory-controller` recovery attempt to diagnose/repair the stuck stage.
