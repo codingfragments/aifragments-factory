@@ -1684,8 +1684,9 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
         assert_eq!(ch.status, ChangeStatus::NeedsIntervention);
     }
 
-    // 2b. P1 Solo (`AllowGreenWithoutReviewRule`) + unverifiable checks (`checks_summary: None, checks_green: false`)
-    //     -> MUST fail closed to NeedsIntervention (never treated as pending CI)!
+    // 2b. P1/P2 Solo (`AllowGreenWithoutReviewRule`) + unverifiable checks (`checks_summary: None, checks_green: false`)
+    //     on a PR that previously had a green checks_summary -> MUST fail closed to NeedsIntervention
+    //     AND clear the stale persisted green `checks_summary` in SQLite!
     *mode.lock().unwrap() = PendingCiMergeMode::SoloUnverifiable;
     let (run2b, ch2b, _, t2b) = setup_wait_run(
         "Solo unverifiable CI",
@@ -1693,6 +1694,17 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
         RepoApprovalPolicy::AllowGreenWithoutReviewRule,
     )
     .await;
+    {
+        let s = state.store.lock().unwrap();
+        let mut pr = s.list_change_repo_prs(Some(&ch2b)).unwrap().remove(0);
+        pr.checks_summary = Some(PrChecksSummary {
+            passed: 2,
+            failed: 0,
+            pending: 0,
+            total: 2,
+        });
+        s.upsert_change_repo_pr(&pr).unwrap();
+    }
     state
         .engine
         .poll_external_waits_for_run(&state.store, &run2b, t2b + 1000)
@@ -1710,6 +1722,11 @@ async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approve
             ch.status,
             ChangeStatus::NeedsIntervention,
             "unverifiable checks (checks_summary: None) MUST fail closed even under Solo policy"
+        );
+        let pr_after = s.list_change_repo_prs(Some(&ch2b)).unwrap().remove(0);
+        assert_eq!(
+            pr_after.checks_summary, None,
+            "P2: explicitly unverifiable poll MUST clear stale green checks_summary in SQLite"
         );
     }
 
@@ -1844,6 +1861,10 @@ JSON
     cat <<'JSON'
 {"number":110,"title":"Unknown Status","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"mystery-status","status":"MYSTERY","conclusion":"SUCCESS"}]}
 JSON
+  elif [ "$FAKE_GH_CASE" = "malformed_field_type" ]; then
+    cat <<'JSON'
+{"number":111,"title":"Malformed Field Type","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"bad-bool-conclusion","status":"IN_PROGRESS","conclusion":false}]}
+JSON
   else
     cat <<'JSON'
 {"number":106,"title":"Malformed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[null,{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""}]}
@@ -1867,6 +1888,7 @@ echo "[]"
             "contradictory_cancelled",
             "contradictory_completed_pending",
             "unknown_status",
+            "malformed_field_type",
         ] {
             let mut child = std::process::Command::new("node")
                 .arg(&plugin_script)

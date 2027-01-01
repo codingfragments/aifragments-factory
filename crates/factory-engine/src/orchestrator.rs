@@ -6598,6 +6598,8 @@ impl FactoryEngine {
             }
             if let Some(ref checks) = resp.checks_summary {
                 cur.checks_summary = Some(checks.clone());
+            } else if resp.checks_green == Some(false) {
+                cur.checks_summary = None;
             }
             if let Some(ref head) = resp.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());
@@ -6977,6 +6979,8 @@ impl FactoryEngine {
             }
             if let Some(ref checks) = live.checks_summary {
                 cur.checks_summary = Some(checks.clone());
+            } else if live.checks_green == Some(false) {
+                cur.checks_summary = None;
             }
             if let Some(ref head) = live.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());

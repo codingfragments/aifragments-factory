@@ -765,6 +765,16 @@ function handlePoll(params) {
 			unverifiableChecks = true;
 			continue;
 		}
+		const isNullOrString = (v) => v === undefined || v === null || typeof v === 'string';
+		if (
+			!isNullOrString(ck.status) ||
+			!isNullOrString(ck.conclusion) ||
+			!isNullOrString(ck.state)
+		) {
+			allChecksAcceptable = false;
+			unverifiableChecks = true;
+			continue;
+		}
 		const name = ck.name || ck.context || 'check';
 		const status = (ck.status || '').toUpperCase();
 		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();

@@ -752,6 +752,9 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
         }
         if let Some(ref checks) = resp.checks_summary {
             pr_row.checks_summary = Some(checks.clone());
+        } else if resp.checks_green == Some(false) {
+            // Explicitly unverifiable check rollup: clear any stale green summary so `/prs` never lies!
+            pr_row.checks_summary = None;
         }
         pr_row.last_polled_at_ms = Some(now_ms);
         pr_row.last_poll_error = None;
