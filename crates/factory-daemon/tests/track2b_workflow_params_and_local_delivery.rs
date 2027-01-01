@@ -311,6 +311,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         pr_auto_reply: true,
         default_harness_id: None,
         pr_plugin_id: None,
+        memory_templates: Vec::new(),
         workflow_param_defaults: Default::default(),
         created_at_ms: now_ms,
     };

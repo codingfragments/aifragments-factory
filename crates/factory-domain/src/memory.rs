@@ -9,6 +9,8 @@ pub enum MemoryLayer {
     Global,
     /// Domain Axis: Project / Cross-Repo Architecture (ADRs, contracts, topology).
     Project,
+    /// Shared pack, included only through a project's subscriptions.
+    ProjectTemplate,
     /// Domain Axis: Repository conventions, build/test quirks, hot spots.
     #[serde(alias = "repo")]
     Repository,
@@ -32,7 +34,7 @@ impl MemoryLayer {
     pub fn default_governance(self) -> MemoryGovernancePolicy {
         match self {
             Self::Global => MemoryGovernancePolicy::StrictPr,
-            Self::Project => MemoryGovernancePolicy::ApprovalGate,
+            Self::Project | Self::ProjectTemplate => MemoryGovernancePolicy::ApprovalGate,
             Self::Repository | Self::WorkflowType | Self::Persona => {
                 MemoryGovernancePolicy::AutoWithAwareness
             }

@@ -197,6 +197,7 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
                 pr_auto_reply: true,
                 default_harness_id: None,
                 pr_plugin_id: None,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })

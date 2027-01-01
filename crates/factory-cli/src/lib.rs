@@ -1519,6 +1519,7 @@ pub fn build_project_add_request(args: &ProjectAddArgs) -> CliResult<CreateProje
     };
 
     Ok(CreateProjectRequest {
+        memory_templates: Vec::new(),
         slug,
         name,
         workflow_id: args

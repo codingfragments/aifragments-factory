@@ -1,7 +1,7 @@
 //! Crash-Safe Memory Awareness Journal & Conflict-Safe 1-Click Revert (RFC-004 §8.3).
 //!
 //! Guarantees:
-//! - **Governance Safety Floor (P1 #8):** Rejects `Global`, `topology.yaml`/`topology.yml`,
+//! - **Governance Safety Floor (P1 #8):** Rejects `Global`, `ProjectTemplate`, `topology.yaml`/`topology.yml`,
 //!   `Task`, and any effective policy other than `AutoWithAwareness`.
 //! - **Git Commit Isolation & Per-Repo Serialization (P0 #2):** Acquires `<memory_root>/.factory-git.lock`
 //!   and commits ONLY the target path (`git add -N -- <rel> && git commit --only ... -- <rel>`),
@@ -100,6 +100,13 @@ pub fn enforce_awareness_governance_floor(
             proposal_id: proposal.id.clone(),
             layer: proposal.target_layer,
             reason: "ephemeral Task memory cannot be promoted via Awareness Journal".into(),
+        });
+    }
+    if proposal.target_layer == MemoryLayer::ProjectTemplate {
+        return Err(MemoryError::InvalidPromotion {
+            proposal_id: proposal.id.clone(),
+            layer: proposal.target_layer,
+            reason: "shared project templates require approval and cannot auto-apply".into(),
         });
     }
     if proposal.target_layer == MemoryLayer::Global {

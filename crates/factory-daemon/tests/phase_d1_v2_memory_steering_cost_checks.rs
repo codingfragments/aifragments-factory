@@ -278,6 +278,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: now,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
             })
             .unwrap();
@@ -609,6 +610,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: now,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
             })
             .unwrap();
@@ -1079,6 +1081,7 @@ stages:
                     default_harness_id: None,
                     pr_plugin_id: None,
                     created_at_ms: now,
+                    memory_templates: Vec::new(),
                     workflow_param_defaults: BTreeMap::new(),
                 })
                 .unwrap();
@@ -1297,6 +1300,7 @@ fn phase_d1_change_transitions_sync_runs_current_stage_and_increment_review_cycl
             default_harness_id: None,
             pr_plugin_id: None,
             created_at_ms: now,
+            memory_templates: Vec::new(),
             workflow_param_defaults: BTreeMap::new(),
         })
         .unwrap();

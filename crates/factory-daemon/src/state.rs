@@ -647,6 +647,12 @@ impl AppState {
                     root.display()
                 ))
             })? {
+                // A custom project root must not shadow the coordinator's shared packs.
+                if doc.layer == MemoryLayer::ProjectTemplate
+                    && root != self.work_root.join("memory")
+                {
+                    continue;
+                }
                 all_docs.insert(doc.id.clone(), doc);
             }
         }
@@ -843,7 +849,7 @@ impl AppState {
                     (repo.slug.clone(), repo.id.clone(), norm_path)
                 }
             }
-            MemoryLayer::WorkflowType | MemoryLayer::Persona => (
+            MemoryLayer::ProjectTemplate | MemoryLayer::WorkflowType | MemoryLayer::Persona => (
                 scope_id.to_string(),
                 scope_id.to_string(),
                 target_path.to_string(),
@@ -1010,6 +1016,11 @@ impl AppState {
                     format!("repos/{qualified_slug}/"),
                 )
             }
+            MemoryLayer::ProjectTemplate => {
+                return Err(ApiError::BadRequest(
+                    "Template authoring is not supported yet".into(),
+                ));
+            }
             MemoryLayer::WorkflowType => {
                 validate_safe_id(scope, "scope_id")?;
                 (
@@ -1103,6 +1114,11 @@ impl AppState {
                 } else {
                     repo.slug.clone()
                 }
+            }
+            MemoryLayer::ProjectTemplate => {
+                return Err(ApiError::BadRequest(
+                    "Template authoring is not supported yet".into(),
+                ));
             }
             MemoryLayer::WorkflowType | MemoryLayer::Persona => doc.scope_id.clone(),
             MemoryLayer::Task => unreachable!(),

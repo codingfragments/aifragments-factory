@@ -58,6 +58,142 @@ mod tests {
     }
 
     #[test]
+    fn project_templates_are_opt_in_ordered_and_share_project_budget() {
+        let root = make_tmp_root("templates");
+        let repo = MemoryRepository::open(&root).unwrap();
+        for (slug, path) in [
+            ("a", "topology.yaml"),
+            ("z", "b.md"),
+            ("z", "a.md"),
+            ("other", "hidden.md"),
+            ("a", "skills/check.md"),
+            ("z", "skills/check/SKILL.md"),
+            ("a", "skills/test.md"),
+        ] {
+            write_memory_doc_direct(
+                &repo,
+                MemoryLayer::ProjectTemplate,
+                slug,
+                slug,
+                &format!("templates/projects/{slug}/{path}"),
+                slug,
+                false,
+            )
+            .unwrap();
+        }
+        let packs = repo.scan_all_with_owners(&[]).unwrap();
+        assert_eq!(packs.len(), 7);
+        assert!(packs.iter().all(|d| d.layer == MemoryLayer::ProjectTemplate
+            && d.scope_id == d.rel_path.split('/').nth(2).unwrap()));
+        for (layer, slug, path) in [
+            (MemoryLayer::Project, "app", "projects/app/adrs/local.md"),
+            (MemoryLayer::Project, "app", "projects/app/skills/test.md"),
+            (MemoryLayer::Global, "global", "global/skills/check.md"),
+        ] {
+            write_memory_doc_direct(&repo, layer, slug, slug, path, slug, false).unwrap();
+        }
+        let docs = repo.scan_all().unwrap();
+        let ctx = MemorySliceContextV2 {
+            project: ScopeRef::from_slug("app").with_memory_templates(&["z".into(), "a".into()]),
+            run_id: "run".into(),
+            change_id: None,
+            repos: vec![],
+            workflow_family: String::new(),
+            persona_id: None,
+        };
+        let rules = [StageMemoryReadRule {
+            scope: MemoryLayer::Project,
+            keys: vec![],
+            max_bytes: None,
+        }];
+        let notes: Vec<_> = docs
+            .iter()
+            .filter(|d| !is_memory_skill_doc(d))
+            .cloned()
+            .collect();
+        let slice = compile_memory_slice_v2(&notes, &[], &ctx, &rules, 4096);
+        assert_eq!(
+            slice
+                .docs
+                .iter()
+                .map(|d| d.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "projects/app/adrs/local.md",
+                "templates/projects/z/a.md",
+                "templates/projects/z/b.md",
+                "templates/projects/a/topology.yaml"
+            ]
+        );
+        let legacy = compile_memory_slice(&notes, &ctx.project, &[], &packs, 4096);
+        assert_eq!(
+            legacy.included_doc_ids,
+            slice
+                .docs
+                .iter()
+                .map(|d| d.doc_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let small = compile_memory_slice_v2(&notes, &[], &ctx, &rules, 90);
+        assert_eq!(small.docs.len(), 1);
+        assert_eq!(small.docs[0].layer, MemoryLayer::Project);
+        let skills = extract_memory_injected_skills(&docs, &ctx, None, 8, 1024);
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].layer, MemoryLayer::Project);
+        assert_eq!(skills[1].layer, MemoryLayer::ProjectTemplate);
+        assert_eq!(skills[1].content, "z");
+        assert_eq!(
+            skills,
+            extract_memory_injected_skills(&docs, &ctx, Some(&[MemoryLayer::Project]), 8, 1024)
+        );
+        let unlinked = MemorySliceContextV2 {
+            project: ScopeRef::from_slug("app"),
+            ..ctx
+        };
+        assert!(extract_memory_injected_skills(&packs, &unlinked, None, 8, 1024).is_empty());
+        assert!(
+            compile_memory_slice_v2(&packs, &[], &unlinked, &rules, 4096)
+                .docs
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_template_mutations_require_canonical_safe_paths() {
+        let root = make_tmp_root("template-safe");
+        let repo = MemoryRepository::open(&root).unwrap();
+        let layer = MemoryLayer::ProjectTemplate;
+        let write = |path: &str, body: &str| {
+            write_memory_doc_direct(&repo, layer, "ui", "ui", path, body, false)
+        };
+        let delete = |path: &str| delete_memory_doc_direct(&repo, layer, "ui", path);
+        for path in [
+            "templates/projects/ui/../bad.md",
+            "projects/ui/bad.md",
+            "templates/projects/other/bad.md",
+        ] {
+            assert!(write(path, "bad").is_err());
+            assert!(delete(path).is_err());
+        }
+        let path = "templates/projects/ui/note.md";
+        assert!(write(path, &"x".repeat(256 * 1024 + 1)).is_err());
+        write(path, "note").unwrap();
+        assert!(write(path, "conflict").is_err());
+        assert!(delete(path).unwrap());
+        assert!(!delete(path).unwrap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("templates/projects/ui/escape")).unwrap();
+            let escape = "templates/projects/ui/escape/note.md";
+            assert!(write(escape, "bad").is_err());
+            assert!(delete(escape).is_err());
+            assert!(repo.scan_all().is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scans_three_git_layers_handles_distinct_ids_vs_slugs_and_fts_ordering() {
         let root = make_tmp_root("scan");
         fs::create_dir_all(root.join("global")).unwrap();
@@ -743,6 +879,19 @@ repos:
         };
 
         // P1 #8: Governance safety floor MUST reject Global, topology.yaml, and non-AutoWithAwareness!
+        let template = MemoryProposal {
+            target_layer: MemoryLayer::ProjectTemplate,
+            scope_id: "ui".into(),
+            target_path: "templates/projects/ui/note.md".into(),
+            ..prop.clone()
+        };
+        assert!(
+            enforce_awareness_governance_floor(
+                &template,
+                MemoryGovernancePolicy::AutoWithAwareness
+            )
+            .is_err()
+        );
         let global_prop = MemoryProposal {
             id: "mp-global".into(),
             target_layer: MemoryLayer::Global,

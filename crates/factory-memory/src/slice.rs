@@ -16,6 +16,7 @@ pub const DEFAULT_MEMORY_SLICE_MAX_CHARS: usize = 24_000;
 pub struct ScopeRef {
     pub id: String,
     pub slug: String,
+    memory_templates: Vec<String>,
 }
 
 impl ScopeRef {
@@ -23,6 +24,7 @@ impl ScopeRef {
         Self {
             id: id.into(),
             slug: slug.into(),
+            memory_templates: Vec::new(),
         }
     }
 
@@ -31,7 +33,32 @@ impl ScopeRef {
         Self {
             id: s.clone(),
             slug: s,
+            memory_templates: Vec::new(),
         }
+    }
+
+    pub fn with_memory_templates(mut self, templates: &[String]) -> Self {
+        self.memory_templates = templates.to_vec();
+        self
+    }
+
+    fn template_index(&self, doc: &MemoryDoc) -> Option<usize> {
+        if doc.layer != MemoryLayer::ProjectTemplate
+            || doc.source_kind != MemorySourceKind::FactoryRepo
+        {
+            return None;
+        }
+        self.memory_templates
+            .iter()
+            .position(|slug| slug == &doc.scope_id)
+    }
+
+    fn project_order<'a>(&self, doc: &'a MemoryDoc) -> (u8, usize, &'a str, &'a str) {
+        let (tier, index) = match self.template_index(doc) {
+            Some(index) => (1, index),
+            None => (0, usize::from(project_doc_priority(&doc.rel_path))),
+        };
+        (tier, index, &doc.rel_path, &doc.id)
     }
 
     fn matches_doc(&self, doc: &MemoryDoc, dir_root: &str) -> bool {
@@ -85,13 +112,12 @@ pub fn compile_memory_slice(
     // 2. Layer 1: Project (topology.yaml -> contracts.md -> other files -> adrs/)
     let mut project_docs: Vec<&MemoryDoc> = all_docs
         .iter()
-        .filter(|d| d.layer == MemoryLayer::Project && project.matches_doc(d, "projects"))
+        .filter(|d| {
+            (d.layer == MemoryLayer::Project && project.matches_doc(d, "projects"))
+                || (project.template_index(d).is_some() && !is_memory_skill_doc(d))
+        })
         .collect();
-    project_docs.sort_by(|a, b| {
-        project_doc_priority(&a.rel_path)
-            .cmp(&project_doc_priority(&b.rel_path))
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
+    project_docs.sort_by_key(|d| project.project_order(d));
     for doc in project_docs {
         if seen_ids.insert(doc.id.as_str()) {
             ordered.push(doc);
@@ -114,6 +140,10 @@ pub fn compile_memory_slice(
 
     // 4. Extra FTS5 matches (preserving BM25 relevance order)
     for doc in fts_hits {
+        // Template eligibility and ordering are determined exclusively by subscriptions.
+        if doc.layer == MemoryLayer::ProjectTemplate {
+            continue;
+        }
         if seen_ids.insert(doc.id.as_str()) {
             ordered.push(doc);
         }
@@ -131,6 +161,7 @@ pub fn compile_memory_slice(
         let layer_tag = match doc.layer {
             MemoryLayer::Global => "Layer 0 / Global",
             MemoryLayer::Project => "Layer 1 / Project",
+            MemoryLayer::ProjectTemplate => "Layer 1 / Project Template",
             MemoryLayer::Repository => "Layer 2 / Repo",
             MemoryLayer::WorkflowType => "Craft / Workflow-Type",
             MemoryLayer::Persona => "Craft / Persona",
@@ -342,11 +373,9 @@ pub fn compile_memory_slice_v2(
             .filter(|d| doc_matches_v2_rule(d, rule.scope, ctx))
             .collect();
         if rule.scope == MemoryLayer::Project {
-            matching_docs.sort_by(|a, b| {
-                project_doc_priority(&a.rel_path)
-                    .cmp(&project_doc_priority(&b.rel_path))
-                    .then_with(|| a.rel_path.cmp(&b.rel_path))
-            });
+            matching_docs
+                .retain(|d| d.layer != MemoryLayer::ProjectTemplate || !is_memory_skill_doc(d));
+            matching_docs.sort_by_key(|d| ctx.project.project_order(d));
         } else {
             matching_docs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.id.cmp(&b.id)));
         }
@@ -423,6 +452,9 @@ fn parse_task_key(raw: &str) -> (Option<TaskMemoryScopeKind>, &str) {
 }
 
 fn doc_matches_v2_rule(doc: &MemoryDoc, scope: MemoryLayer, ctx: &MemorySliceContextV2) -> bool {
+    if doc.layer == MemoryLayer::ProjectTemplate {
+        return scope == MemoryLayer::Project && ctx.project.template_index(doc).is_some();
+    }
     if doc.layer != scope {
         return false;
     }
@@ -450,7 +482,7 @@ fn doc_matches_v2_rule(doc: &MemoryDoc, scope: MemoryLayer, ctx: &MemorySliceCon
         MemoryLayer::Persona => ctx.persona_id.as_deref().is_some_and(|pid| {
             doc.scope_id == pid || doc.rel_path.starts_with(&format!("personas/{pid}/"))
         }),
-        MemoryLayer::Task => false,
+        MemoryLayer::ProjectTemplate | MemoryLayer::Task => false,
     }
 }
 
@@ -496,10 +528,11 @@ pub const DEFAULT_MAX_MEMORY_SKILL_BYTES: usize = 16 * 1024;
 
 fn memory_skill_layer_priority(layer: MemoryLayer) -> u8 {
     match layer {
-        MemoryLayer::Persona => 5,
-        MemoryLayer::WorkflowType => 4,
-        MemoryLayer::Repository => 3,
-        MemoryLayer::Project => 2,
+        MemoryLayer::Persona => 6,
+        MemoryLayer::WorkflowType => 5,
+        MemoryLayer::Repository => 4,
+        MemoryLayer::Project => 3,
+        MemoryLayer::ProjectTemplate => 2,
         MemoryLayer::Global => 1,
         MemoryLayer::Task => 0,
     }
@@ -519,7 +552,12 @@ fn skill_path_tail_with_project<'a>(
     match segments {
         ["skills", rest @ ..] if !rest.is_empty() => Some(rest),
         ["global", "skills", rest @ ..] if !rest.is_empty() => Some(rest),
-        ["projects", _, "skills", rest @ ..] if !rest.is_empty() => Some(rest),
+        ["projects", _, "skills", rest @ ..]
+        | ["templates", "projects", _, "skills", rest @ ..]
+            if !rest.is_empty() =>
+        {
+            Some(rest)
+        }
         // Qualified `repos/<project_slug>/<repo_slug>/skills/...` (when project_slug is known,
         // `first` MUST equal `project_slug` so nested legacy docs like `repos/api/docs/skills/review.md`
         // are NEVER misclassified as qualified skills!):
@@ -613,7 +651,7 @@ fn content_contains_secret_literal(content: &str) -> bool {
 /// `stage.memory.read` (Phase C).
 ///
 /// - Higher-specificity layers override lower-specificity layers with the same slug
-///   (`Persona > WorkflowType > Repository > Project > Global`).
+///   (`Persona > WorkflowType > Repository > Project > ProjectTemplate > Global`).
 /// - Rejects any doc whose content contains obvious secret literals so credentials never leak
 ///   out of Git-backed Memory.
 pub fn extract_memory_injected_skills(
@@ -623,16 +661,20 @@ pub fn extract_memory_injected_skills(
     max_skills: usize,
     max_bytes_per_skill: usize,
 ) -> Vec<MemoryInjectedSkill> {
-    let mut best_by_slug: std::collections::BTreeMap<String, (u8, MemoryInjectedSkill)> =
+    let mut best_by_slug: std::collections::BTreeMap<String, (&MemoryDoc, MemoryInjectedSkill)> =
         std::collections::BTreeMap::new();
 
     for doc in all_docs {
+        let read_scope = match doc.layer {
+            MemoryLayer::ProjectTemplate => MemoryLayer::Project,
+            other => other,
+        };
         if let Some(allowed) = allowed_layers
-            && !allowed.contains(&doc.layer)
+            && !allowed.contains(&read_scope)
         {
             continue;
         }
-        if !doc_matches_v2_rule(doc, doc.layer, ctx) {
+        if !doc_matches_v2_rule(doc, read_scope, ctx) {
             continue;
         }
         let Some(slug) = extract_skill_slug_for_project(&doc.rel_path, Some(&ctx.project.slug))
@@ -644,11 +686,16 @@ pub fn extract_memory_injected_skills(
             continue;
         }
         let prio = memory_skill_layer_priority(doc.layer);
-        let replace = best_by_slug
-            .get(&slug)
-            .is_none_or(|(prev_prio, prev_skill)| {
-                prio > *prev_prio || (prio == *prev_prio && doc.id < prev_skill.doc_id)
-            });
+        let replace = best_by_slug.get(&slug).is_none_or(|(prev, _)| {
+            if doc.layer != prev.layer {
+                return prio > memory_skill_layer_priority(prev.layer);
+            }
+            if doc.layer == MemoryLayer::ProjectTemplate {
+                ctx.project.project_order(doc) < ctx.project.project_order(prev)
+            } else {
+                doc.id < prev.id
+            }
+        });
         if replace {
             let mut body = trimmed.to_string();
             if body.len() > max_bytes_per_skill {
@@ -661,7 +708,7 @@ pub fn extract_memory_injected_skills(
             best_by_slug.insert(
                 slug.clone(),
                 (
-                    prio,
+                    doc,
                     MemoryInjectedSkill {
                         slug,
                         doc_id: doc.id.clone(),
@@ -673,7 +720,10 @@ pub fn extract_memory_injected_skills(
         }
     }
 
-    let mut ranked: Vec<(u8, MemoryInjectedSkill)> = best_by_slug.into_values().collect();
+    let mut ranked: Vec<(u8, MemoryInjectedSkill)> = best_by_slug
+        .into_values()
+        .map(|(doc, skill)| (memory_skill_layer_priority(doc.layer), skill))
+        .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)));
     ranked
         .into_iter()

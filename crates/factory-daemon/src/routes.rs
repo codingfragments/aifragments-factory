@@ -1273,6 +1273,7 @@ async fn post_launch_stage(
         default_harness_id: None,
         pr_plugin_id: None,
         created_at_ms: now_ms,
+        memory_templates: Vec::new(),
         workflow_param_defaults: Default::default(),
     };
     let repo_record = Repository {
@@ -2714,6 +2715,7 @@ async fn post_create_project(
             .map(ToOwned::to_owned),
         pr_plugin_id,
         created_at_ms: now_ms,
+        memory_templates: Vec::new(),
         workflow_param_defaults: Default::default(),
     };
     if let Some(ref hid) = project.default_harness_id {

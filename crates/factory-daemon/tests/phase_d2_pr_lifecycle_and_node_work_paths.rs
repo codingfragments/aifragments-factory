@@ -362,6 +362,7 @@ async fn phase_d2_node_and_node_group_work_root_inheritance_conflict_rejection_a
                 pr_auto_reply: true,
                 default_harness_id: None,
                 pr_plugin_id: None,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -543,6 +544,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
                 pr_auto_reply: true,
                 default_harness_id: None,
                 pr_plugin_id: None,
+                memory_templates: Vec::new(),
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })

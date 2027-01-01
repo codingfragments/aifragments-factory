@@ -558,6 +558,23 @@ impl MemoryRepository {
             )?;
         }
 
+        // Check both ancestors independently: never follow a symlink at `templates`.
+        if let Some(base) = existing_real_dir(&self.root.join("templates"))?
+            && let Some(packs) = existing_real_dir(&base.join("projects"))?
+        {
+            for (slug, dir) in list_real_subdirs(&packs)? {
+                collect_dir_scoped(
+                    &self.root,
+                    &dir,
+                    MemoryLayer::ProjectTemplate,
+                    MemorySourceKind::FactoryRepo,
+                    &slug,
+                    &slug,
+                    &mut docs,
+                )?;
+            }
+        }
+
         let projects_dir = self.root.join("projects");
         if let Some(dir) = existing_real_dir(&projects_dir)? {
             for (proj_slug, sub) in list_real_subdirs(&dir)? {

@@ -214,6 +214,8 @@ pub struct CreateProjectRequest {
     #[serde(default)]
     pub memory_root: Option<String>,
     #[serde(default)]
+    pub memory_templates: Vec<String>,
+    #[serde(default)]
     pub trust_project_pi: bool,
     #[serde(default)]
     pub strict_arch_blocking: bool,
@@ -223,6 +225,84 @@ pub struct CreateProjectRequest {
     #[ts(optional)]
     pub pr_plugin_id: Option<String>,
     pub repositories: Vec<CreateRepositoryInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemoryApplySource {
+    /// Link the pack, or copy all its documents unless doc_id is supplied.
+    ProjectTemplate {
+        template_slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        doc_id: Option<String>,
+    },
+    ProjectDoc {
+        doc_id: String,
+        /// Destination pack, required for Link (promotion) only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        template_slug: Option<String>,
+        #[serde(default)]
+        delete_source: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryApplyMode {
+    Link,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryApplyConflictPolicy {
+    #[default]
+    Skip,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyMemoryToProjectsRequest {
+    pub source: MemoryApplySource,
+    pub mode: MemoryApplyMode,
+    /// Complete desired roster for template Link; additive targets otherwise.
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub conflict_policy: MemoryApplyConflictPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLinkChange {
+    Linked,
+    Unlinked,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyMemoryProjectOutcome {
+    pub project_id: String,
+    pub link_change: Option<MemoryLinkChange>,
+    pub copied_paths: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub overwritten_paths: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyMemoryToProjectsResponse {
+    pub outcomes: Vec<ApplyMemoryProjectOutcome>,
+    pub source_deleted: bool,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1008,6 +1088,9 @@ pub struct UpdateProjectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub memory_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub memory_templates: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub trust_project_pi: Option<bool>,

@@ -1716,7 +1716,7 @@ impl FactoryEngine {
             .iter()
             .map(|wt| ScopeRef::new(&wt.repo_id, &wt.slug))
             .collect();
-        let project_scope = ScopeRef::new(&project.id, &project.slug);
+        let project_scope = ScopeRef::new(&project.id, &project.slug).with_memory_templates(&project.memory_templates);
         let is_v2_workflow = !is_legacy_v1_yaml(&run.workflow_yaml);
 
         // Partition Memory-Injected Skill docs OUT of ordinary memory slices & FTS hits BEFORE

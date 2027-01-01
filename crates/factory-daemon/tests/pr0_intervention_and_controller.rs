@@ -187,6 +187,7 @@ async fn pr0_plan_schema_prompt_auto_controller_reingest_and_operator_intervene(
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "todoapp".into(),
                         name: "Todo App".into(),
                         memory_root: None,
@@ -605,6 +606,7 @@ async fn pr0_regression_bounds_abort_parity_schema_roundtrip_and_guards() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "todoapp".into(),
                         name: "Todo App".into(),
                         memory_root: None,
@@ -1432,6 +1434,7 @@ async fn artifact_schema_prompt_roundtrip_and_typed_auto_controller_vs_tamper_gu
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&CreateProjectRequest {
+                            memory_templates: Vec::new(),
                             slug: "archg".into(),
                             name: "ArchGuard".into(),
                             memory_root: None,

@@ -255,6 +255,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
                 .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&CreateProjectRequest {
+                        memory_templates: Vec::new(),
                         slug: "alpha".into(),
                         name: "Alpha".into(),
                         memory_root: None,
