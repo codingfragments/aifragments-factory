@@ -900,7 +900,14 @@ async fn advance_dag_attempt_serialized(
 ) -> Result<bool, String> {
     let run_lock = state.run_lock(run_id).map_err(|e| e.to_string())?;
     let _guard = run_lock.lock().await;
+    advance_dag_attempt_locked(state, run_id, attempt_id).await
+}
 
+async fn advance_dag_attempt_locked(
+    state: &AppState,
+    run_id: &str,
+    attempt_id: &str,
+) -> Result<bool, String> {
     let (eligible, verification_attempt_id, is_controller_attempt) = {
         let store = state
             .store
@@ -1472,6 +1479,23 @@ pub async fn reconcile_stage_dir(
     attempt_id: &str,
     check_mux_liveness: bool,
 ) -> Result<usize, String> {
+    reconcile_stage_dir_inner(state, attempt_id, check_mux_liveness, false).await
+}
+
+/// Operator reconciliation already holds the owning Run lock; never reacquire it on completion.
+pub(crate) async fn reconcile_stage_dir_locked(
+    state: &AppState,
+    attempt_id: &str,
+) -> Result<usize, String> {
+    reconcile_stage_dir_inner(state, attempt_id, false, true).await
+}
+
+async fn reconcile_stage_dir_inner(
+    state: &AppState,
+    attempt_id: &str,
+    check_mux_liveness: bool,
+    lock_held: bool,
+) -> Result<usize, String> {
     if validate_safe_id(attempt_id, "attempt_id").is_err() {
         return Ok(0);
     }
@@ -1679,7 +1703,14 @@ pub async fn reconcile_stage_dir(
                 && attempt.status != StageAttemptStatus::PausedForTakeover
                 && attempt.status != StageAttemptStatus::NeedsIntervention
             {
-                let _ = advance_dag_attempt_serialized(state, &attempt.run_id, &attempt.id).await;
+                if lock_held {
+                    crate::routes::ensure_run_not_paused_for_takeover(state, &attempt.run_id)
+                        .map_err(|e| e.to_string())?;
+                    advance_dag_attempt_locked(state, &attempt.run_id, &attempt.id).await?;
+                } else {
+                    let _ =
+                        advance_dag_attempt_serialized(state, &attempt.run_id, &attempt.id).await;
+                }
             }
         }
     }

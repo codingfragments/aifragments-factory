@@ -459,21 +459,32 @@ impl FactoryStore {
         run_id: &str,
         limit: usize,
     ) -> StoreResult<Vec<ExternalEventLedgerEntry>> {
+        self.filtered_external_events(Some(run_id), None, None, limit)
+    }
+
+    /// Scope by Run and PR before applying the response bound, even on busy coordinators.
+    pub fn filtered_external_events(
+        &self,
+        run_id: Option<&str>,
+        repo_id: Option<&str>,
+        pr_number: Option<u32>,
+        limit: usize,
+    ) -> StoreResult<Vec<ExternalEventLedgerEntry>> {
         let cap = i64::try_from(limit.min(2_000)).unwrap_or(200);
         let mut stmt = self.conn.prepare(
             "SELECT e.id, e.provider, e.repo_id, e.pr_number, e.external_event_id, e.event_type,
                     e.head_sha, e.payload_json, e.observed_at_ms, e.consumed_by_wait_id
              FROM external_event_ledger e
-             WHERE EXISTS (
+             WHERE (?1 IS NULL OR EXISTS (
                  SELECT 1 FROM change_repo_prs p
                  WHERE p.run_id = ?1
                    AND p.repo_id = e.repo_id
                    AND p.pr_number = e.pr_number
-             )
+             )) AND (?3 IS NULL OR e.repo_id = ?3) AND (?4 IS NULL OR e.pr_number = ?4)
              ORDER BY e.observed_at_ms DESC, e.id DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![run_id, cap], |r| {
+        let rows = stmt.query_map(params![run_id, cap, repo_id, pr_number], |r| {
             Ok(ExternalEventLedgerEntry {
                 id: r.get(0)?,
                 provider: r.get(1)?,
