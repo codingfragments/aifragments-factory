@@ -1022,9 +1022,13 @@ impl AppState {
                 )
             }
             MemoryLayer::ProjectTemplate => {
-                return Err(ApiError::BadRequest(
-                    "Template authoring is not supported yet".into(),
-                ));
+                validate_safe_id(scope, "scope_id")?;
+                (
+                    self.work_root.join("memory").to_string_lossy().into_owned(),
+                    scope.to_owned(),
+                    scope.to_owned(),
+                    format!("templates/projects/{scope}/"),
+                )
             }
             MemoryLayer::WorkflowType => {
                 validate_safe_id(scope, "scope_id")?;
@@ -1047,8 +1051,14 @@ impl AppState {
             MemoryLayer::Task => unreachable!(),
         };
 
-        const KNOWN_LAYER_PREFIXES: &[&str] =
-            &["global/", "projects/", "repos/", "workflows/", "personas/"];
+        const KNOWN_LAYER_PREFIXES: &[&str] = &[
+            "global/",
+            "projects/",
+            "templates/",
+            "repos/",
+            "workflows/",
+            "personas/",
+        ];
         let canonical_rel_path = if raw_rel.starts_with(&expected_prefix) {
             raw_rel
         } else if KNOWN_LAYER_PREFIXES.iter().any(|p| raw_rel.starts_with(p)) {
@@ -1121,9 +1131,8 @@ impl AppState {
                 }
             }
             MemoryLayer::ProjectTemplate => {
-                return Err(ApiError::BadRequest(
-                    "Template authoring is not supported yet".into(),
-                ));
+                validate_safe_id(&doc.scope_id, "scope_id")?;
+                doc.scope_id.clone()
             }
             MemoryLayer::WorkflowType | MemoryLayer::Persona => doc.scope_id.clone(),
             MemoryLayer::Task => unreachable!(),
@@ -1135,7 +1144,9 @@ impl AppState {
         let default_root = self.work_root.join("memory").to_string_lossy().into_owned();
         candidate_roots.push(default_root.clone());
         for p in &projects {
-            if !candidate_roots.iter().any(|r| r == &p.memory_root) {
+            if doc.layer != MemoryLayer::ProjectTemplate
+                && !candidate_roots.contains(&p.memory_root)
+            {
                 candidate_roots.push(p.memory_root.clone());
             }
         }

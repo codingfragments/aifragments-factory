@@ -195,6 +195,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         .route("/api/artifacts/{id}/content", get(get_artifact_content))
         .route("/api/memory/search", get(get_memory_search))
         .route("/api/memory/docs", post(post_upsert_memory_doc))
+        .route("/api/memory/apply", post(post_apply_memory))
         .route("/api/memory/docs/{id}", delete(delete_memory_doc_route))
         .route(
             "/api/memory/proposals/{id}/accept",
@@ -2571,6 +2572,18 @@ async fn post_resolve_gate(
 
 // ---- M1a Project, Requirement DAG, Artifact & Memory Endpoints ----
 
+fn normalize_templates(slugs: &[String]) -> ApiResult<Vec<String>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Vec::new();
+    for slug in slugs.iter().map(|s| s.trim()) {
+        validate_safe_id(slug, "memory_templates")?;
+        if seen.insert(slug) {
+            result.push(slug.to_owned());
+        }
+    }
+    Ok(result)
+}
+
 async fn post_create_project(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateProjectRequest>,
@@ -2581,6 +2594,7 @@ async fn post_create_project(
         ));
     }
     validate_safe_id(&req.slug, "slug")?;
+    let memory_templates = normalize_templates(&req.memory_templates)?;
     if req.name.trim().is_empty() || req.repositories.is_empty() {
         return Err(ApiError::BadRequest(
             "project name and at least one repository are required".into(),
@@ -2715,7 +2729,7 @@ async fn post_create_project(
             .map(ToOwned::to_owned),
         pr_plugin_id,
         created_at_ms: now_ms,
-        memory_templates: Vec::new(),
+        memory_templates,
         workflow_param_defaults: Default::default(),
     };
     if let Some(ref hid) = project.default_harness_id {
@@ -5113,8 +5127,14 @@ async fn post_upsert_memory_doc(
         ));
     }
     let _sync_read = state.memory_sync_lock.read().await;
+    let doc = save_memory_doc(&state, &req).await?;
+    Ok(Json(MemoryDocActionResponse { ok: true, doc }))
+}
+
+// Caller holds memory_sync_lock (shared for CRUD, exclusive for apply).
+async fn save_memory_doc(state: &AppState, req: &UpsertMemoryDocRequest) -> ApiResult<MemoryDoc> {
     let (mem_root, target_slug, scope_owner_id, canonical_rel_path) =
-        state.resolve_manual_memory_doc_target(&req)?;
+        state.resolve_manual_memory_doc_target(req)?;
 
     // Ensure `mem_root` exists if this is the very first manual note — checking `symlink_metadata`
     // first so a dangling symlink at `mem_root` is never followed by `create_dir_all`!
@@ -5171,7 +5191,7 @@ async fn post_upsert_memory_doc(
         reason: "memory_doc_saved".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
     });
-    Ok(Json(MemoryDocActionResponse { ok: true, doc }))
+    Ok(doc)
 }
 
 async fn delete_memory_doc_route(
@@ -5198,7 +5218,16 @@ async fn delete_memory_doc_route(
             .ok_or_else(|| ApiError::NotFound(format!("memory_doc `{doc_id}`")))?
     };
 
-    let (mem_root, target_slug) = state.resolve_existing_memory_doc_location(&doc)?;
+    remove_memory_doc(&state, &doc).await?;
+    Ok(Json(DeleteMemoryDocResponse {
+        ok: true,
+        deleted_id: doc.id,
+        rel_path: doc.rel_path,
+    }))
+}
+
+async fn remove_memory_doc(state: &AppState, doc: &MemoryDoc) -> ApiResult<()> {
+    let (mem_root, target_slug) = state.resolve_existing_memory_doc_location(doc)?;
     let mem_repo = MemoryRepository::open(&mem_root)?;
     let canonical_root = mem_repo.root().to_path_buf();
     let target_key =
@@ -5224,11 +5253,334 @@ async fn delete_memory_doc_route(
         reason: "memory_doc_deleted".into(),
         ts_ms: chrono::Utc::now().timestamp_millis(),
     });
-    Ok(Json(DeleteMemoryDocResponse {
+    Ok(())
+}
+
+fn apply_subpath(doc: &MemoryDoc) -> ApiResult<&str> {
+    let prefix = match doc.layer {
+        MemoryLayer::ProjectTemplate => format!("templates/projects/{}/", doc.scope_id),
+        MemoryLayer::Project => {
+            let slug = doc.rel_path.split('/').nth(1).unwrap_or_default();
+            validate_safe_id(slug, "project.slug")?;
+            format!("projects/{slug}/")
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "expected a project or template note".into(),
+            ));
+        }
+    };
+    doc.rel_path
+        .strip_prefix(&prefix)
+        .ok_or_else(|| ApiError::BadRequest("invalid source path".into()))
+}
+
+enum ApplyTarget<'a> {
+    Project(&'a Project),
+    Template(&'a str),
+}
+
+enum FileApplication {
+    Written { doc: MemoryDoc, replaced: bool },
+    InSync(MemoryDoc),
+    Conflict(String),
+}
+
+// The exclusive sync guard covers the fresh disk snapshot, SHA comparison, and all writes.
+// Only allow replacement of the exact scanned document, never a new/unindexed file.
+async fn apply_file(
+    state: &AppState,
+    docs: &[MemoryDoc],
+    source: &MemoryDoc,
+    target: ApplyTarget<'_>,
+    policy: MemoryApplyConflictPolicy,
+) -> ApiResult<FileApplication> {
+    let subpath = apply_subpath(source)?;
+    let (layer, scope, path) = match target {
+        ApplyTarget::Project(p) => (
+            MemoryLayer::Project,
+            p.id.as_str(),
+            format!("projects/{}/{subpath}", p.slug),
+        ),
+        ApplyTarget::Template(template) => (
+            MemoryLayer::ProjectTemplate,
+            template,
+            format!("templates/projects/{template}/{subpath}"),
+        ),
+    };
+    let existing = docs
+        .iter()
+        .find(|d| d.layer == layer && d.scope_id == scope && d.rel_path == path);
+    if let Some(doc) = existing {
+        if doc.content_sha256 == source.content_sha256
+            || (!source.body.ends_with('\n')
+                && doc.content_sha256
+                    == factory_memory::sha256_hex(format!("{}\n", source.body).as_bytes()))
+        {
+            return Ok(FileApplication::InSync(doc.clone()));
+        }
+        if policy == MemoryApplyConflictPolicy::Skip {
+            return Ok(FileApplication::Conflict(path));
+        }
+    }
+    let saved = save_memory_doc(
+        state,
+        &UpsertMemoryDocRequest {
+            layer,
+            scope_id: scope.into(),
+            rel_path: path,
+            content: source.body.clone(),
+            doc_id: existing.map(|d| d.id.clone()),
+            overwrite: existing.is_some(),
+            project_id: None,
+        },
+    )
+    .await?;
+    Ok(FileApplication::Written {
+        doc: saved,
+        replaced: existing.is_some(),
+    })
+}
+
+async fn post_apply_memory(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApplyMemoryToProjectsRequest>,
+) -> ApiResult<Json<ApplyMemoryToProjectsResponse>> {
+    if state.demo_mode {
+        return Err(ApiError::BadRequest(
+            "Applying memory is disabled in --demo mode".into(),
+        ));
+    }
+    let _sync = state.memory_sync_lock.write().await;
+    let (projects, repos) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
+        (store.list_projects()?, store.list_repositories()?)
+    };
+    let roster = matches!(req.source, MemoryApplySource::ProjectTemplate { .. })
+        && req.mode == MemoryApplyMode::Link;
+    if !roster && req.project_ids.is_empty() {
+        return Err(ApiError::BadRequest("select at least one project".into()));
+    }
+    for id in &req.project_ids {
+        validate_safe_id(id, "project_id")?;
+        if !projects.iter().any(|p| p.id == *id) {
+            return Err(ApiError::BadRequest(format!("unknown project `{id}`")));
+        }
+    }
+    let mut result = ApplyMemoryToProjectsResponse {
         ok: true,
-        deleted_id: doc.id,
-        rel_path: doc.rel_path,
-    }))
+        ..Default::default()
+    };
+    // Read disk, not the possibly stale SQLite preview (including edits outside the daemon).
+    let docs = state.scan_prospective_memory_docs(&projects, &repos)?;
+    // Refresh skipped files and source packs too, so the next stage sees the exact
+    // content used for conflict detection. Individual writes update this index below.
+    let refresh_index = || -> ApiResult<()> {
+        state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?
+            .replace_synced_memory_docs(&docs)?;
+        Ok(())
+    };
+    let mut sources = Vec::new();
+    let mut delete_after_link = None;
+    match &req.source {
+        MemoryApplySource::ProjectTemplate {
+            template_slug,
+            doc_id,
+        } => {
+            validate_safe_id(template_slug, "template_slug")?;
+            sources.extend(docs.iter().filter(|d| {
+                d.layer == MemoryLayer::ProjectTemplate && &d.scope_id == template_slug
+            }));
+            if let Some(id) = doc_id {
+                validate_safe_id(id, "doc_id")?;
+                if !sources.iter().any(|d| &d.id == id) {
+                    return Err(ApiError::BadRequest(
+                        "doc_id does not belong to template".into(),
+                    ));
+                }
+                if !roster {
+                    sources.retain(|d| &d.id == id);
+                }
+            }
+            if sources.is_empty() {
+                return Err(ApiError::NotFound(format!("template `{template_slug}`")));
+            }
+            result.effective_template_slug = Some(template_slug.clone());
+            refresh_index()?;
+        }
+        MemoryApplySource::ProjectDoc {
+            doc_id,
+            template_slug,
+            delete_source,
+        } => {
+            validate_safe_id(doc_id, "doc_id")?;
+            let doc = docs
+                .iter()
+                .find(|d| &d.id == doc_id && d.layer == MemoryLayer::Project)
+                .ok_or_else(|| ApiError::NotFound(format!("project note `{doc_id}`")))?;
+            if req.mode == MemoryApplyMode::Copy {
+                refresh_index()?;
+                sources.push(doc);
+            } else {
+                let slug = template_slug.as_deref().unwrap_or_default();
+                validate_safe_id(slug, "template_slug")?;
+                result.effective_template_slug = Some(slug.into());
+                refresh_index()?;
+                let promotion = apply_file(
+                    &state,
+                    &docs,
+                    doc,
+                    ApplyTarget::Template(slug),
+                    req.conflict_policy,
+                )
+                .await?;
+                result.promoted_doc = Some(match promotion {
+                    FileApplication::Conflict(path) => {
+                        result.ok = false;
+                        result.warnings.push(format!("Promotion skipped: conflict at {path}. No subscriptions changed; source retained."));
+                        return Ok(Json(result));
+                    }
+                    FileApplication::InSync(existing) => existing,
+                    FileApplication::Written { doc: promoted, .. } => {
+                        if *delete_source && doc.source_kind == MemorySourceKind::FactoryRepo {
+                            delete_after_link = Some(doc);
+                        }
+                        promoted
+                    }
+                });
+                if *delete_source && delete_after_link.is_none() {
+                    result
+                        .warnings
+                        .push("Source retained: read-only or template already in sync".into());
+                }
+                sources.extend(
+                    docs.iter()
+                        .filter(|d| d.layer == MemoryLayer::ProjectTemplate && d.scope_id == slug),
+                );
+                sources.push(doc);
+            }
+        }
+    }
+    sources.sort_by_key(|d| &d.rel_path);
+    let subpaths = sources
+        .iter()
+        .map(|d| apply_subpath(d))
+        .collect::<ApiResult<std::collections::BTreeSet<_>>>()?;
+    let mut updates = Vec::new();
+    for p in &projects {
+        let selected = req.project_ids.contains(&p.id);
+        if !roster && !selected {
+            continue;
+        }
+        let mut outcome = ApplyMemoryProjectOutcome {
+            project_id: p.id.clone(),
+            project_slug: p.slug.clone(),
+            ..Default::default()
+        };
+        match req.mode {
+            MemoryApplyMode::Copy => {
+                for source in &sources {
+                    match apply_file(
+                        &state,
+                        &docs,
+                        source,
+                        ApplyTarget::Project(p),
+                        req.conflict_policy,
+                    )
+                    .await?
+                    {
+                        FileApplication::Written {
+                            doc,
+                            replaced: true,
+                        } => outcome.overwritten_paths.push(doc.rel_path),
+                        FileApplication::Written {
+                            doc,
+                            replaced: false,
+                        } => outcome.copied_paths.push(doc.rel_path),
+                        FileApplication::InSync(doc) => {
+                            outcome.skipped_in_sync_paths.push(doc.rel_path)
+                        }
+                        FileApplication::Conflict(path) => {
+                            outcome.skipped_conflict_paths.push(path)
+                        }
+                    }
+                }
+            }
+            MemoryApplyMode::Link => {
+                let slug = result
+                    .effective_template_slug
+                    .as_ref()
+                    .expect("validated link source");
+                let mut next = p.memory_templates.clone();
+                outcome.link_change = Some(match (next.contains(slug), selected) {
+                    (true, false) => {
+                        next.retain(|s| s != slug);
+                        MemoryLinkChange::Unlinked
+                    }
+                    (false, true) => {
+                        next.push(slug.clone());
+                        MemoryLinkChange::Linked
+                    }
+                    _ => MemoryLinkChange::Unchanged,
+                });
+                if next != p.memory_templates {
+                    updates.push((p.id.clone(), next));
+                }
+                if selected {
+                    for local in docs
+                        .iter()
+                        .filter(|d| d.layer == MemoryLayer::Project && d.scope_id == p.id)
+                    {
+                        if delete_after_link != Some(local)
+                            && subpaths.contains(apply_subpath(local)?)
+                        {
+                            outcome.warnings.push(format!(
+                                "Possible duplicate rule: {} also exists in template `{slug}`",
+                                local.rel_path
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        result.outcomes.push(outcome);
+    }
+    if !updates.is_empty() {
+        state
+            .store
+            .lock()
+            .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?
+            .update_project_memory_templates_bulk(&updates)?;
+    }
+    if let Some(doc) = delete_after_link {
+        // A local editor need not respect the daemon lock. Keep the source if either
+        // side changed while the subscription transaction was being committed.
+        let current = state.scan_prospective_memory_docs(&projects, &repos)?;
+        let unchanged = |expected: &MemoryDoc| {
+            current
+                .iter()
+                .any(|d| d.id == expected.id && d.content_sha256 == expected.content_sha256)
+        };
+        if unchanged(doc) && result.promoted_doc.as_ref().is_some_and(unchanged) {
+            remove_memory_doc(&state, doc).await?;
+            result.source_deleted = true;
+        } else {
+            result
+                .warnings
+                .push("Source retained: files changed during promotion".into());
+        }
+    }
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "memory_applied".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(result))
 }
 
 async fn post_accept_memory_proposal(
@@ -7569,7 +7921,10 @@ async fn put_update_project(
     payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
 ) -> ApiResult<Json<UpdateProjectResponse>> {
     validate_safe_id(&project_id, "project_id")?;
-    let Json(req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    if let Some(slugs) = &req.memory_templates {
+        req.memory_templates = Some(normalize_templates(slugs)?);
+    }
 
     if let Some(ref raw_wf) = req.workflow_id {
         let wf = raw_wf.trim();
@@ -7580,7 +7935,7 @@ async fn put_update_project(
         }
     }
 
-    let _mem_guard = if req.memory_root.is_some() {
+    let _mem_guard = if req.memory_root.is_some() || req.memory_templates.is_some() {
         Some(state.memory_sync_lock.write().await)
     } else {
         None
