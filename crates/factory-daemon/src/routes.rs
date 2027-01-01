@@ -2810,11 +2810,9 @@ async fn post_create_project(
 
     // P1: Strictly open & validate `memory_root` (rejecting symlinks, regular files, ambiguous legacy
     // repo dirs, and unusable paths like `<regular-file>/memory`) BEFORE committing to SQLite!
-    let mut scanned_docs =
-        AppState::validate_and_scan_memory_root_strict(StdPath::new(&memory_root), &owner_hints)
-            .map_err(|e| {
-                ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}"))
-            })?;
+    let mut scanned_docs = state
+        .scan_indexable_memory_root(StdPath::new(&memory_root), &owner_hints)
+        .map_err(|e| ApiError::BadRequest(format!("invalid memory_root `{memory_root}`: {e}")))?;
 
     // P1 #12: Validate & scan opt-in `in_repo_memory_paths` strictly from each repository's
     // configured `default_branch` Git tree BEFORE committing (skip URL-only repos without local checkout)!
@@ -5440,24 +5438,37 @@ async fn post_apply_memory(
                     req.conflict_policy,
                 )
                 .await?;
+                let already_in_sync = matches!(promotion, FileApplication::InSync(_));
                 result.promoted_doc = Some(match promotion {
                     FileApplication::Conflict(path) => {
                         result.ok = false;
                         result.warnings.push(format!("Promotion skipped: conflict at {path}. No subscriptions changed; source retained."));
+                        state.broadcast(DaemonSseEvent::StateUpdated {
+                            reason: "memory_refreshed".into(),
+                            ts_ms: chrono::Utc::now().timestamp_millis(),
+                        });
                         return Ok(Json(result));
                     }
                     FileApplication::InSync(existing) => existing,
-                    FileApplication::Written { doc: promoted, .. } => {
-                        if *delete_source && doc.source_kind == MemorySourceKind::FactoryRepo {
-                            delete_after_link = Some(doc);
-                        }
-                        promoted
-                    }
+                    FileApplication::Written { doc: promoted, .. } => promoted,
                 });
-                if *delete_source && delete_after_link.is_none() {
-                    result
-                        .warnings
-                        .push("Source retained: read-only or template already in sync".into());
+                if *delete_source {
+                    // Promotion is additive: unselected projects keep existing subscriptions.
+                    let source_subscribed = req.project_ids.contains(&doc.scope_id)
+                        || projects.iter().any(|p| {
+                            p.id == doc.scope_id && p.memory_templates.iter().any(|s| s == slug)
+                        });
+                    if !source_subscribed {
+                        result.warnings.push(format!(
+                            "Source retained: source project is not subscribed to template `{slug}`"
+                        ));
+                    } else if doc.source_kind != MemorySourceKind::FactoryRepo || already_in_sync {
+                        result
+                            .warnings
+                            .push("Source retained: read-only or template already in sync".into());
+                    } else {
+                        delete_after_link = Some(doc);
+                    }
                 }
                 sources.extend(
                     docs.iter()

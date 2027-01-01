@@ -98,6 +98,53 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn project_creation_ignores_custom_root_templates() {
+    let f = Fixture::new(false);
+    let pack = f.root.join("one/templates/projects/base");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("shadow.md"), "not shared").unwrap();
+    f.project("one").await;
+    let docs = f.state.store.lock().unwrap().list_memory_docs().unwrap();
+    assert!(!docs.iter().any(|d| d.layer == MemoryLayer::ProjectTemplate));
+}
+
+#[tokio::test]
+async fn promotion_keeps_local_rule_for_unsubscribed_owner() {
+    let f = Fixture::new(false);
+    let owner = f.project("one").await;
+    let target = f.project("two").await;
+    let local = f
+        .post(
+            DOCS,
+            json!({
+                "layer":"project", "scope_id":owner, "rel_path":"rules.md", "content":"local"
+            }),
+        )
+        .await;
+    let result = f.post(APPLY, json!({
+        "source":{"kind":"project_doc", "doc_id":local["doc"]["id"], "template_slug":"ui", "delete_source":true},
+        "mode":"link", "project_ids":[target]
+    })).await;
+    assert_eq!(result["source_deleted"], false);
+    assert_eq!(result["outcomes"][0]["link_change"], "linked");
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("not subscribed")
+    );
+    assert!(f.root.join("one/projects/one/rules.md").is_file());
+    let store = f.state.store.lock().unwrap();
+    assert!(
+        store
+            .list_memory_docs()
+            .unwrap()
+            .iter()
+            .any(|d| d.id == local["doc"]["id"])
+    );
+}
+
+#[tokio::test]
 async fn template_crud_roster_and_stage_reads() {
     let f = Fixture::new(false);
     let a = f.project("one").await;

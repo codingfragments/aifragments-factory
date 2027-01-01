@@ -464,6 +464,22 @@ impl AppState {
         Ok(repo.scan_all_with_owners(owners)?)
     }
 
+    /// Project creation and full sync must index shared packs from the same root only.
+    pub(crate) fn scan_indexable_memory_root(
+        &self,
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        let mut docs = Self::validate_and_scan_memory_root_strict(root, owners)?;
+        let shared = self.work_root.join("memory");
+        if root != shared
+            && !matches!((root.canonicalize(), shared.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        {
+            docs.retain(|doc| doc.layer != MemoryLayer::ProjectTemplate);
+        }
+        Ok(docs)
+    }
+
     /// Scan one memory root if present and produce canonical owner-scoped `MemoryDoc`s.
     pub fn scan_memory_root_scoped(
         root: &Path,
@@ -641,18 +657,15 @@ impl AppState {
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
             let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
-            for doc in Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
-                ApiError::BadRequest(format!(
-                    "memory root `{}` failed strict ownership/content validation: {e}",
-                    root.display()
-                ))
-            })? {
-                // A custom project root must not shadow the coordinator's shared packs.
-                if doc.layer == MemoryLayer::ProjectTemplate
-                    && root != self.work_root.join("memory")
-                {
-                    continue;
-                }
+            for doc in self
+                .scan_indexable_memory_root(&root, &owners)
+                .map_err(|e| {
+                    ApiError::BadRequest(format!(
+                        "memory root `{}` failed strict ownership/content validation: {e}",
+                        root.display()
+                    ))
+                })?
+            {
                 all_docs.insert(doc.id.clone(), doc);
             }
         }
