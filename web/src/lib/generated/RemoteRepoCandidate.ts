@@ -6,11 +6,11 @@
  */
 export type RemoteRepoCandidate = { 
 /**
- * Canonical repository identifier (e.g. `codingfragments/aifragments-factory`).
+ * Canonical repository identifier (e.g. `org/repo`).
  */
 full_name: string, 
 /**
- * Short repository slug (e.g. `aifragments-factory`).
+ * Short repository slug (e.g. `repo`).
  */
 slug: string, 
 /**

@@ -7,7 +7,7 @@ import type { ModelSpec } from "./ModelSpec";
 
 /**
  * Vendor-neutral declarative Harness Profile managed in Factory config (`<config_dir>/harnesses/<id>.yaml`)
- * and SQLite. Lets operators define multiple target harnesses (e.g. `pi-plain`, `pi-dd`, `codex`)
+ * and SQLite. Lets operators define multiple target harnesses (e.g. `pi-plain`, `pi-custom`, `codex`)
  * and advertise which ones each Node provides.
  */
 export type HarnessProfile = { id: string, name: string, description: string, kind: HarnessKind, 

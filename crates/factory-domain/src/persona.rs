@@ -57,9 +57,11 @@ impl ModelSpec {
 pub struct McpServerSpec {
     pub name: String,
     pub command: Option<String>,
+    #[serde(default)]
     pub args: Vec<String>,
     pub url: Option<String>,
     /// Names of environment variables to pass through on the worker (never raw secret values).
+    #[serde(default)]
     pub env_passthrough: Vec<String>,
 }
 
@@ -109,8 +111,11 @@ pub struct ResolvedPersona {
     pub models: Vec<ModelSpec>,
     pub max_transient_errors_before_failover: u32,
     pub stage_budget_cap_usd: Option<f64>,
+    #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default)]
     pub mcp_allowlist: McpAllowlist,
 }
 
