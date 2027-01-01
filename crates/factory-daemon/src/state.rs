@@ -743,8 +743,13 @@ impl AppState {
             .and_then(|req| projects.iter().find(|p| p.id == req.project_id))
             .cloned();
 
+        // Shared packs are indexed only from the coordinator's memory root.
+        if target_layer == MemoryLayer::ProjectTemplate {
+            validate_safe_id(scope_id, "scope_id")?;
+        }
         let mem_root = project
             .as_ref()
+            .filter(|_| target_layer != MemoryLayer::ProjectTemplate)
             .map(|p| p.memory_root.clone())
             .unwrap_or_else(|| self.work_root.join("memory").to_string_lossy().into_owned());
 

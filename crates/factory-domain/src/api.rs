@@ -290,9 +290,11 @@ pub enum MemoryLinkChange {
 #[ts(export)]
 pub struct ApplyMemoryProjectOutcome {
     pub project_id: String,
+    pub project_slug: String,
     pub link_change: Option<MemoryLinkChange>,
     pub copied_paths: Vec<String>,
-    pub skipped_paths: Vec<String>,
+    pub skipped_in_sync_paths: Vec<String>,
+    pub skipped_conflict_paths: Vec<String>,
     pub overwritten_paths: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -300,6 +302,9 @@ pub struct ApplyMemoryProjectOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApplyMemoryToProjectsResponse {
+    pub ok: bool,
+    pub effective_template_slug: Option<String>,
+    pub promoted_doc: Option<MemoryDoc>,
     pub outcomes: Vec<ApplyMemoryProjectOutcome>,
     pub source_deleted: bool,
     pub warnings: Vec<String>,

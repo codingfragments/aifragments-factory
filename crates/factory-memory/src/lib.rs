@@ -146,6 +146,32 @@ mod tests {
             skills,
             extract_memory_injected_skills(&docs, &ctx, Some(&[MemoryLayer::Project]), 8, 1024)
         );
+        let template_rules = [StageMemoryReadRule {
+            scope: MemoryLayer::ProjectTemplate,
+            ..rules[0].clone()
+        }];
+        let templates = compile_memory_slice_v2(&docs, &[], &ctx, &template_rules, 4096);
+        assert_eq!(
+            templates.docs.iter().map(|d| &d.doc_id).collect::<Vec<_>>(),
+            slice.docs[1..]
+                .iter()
+                .map(|d| &d.doc_id)
+                .collect::<Vec<_>>()
+        );
+        let template_skills = extract_memory_injected_skills(
+            &docs,
+            &ctx,
+            Some(&[MemoryLayer::ProjectTemplate]),
+            8,
+            1024,
+        );
+        assert_eq!(template_skills.len(), 2);
+        assert!(
+            template_skills
+                .iter()
+                .all(|s| s.layer == MemoryLayer::ProjectTemplate)
+        );
+        assert!(template_skills.contains(&skills[1]));
         let unlinked = MemorySliceContextV2 {
             project: ScopeRef::from_slug("app"),
             ..ctx

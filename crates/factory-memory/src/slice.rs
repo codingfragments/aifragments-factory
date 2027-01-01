@@ -372,7 +372,10 @@ pub fn compile_memory_slice_v2(
             .iter()
             .filter(|d| doc_matches_v2_rule(d, rule.scope, ctx))
             .collect();
-        if rule.scope == MemoryLayer::Project {
+        if matches!(
+            rule.scope,
+            MemoryLayer::Project | MemoryLayer::ProjectTemplate
+        ) {
             matching_docs
                 .retain(|d| d.layer != MemoryLayer::ProjectTemplate || !is_memory_skill_doc(d));
             matching_docs.sort_by_key(|d| ctx.project.project_order(d));
@@ -453,7 +456,8 @@ fn parse_task_key(raw: &str) -> (Option<TaskMemoryScopeKind>, &str) {
 
 fn doc_matches_v2_rule(doc: &MemoryDoc, scope: MemoryLayer, ctx: &MemorySliceContextV2) -> bool {
     if doc.layer == MemoryLayer::ProjectTemplate {
-        return scope == MemoryLayer::Project && ctx.project.template_index(doc).is_some();
+        return matches!(scope, MemoryLayer::Project | MemoryLayer::ProjectTemplate)
+            && ctx.project.template_index(doc).is_some();
     }
     if doc.layer != scope {
         return false;
@@ -665,16 +669,13 @@ pub fn extract_memory_injected_skills(
         std::collections::BTreeMap::new();
 
     for doc in all_docs {
-        let read_scope = match doc.layer {
-            MemoryLayer::ProjectTemplate => MemoryLayer::Project,
-            other => other,
+        let matches = match allowed_layers {
+            Some(scopes) => scopes
+                .iter()
+                .any(|&scope| doc_matches_v2_rule(doc, scope, ctx)),
+            None => doc_matches_v2_rule(doc, doc.layer, ctx),
         };
-        if let Some(allowed) = allowed_layers
-            && !allowed.contains(&read_scope)
-        {
-            continue;
-        }
-        if !doc_matches_v2_rule(doc, read_scope, ctx) {
+        if !matches {
             continue;
         }
         let Some(slug) = extract_skill_slug_for_project(&doc.rel_path, Some(&ctx.project.slug))

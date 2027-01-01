@@ -255,6 +255,20 @@ pub struct FactoryStore {
     conn: Connection,
 }
 
+fn normalize_memory_templates(templates: &[String]) -> StoreResult<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for slug in templates {
+        let slug = slug.trim();
+        validate_safe_domain_id(slug, "project.memory_templates")
+            .map_err(StoreError::CorruptRecord)?;
+        if seen.insert(slug) {
+            normalized.push(slug.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
 impl FactoryStore {
     /// Highest schema migration version compiled into this binary.
     pub fn latest_schema_version() -> i64 {
@@ -587,7 +601,7 @@ impl FactoryStore {
                 project.pr_plugin_id,
                 params_json,
                 project.created_at_ms,
-                serde_json::to_string(&project.memory_templates)?,
+                serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
             ],
         )?;
         Ok(())
@@ -663,7 +677,8 @@ impl FactoryStore {
             let mut stmt =
                 tx.prepare("UPDATE projects SET memory_templates_json = ?2 WHERE id = ?1")?;
             for (id, templates) in updates {
-                if stmt.execute(params![id, serde_json::to_string(templates)?])? == 0 {
+                let normalized = normalize_memory_templates(templates)?;
+                if stmt.execute(params![id, serde_json::to_string(&normalized)?])? == 0 {
                     return Err(StoreError::NotFound {
                         entity: "project",
                         id: id.clone(),
@@ -749,7 +764,7 @@ impl FactoryStore {
                 project.workflow_id = wf.to_string();
             }
             if let Some(templates) = &req.memory_templates {
-                project.memory_templates.clone_from(templates);
+                project.memory_templates = normalize_memory_templates(templates)?;
             }
             if let Some(ref raw_mem) = req.memory_root {
                 let mem = raw_mem.trim();
@@ -5965,7 +5980,7 @@ impl FactoryStore {
                     project.default_harness_id,
                     project.pr_plugin_id,
                     project.created_at_ms,
-                    serde_json::to_string(&project.memory_templates)?,
+                    serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
                 ],
             )?;
             for repo in repositories {
@@ -9110,7 +9125,7 @@ mod tests {
         let packs = vec!["ui".to_owned(), "api".to_owned()];
         store
             .update_project_memory_templates_bulk(&[
-                (id.clone(), packs.clone()),
+                (id.clone(), vec![" ui ".into(), "api".into(), "ui".into()]),
                 (projects[1].id.clone(), vec!["api".into()]),
             ])
             .unwrap();
@@ -9135,6 +9150,26 @@ mod tests {
             .import_bundle(&bundle, &Default::default())
             .unwrap();
         assert_eq!(imported.list_projects().unwrap()[0].memory_templates, packs);
+        assert!(matches!(
+            store.update_project_memory_templates_bulk(&[
+                (id.clone(), vec![]),
+                (projects[1].id.clone(), vec!["../bad".into()]),
+            ]),
+            Err(StoreError::CorruptRecord(_))
+        ));
+        let settings = |templates| UpdateProjectRequest {
+            memory_templates: Some(templates),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.update_project_settings(&id, &settings(vec!["  ".into()])),
+            Err(StoreError::CorruptRecord(_))
+        ));
+        assert_eq!(store.list_projects().unwrap()[0].memory_templates, packs);
+        let updated = store
+            .update_project_settings(&id, &settings(vec![" api".into(), "api ".into()]))
+            .unwrap();
+        assert_eq!(updated.memory_templates, ["api"]);
         let clear = UpdateProjectRequest {
             memory_templates: Some(vec![]),
             ..Default::default()

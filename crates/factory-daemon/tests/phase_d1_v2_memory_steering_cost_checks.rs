@@ -454,6 +454,21 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
         (props, arts, gate)
     };
 
+    // A run with a custom project root must still promote shared packs to the indexed root.
+    let resolve_pack = |slug: &str| {
+        state.resolve_memory_target_context(
+            &run_id,
+            MemoryLayer::ProjectTemplate,
+            slug,
+            "templates/projects/ui/note.md",
+        )
+    };
+    assert_eq!(
+        Path::new(&resolve_pack("ui").unwrap().0),
+        work_root.join("memory")
+    );
+    assert!(resolve_pack("../ui").is_err());
+
     // #24: Allowed proposals persisted (`repository` + `project`), disallowed `global` filtered out.
     assert_eq!(proposals.len(), 2, "expected 2 allowed memory proposals");
     assert!(
