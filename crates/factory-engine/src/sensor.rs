@@ -17,6 +17,126 @@ use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use uuid::Uuid;
 
+/// Prove a chain of clean, two-parent branch updates. A merge-commit integration makes
+/// *all* PR commits reachable from today's origin/default, so exclude only the default
+/// history BEFORE integration (the first parent), never the current tip.
+pub(crate) async fn verify_branch_update(
+    transport: &dyn NodeTransport,
+    path: &str,
+    branch: &str,
+    expected: &str,
+    live: &str,
+    merged: &str,
+) -> Option<()> {
+    let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if ![expected, live, merged].into_iter().all(oid) || expected == live {
+        return None;
+    }
+    let git = async |args: &[&str]| {
+        let argv = ["git", "--no-replace-objects"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let out = transport
+            .exec(&argv, Some(Path::new(path)), Duration::from_secs(30))
+            .await
+            .ok()?;
+        (out.exit_code == 0).then(|| out.stdout.trim().to_owned())
+    };
+    let source = format!("refs/heads/{branch}");
+    let target = format!("refs/remotes/origin/{branch}");
+    git(&["check-ref-format", &source]).await?;
+    git(&[
+        "fetch",
+        "--no-tags",
+        "origin",
+        &format!("+{source}:{target}"),
+    ])
+    .await?;
+    let parents = git(&["show", "-s", "--format=%P", merged]).await?;
+    let parents = parents.split_whitespace().collect::<Vec<_>>();
+    let base = match parents.as_slice() {
+        [base] => *base, // squash
+        [base, head] if *head == live => *base,
+        _ => return None,
+    };
+    // Require the reported integration on the fetched first-parent line.
+    let history = git(&["rev-list", "--first-parent", &target, &format!("^{base}")]).await?;
+    if history.lines().last() != Some(merged) {
+        return None;
+    }
+    // Squash integrations don't carry the original PR objects. Fetch by immutable ID
+    // if needed, even if the provider has already removed the feature branch.
+    if git(&["cat-file", "-e", &format!("{live}^{{commit}}")])
+        .await
+        .is_none()
+    {
+        git(&["fetch", "--no-tags", "origin", live]).await?;
+    }
+    git(&["merge-base", "--is-ancestor", expected, live]).await?;
+    if !git(&[
+        "rev-list",
+        "--no-merges",
+        "-1",
+        &format!("{expected}..{live}"),
+        &format!("^{base}"),
+    ])
+    .await?
+    .is_empty()
+    {
+        return None;
+    }
+    // --no-merges alone misses edits hidden in merge commits. Reproduce each tree
+    // without touching the worktree or index, rejecting conflicts and side merges.
+    let mut cursor = live.to_owned();
+    while cursor != expected {
+        let info = git(&["show", "-s", "--format=%T %P", &cursor]).await?;
+        let parts = info.split_whitespace().collect::<Vec<_>>();
+        let [tree, first, second] = parts.as_slice() else {
+            return None;
+        };
+        git(&["merge-base", "--is-ancestor", second, base]).await?;
+        if git(&["merge-tree", "--write-tree", first, second]).await? != *tree {
+            return None;
+        }
+        cursor = first.to_string();
+    }
+    Some(())
+}
+
+/// Find the owned integration, never a sibling PR's event in the same poll.
+pub(crate) fn owned_merge<'a>(
+    pr: &ChangeRepoPr,
+    poll: &'a PrPollResponse,
+) -> Option<(&'a str, &'a str)> {
+    poll.events.iter().find_map(|event| match event {
+        ExternalEvent::PrMerged {
+            change_id,
+            repo_id,
+            pr_number,
+            merged_into_branch,
+            merge_commit_sha,
+            ..
+        } if change_id == &pr.change_id
+            && repo_id == &pr.repo_id
+            && Some(*pr_number) == pr.pr_number =>
+        {
+            Some((merged_into_branch.as_str(), merge_commit_sha.as_str()))
+        }
+        _ => None,
+    })
+}
+
+struct VerifiedUpdate {
+    repo_id: String,
+    expected: String,
+    live: String,
+    branch: String,
+    merged: String,
+    number: u32,
+}
+
 /// Transport-neutral, non-blocking origin URL probe (Phase D6 P1):
 /// executes `git remote get-url origin` strictly through `NodeTransport::exec` against the
 /// authoritative resolved repo path (never coordinator-local `Path::exists()` or blocking `Command`)
@@ -319,6 +439,7 @@ async fn poll_and_evaluate_external_wait_inner(
         .unwrap_or_else(|| wait.plugin_id.clone());
 
     let mut poll_results: Vec<(String, PrPollResponse)> = Vec::new();
+    let mut updates = BTreeMap::new();
     for pr in &repo_prs {
         let repo_opt = repos_by_id.get(&pr.repo_id);
         let repo_path_opt = crate::repo_resolver::resolve_change_pr_repo_path(
@@ -407,10 +528,47 @@ async fn poll_and_evaluate_external_wait_inner(
                 return Err(err.into());
             }
         };
+        // Do all network and Git work before the atomic evaluator takes the store lock.
+        if let (Some(tr), Some(repo), Some(expected), Some(live)) = (
+            transport,
+            repo_opt,
+            pr.expected_head_sha.as_deref(),
+            resp.live_head_sha.as_deref(),
+        ) && expected != live
+            && resp.live_state == Some(ChangePrState::Merged)
+            && resp.live_base_branch.as_ref() == Some(&repo.default_branch)
+            && classify_external_merge_policy(repo.approval_policy, &resp)
+                != ExternalMergeCheckDecision::Reject
+            && let Some((destination, merged)) = owned_merge(pr, &resp)
+            && destination == repo.default_branch
+            && verify_branch_update(
+                tr,
+                &poll_req.repo_path,
+                &repo.default_branch,
+                expected,
+                live,
+                merged,
+            )
+            .await
+            .is_some()
+        {
+            updates.insert(
+                pr.id.clone(),
+                VerifiedUpdate {
+                    expected: expected.into(),
+                    live: live.into(),
+                    branch: repo.default_branch.clone(),
+                    merged: merged.into(),
+                    repo_id: pr.repo_id.clone(),
+                    number: pr_number,
+                },
+            );
+        }
         poll_results.push((pr.id.clone(), resp));
     }
 
-    let outcome = evaluate_poll_batch_in_store_with_providers_on_node(
+    let outcome = evaluate_verified_batch(
+        &updates,
         store,
         &fallback_provider,
         &providers_by_pr_id,
@@ -600,6 +758,37 @@ pub(crate) fn classify_external_merge_policy(
 
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_poll_batch_in_store_with_providers_on_node(
+    store: &Mutex<FactoryStore>,
+    fallback_provider: &str,
+    providers_by_pr_id: &BTreeMap<String, String>,
+    run_id: &str,
+    wait_id: &str,
+    attempt_id: &str,
+    change_id: &str,
+    poll_results: &[(String, PrPollResponse)],
+    declared_transitions: Option<&BTreeMap<String, String>>,
+    target_node_id: &NodeId,
+    now_ms: i64,
+) -> EngineResult<SensorEvaluationOutcome> {
+    evaluate_verified_batch(
+        &BTreeMap::new(),
+        store,
+        fallback_provider,
+        providers_by_pr_id,
+        run_id,
+        wait_id,
+        attempt_id,
+        change_id,
+        poll_results,
+        declared_transitions,
+        target_node_id,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_verified_batch(
+    updates: &BTreeMap<String, VerifiedUpdate>,
     store: &Mutex<FactoryStore>,
     fallback_provider: &str,
     providers_by_pr_id: &BTreeMap<String, String>,
@@ -941,9 +1130,20 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
             let live_base_matches =
                 live_base == default_branch && merged_into_branch == default_branch;
             let has_merge_commit = !merge_commit_sha.trim().is_empty();
+            let mut candidate = pr_row.clone();
+            if let Some(proof) = updates.get(&pr_row.id)
+                && pr_row.expected_head_sha.as_ref() == Some(&proof.expected)
+                && pr_row.repo_id == proof.repo_id
+                && pr_row.pr_number == Some(proof.number)
+                && proof.branch == default_branch
+                && proof.live == live_head
+                && proof.merged == *merge_commit_sha
+            {
+                candidate.expected_head_sha = Some(proof.live.clone());
+            }
             let structural_ok = has_merge_commit
                 && live_base_matches
-                && pr_row.is_final_external_merge(
+                && candidate.is_final_external_merge(
                     parent_state,
                     default_branch,
                     merged_into_branch,
@@ -979,6 +1179,7 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
                     esc_ids,
                 ));
             } else {
+                pr_row.expected_head_sha = candidate.expected_head_sha;
                 pr_row.state = ChangePrState::Merged;
                 pr_row.merge_commit_sha = Some(merge_commit_sha.clone());
                 pr_row.updated_at_ms = now_ms;
