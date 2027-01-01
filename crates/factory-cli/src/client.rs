@@ -38,6 +38,7 @@ struct ApiErrorEnvelope {
 pub struct FactoryClient {
     base_url: Url,
     http: reqwest::Client,
+    pub(crate) has_bearer: bool,
 }
 
 tokio::task_local! {
@@ -88,8 +89,43 @@ impl FactoryClient {
         if no_redirects || !headers.is_empty() {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
+        if no_redirects {
+            builder = builder.no_proxy();
+        }
+        let has_bearer = !headers.is_empty();
         let http = builder.default_headers(headers).build()?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            http,
+            has_bearer,
+        })
+    }
+
+    pub(crate) async fn diagnostic_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &serde_json::Value,
+    ) -> CliResult<T> {
+        let url = self.endpoint(path)?;
+        Self::decode_json(self.http.get(url).query(query).send().await?).await
+    }
+
+    pub(crate) async fn intervene_run(
+        &self,
+        id: &str,
+        action: InterveneAction,
+        note: Option<String>,
+    ) -> CliResult<InterveneRunResponse> {
+        Self::check_id(id)?;
+        let url = self.endpoint(&["api", "runs", id, "intervene"])?;
+        Self::decode_json(
+            self.http
+                .post(url)
+                .json(&InterveneRunRequest { action, note })
+                .send()
+                .await?,
+        )
+        .await
     }
 
     pub async fn diagnose_run(&self, id: &str) -> CliResult<RunDiagnosticsResponse> {

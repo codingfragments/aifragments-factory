@@ -143,8 +143,8 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: TokenCommand,
     },
-    /// Run the coordinator-local stdio MCP server for safe Requirement intake & read-only status.
-    Mcp,
+    /// Run the loopback-only Coordinator Admin MCP server over stdio.
+    Mcp(mcp::McpOptions),
     /// Export SQLite state as a private online backup (`--format sqlite`) or sanitized bundle (`--format bundle`).
     Export(ExportArgs),
     /// Preview (`--dry-run`) or import a sanitized portable bundle into the local SQLite store.
@@ -4093,8 +4093,8 @@ async fn dispatch_inner(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Erro
             }
             Ok(0)
         }
-        TopCommand::Mcp => {
-            mcp::run_stdio_mcp_server(&url).await?;
+        TopCommand::Mcp(options) => {
+            mcp::run_stdio_mcp_server(&url, options).await?;
             Ok(0)
         }
         TopCommand::Export(args) => {
