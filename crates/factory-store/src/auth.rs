@@ -158,7 +158,7 @@ impl AuthStore {
             .collect();
         if unique_scopes.is_empty() {
             return Err(StoreError::CorruptRecord(
-                "token must grant at least one scope (read, intake:write)".into(),
+                "token must grant at least one scope (read_only, intake, operator, admin)".into(),
             ));
         }
 

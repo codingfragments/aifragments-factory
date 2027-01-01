@@ -1567,6 +1567,7 @@ async fn post_launch_stage(
 
 async fn post_steer_stage(
     State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
     Path(attempt_id): Path<String>,
     Json(req): Json<SteerStageRequest>,
 ) -> ApiResult<Json<CommandAck>> {
@@ -1660,6 +1661,9 @@ async fn post_steer_stage(
             };
             let run_lock = state.run_lock(&attempt.run_id)?;
             let _run_guard = run_lock.lock().await;
+            if token.is_some() {
+                ensure_run_not_paused_for_takeover(&state, &attempt.run_id)?;
+            }
             let requirement_id = {
                 let store = state
                     .store
@@ -4544,6 +4548,7 @@ async fn abort_run_holding_lock(
 
 async fn post_abort_run(
     State(state): State<Arc<AppState>>,
+    token: Option<Extension<VerifiedToken>>,
     Path(run_id): Path<String>,
     payload: Option<Json<CloseRunRequest>>,
 ) -> ApiResult<Json<CloseRunResponse>> {
@@ -4557,7 +4562,7 @@ async fn post_abort_run(
     let run_lock = state.run_lock(&run_id)?;
     let _run_guard = run_lock.lock().await;
 
-    let resp = abort_run_holding_lock(&state, &run_id, &reason, false).await?;
+    let resp = abort_run_holding_lock(&state, &run_id, &reason, token.is_some()).await?;
     Ok(Json(resp))
 }
 

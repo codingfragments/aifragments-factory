@@ -65,7 +65,9 @@ pub(super) async fn dispatch(
     }
     let text = |v: &Value| {
         v.as_str()
-            .map(|s| s.trim().chars().take(4096).collect::<String>())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(4096).collect::<String>())
     };
     let mut entry = OperatorAuditEntry {
         id: Uuid::new_v4().to_string(),
@@ -127,9 +129,11 @@ pub(super) async fn dispatch(
         resolved.and_then(|r| r.attempt_id.as_deref()),
         resolved.and_then(|r| r.gate_id.as_deref()),
     )?;
-    state.broadcast(DaemonSseEvent::StateUpdated {
-        reason: "operator_audit".into(),
-        ts_ms: chrono::Utc::now().timestamp_millis(),
-    });
+    if response.status() != axum::http::StatusCode::UNAUTHORIZED {
+        state.broadcast(DaemonSseEvent::StateUpdated {
+            reason: "operator_audit".into(),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
     Ok(response)
 }

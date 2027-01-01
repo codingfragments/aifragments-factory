@@ -42,7 +42,9 @@ factory --token-file "$HOME/.config/factory/operator" run unblock "$RUN" overrid
 
 ## Reading the audit
 
-In a Run, open **Decisions & Q&A → All Decisions**. Operator Audit cards show label, action, outcome and supplied reason. Run-wide events remain visible across stages; attempt events respect the selected stage and ancestor filter. `GET /api/runs/{id}/diagnostics` returns that run's `operator_audit_log`; `GET /api/state` includes the full collection, including unresolved targets.
+In a Run, open **Decisions & Q&A → All Decisions**. Operator Audit cards show label, action, outcome and supplied reason. Run-wide events remain visible across stages; attempt events respect the selected stage and ancestor filter. `GET /api/runs/{id}/diagnostics` returns that run's `operator_audit_log`; `GET /api/state` and the Decision Trail use the latest 500 entries across all runs, including unresolved targets. Use run diagnostics for older entries. Rejected requests with HTTP 401 are recorded without triggering a live refresh.
+
+Bearer-authenticated run aborts, including aborts via a handle-less human stage, return HTTP 409 while the run, any change or any attempt is paused for human takeover. This check runs under the run lock before teardown. The local human's direct abort remains available without a bearer token.
 
 Migration 0022 adds `operator_audit_log` in `state.db`. Rows survive target deletion. Each has `id`, `created_at_ms`, nullable `actor_token_id`, `actor_label`, `actor_scope` (canonical grants, `loopback` or `unverified`), `action` (including unblock/intervene variant), nullable `run_id`, `attempt_id`, `gate_id`, `wait_id`, optional `reason` (including steering message or handback/intervention note, up to 4096 characters), `outcome` and `details_json` (HTTP status). Headers and raw gate answers are not copied. Treat snapshots as sensitive.
 

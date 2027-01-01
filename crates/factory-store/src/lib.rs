@@ -7937,6 +7937,7 @@ impl FactoryStore {
         Ok(())
     }
 
+    /// Full per-run history, or the latest 500 entries for global snapshots.
     pub fn list_operator_audit(
         &self,
         run_id: Option<&str>,
@@ -7944,7 +7945,8 @@ impl FactoryStore {
         let filter = if run_id.is_some() {
             "WHERE run_id=?1"
         } else {
-            ""
+            "WHERE rowid IN (SELECT rowid FROM operator_audit_log
+                             ORDER BY created_at_ms DESC, rowid DESC LIMIT 500)"
         };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, actor_token_id, actor_label, actor_scope, action, run_id,

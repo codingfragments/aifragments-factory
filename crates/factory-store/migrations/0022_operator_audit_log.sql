@@ -14,4 +14,5 @@ CREATE TABLE operator_audit_log (
     details_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE INDEX operator_audit_by_time ON operator_audit_log(created_at_ms);
 CREATE INDEX operator_audit_by_run ON operator_audit_log(run_id, created_at_ms);

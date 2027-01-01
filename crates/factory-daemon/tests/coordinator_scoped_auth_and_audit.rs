@@ -105,6 +105,17 @@ async fn scope_matrix_and_audited_dispatch() {
     assert_eq!(snapshot["operator_audit_log"].as_array().unwrap().len(), 15);
     assert!(!snapshot.to_string().contains(&operator));
 
+    for (token, status) in [(&intake, 403), (&operator, 403), (&admin, 200)] {
+        call(
+            &app,
+            token,
+            "/api/requirements/import",
+            json!({"items":[],"force_update_non_queued":true}),
+            status,
+        )
+        .await;
+    }
+
     let mut run = state
         .store
         .lock()
@@ -133,4 +144,95 @@ async fn scope_matrix_and_audited_dispatch() {
     assert_eq!(rejected["wait_id"], "wait-gw-sdk-102");
     assert_eq!(rejected["outcome"], "rejected");
     assert_eq!(rejected["details_json"], r#"{"http_status":409}"#);
+
+    // A human stage without a mux closes the entire run on abort, too.
+    {
+        let store = state.store.lock().unwrap();
+        let mut attempt = store
+            .list_stage_attempts(Some(&run.id))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == "att-gw-sdk-wait-1")
+            .unwrap();
+        attempt.id = "att-human".into();
+        attempt.stage_id = "signoff".into();
+        attempt.stage_kind = factory_domain::StageKind::Human;
+        attempt.status = factory_domain::StageAttemptStatus::Running;
+        store.upsert_stage_attempt(&attempt).unwrap();
+    }
+    call(
+        &app,
+        &operator,
+        &format!("{RUN}/abort"),
+        json!({"reason":"stop run"}),
+        409,
+    )
+    .await;
+    let conflict = call(
+        &app,
+        &admin,
+        "/api/stages/att-human/steer",
+        json!({"mode":"abort"}),
+        409,
+    )
+    .await;
+    assert!(conflict.to_string().contains("PausedForTakeover"));
+    // Even rejected requests should retain usable fallback metadata.
+    call(
+        &app,
+        &read,
+        &unblock,
+        json!({"action":{"kind":"poll_wait","wait_id":"wait-gw-sdk-102","attempt_id":" "}}),
+        403,
+    )
+    .await;
+    call(
+        &app,
+        &read,
+        &format!("{RUN}/intervene"),
+        json!({"action":"escalate","note":"  ","reason":"fallback"}),
+        403,
+    )
+    .await;
+    let data = call(&app, &read, &diag, Value::Null, 200).await;
+    let log = data["operator_audit_log"].as_array().unwrap();
+    let tail = &log[log.len() - 4..];
+    assert_eq!(tail[0]["action"], "abort");
+    assert_eq!(tail[0]["actor_label"], "operator");
+    assert_eq!(tail[1]["action"], "steer");
+    for row in &tail[..2] {
+        assert_eq!(row["outcome"], "rejected");
+        assert_eq!(row["details_json"], r#"{"http_status":409}"#);
+    }
+    assert_eq!(tail[2]["attempt_id"], "att-gw-sdk-wait-1");
+    assert_eq!(tail[3]["reason"], "fallback");
+}
+
+#[test]
+fn snapshot_bounds_audit_without_truncating_run_history() {
+    let store = FactoryStore::open_in_memory().unwrap();
+    for id in 0..501 {
+        store
+            .begin_operator_audit(&factory_domain::OperatorAuditEntry {
+                id: id.to_string(),
+                actor_token_id: None,
+                actor_label: "loopback".into(),
+                actor_scope: "loopback".into(),
+                action: "abort".into(),
+                run_id: Some("run".into()),
+                attempt_id: None,
+                gate_id: None,
+                wait_id: None,
+                reason: None,
+                outcome: "pending".into(),
+                details_json: "{}".into(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+    }
+    let rows = store.list_operator_audit(None).unwrap();
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows[0].id, "1");
+    assert_eq!(rows[499].id, "500");
+    assert_eq!(store.list_operator_audit(Some("run")).unwrap().len(), 501);
 }
