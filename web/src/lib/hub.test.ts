@@ -7,6 +7,8 @@ import {
 	dimensionMetaFor,
 	emptyPersonaFormDraft,
 	filterMemoryDocs,
+	filterMemoryDocsByScope,
+	filterMemoryProposals,
 	getWorkflowDisplayMeta,
 	isBuiltinPersonaId,
 	isValidHttpUrl,
@@ -20,6 +22,42 @@ import {
 } from './hub';
 
 describe('Factory Hub view-model helpers (M1b PR 2)', () => {
+	it('limits scope to owned documents, including tasks and unambiguous legacy repositories', () => {
+		const snap = createStaticDemoSnapshot();
+		const docs = snap.memory_docs;
+		expect(filterMemoryDocsByScope(docs, 'all', snap)).toEqual(docs);
+		expect(filterMemoryDocsByScope(docs, 'global', snap).map((d) => d.layer)).toEqual(['global']);
+		const atlas = filterMemoryDocsByScope(docs, 'project:proj-atlas', snap);
+		expect(atlas.map((d) => d.scope_id)).toEqual(['repo-atlas-api', 'req-atlas-stacked-v2']);
+		expect(filterMemoryDocs(atlas, 'repository', 'all')).toEqual([atlas[0]]);
+
+		const run = snap.runs.find((r) => r.requirement_id === 'req-atlas-stacked-v2')!;
+		const legacy = { ...atlas[0], scope_id: 'api', rel_path: 'repos/api/note.md' };
+		expect(filterMemoryDocsByScope([legacy], 'project:proj-atlas', snap)).toEqual([legacy]);
+		snap.repositories.push({ ...snap.repositories[0], slug: 'api', id: 'other', project_id: 'proj-factory' });
+		const qualified = { ...legacy, rel_path: 'repos/atlas-commerce/api/note.md' };
+		const task = { ...atlas[1], scope_id: run.id };
+		const project = { ...docs[1], scope_id: 'atlas-commerce' };
+		const results = [legacy, qualified, task, project];
+		expect(filterMemoryDocsByScope(results, 'project:proj-atlas', snap)).toEqual([qualified, task, project]);
+		expect(filterMemoryDocsByScope(results, 'project:proj-factory', snap)).toEqual([]);
+	});
+
+	it('keeps closed proposals out of Open and separates post-promotion edits from approvals', () => {
+		const snap = createStaticDemoSnapshot();
+		const [open] = snap.memory_proposals;
+		const approved = { ...open, id: 'approved', status: 'accepted' as const };
+		const edited = { ...approved, id: 'edited' };
+		const rejected = { ...open, id: 'rejected', status: 'rejected' as const };
+		const proposals = [approved, open, edited, rejected];
+		const [event] = snap.memory_awareness_events;
+		expect(filterMemoryProposals(proposals, [
+			{ ...event, proposal_id: approved.id, edited_block_sha256: null },
+			{ ...event, proposal_id: edited.id, edited_block_sha256: 'changed' }
+		])).toEqual({ Open: [open], Approved: [approved], Edited: [edited], Rejected: [rejected], All: proposals });
+		expect(filterMemoryProposals([approved], []).Open).toEqual([]);
+	});
+
 	it('covers all 6 RFC-004 orthogonal memory dimensions with governance tiers', () => {
 		expect(MEMORY_DIMENSIONS.map((d) => d.layer)).toEqual([
 			'global',

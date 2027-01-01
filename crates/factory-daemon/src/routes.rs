@@ -28,6 +28,10 @@ use crate::state::{
     is_attempt_completed_or_terminal, read_pi_bridge_takeover_state, validate_safe_id,
 };
 
+mod diagnostics;
+pub(crate) use diagnostics::ensure_run_not_paused_for_takeover;
+use diagnostics::*;
+
 const MAX_ARTIFACT_READ_BYTES: usize = 256 * 1024;
 
 pub fn api_router(state: Arc<AppState>) -> Router {
@@ -163,6 +167,21 @@ pub fn api_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
         .route("/api/runs/{run_id}/archive", post(post_archive_run))
+        .route("/api/runs/{run_id}/diagnostics", get(get_run_diagnostics))
+        .route("/api/runs/{run_id}/unblock", post(post_unblock_run))
+        .route("/api/external-waits", get(get_external_waits))
+        .route("/api/external-events", get(get_external_events))
+        .route("/api/gates", get(get_gates))
+        .route("/api/gates/{gate_id}", get(get_gate))
+        .route(
+            "/api/stages/{attempt_id}/artifacts",
+            get(get_stage_artifacts),
+        )
+        .route(
+            "/api/stages/{attempt_id}/artifacts/{name}/content",
+            get(get_stage_artifact_content),
+        )
+        .route("/api/nodes/health", get(get_node_health))
         .route("/api/runs/{run_id}/intervene", post(post_intervene_run))
         .route("/api/runs/{run_id}/stack-next", post(post_stack_next_run))
         .route("/api/runs/{run_id}/auto-merge", put(put_run_auto_merge))
@@ -4587,6 +4606,15 @@ async fn post_intervene_run(
     let run_lock = state.run_lock(&run_id)?;
     let _run_guard = run_lock.lock().await;
 
+    ensure_run_not_paused_for_takeover(&state, &run_id)?;
+    intervene_locked(&state, run_id, req).await
+}
+
+async fn intervene_locked(
+    state: &Arc<AppState>,
+    run_id: String,
+    req: InterveneRunRequest,
+) -> ApiResult<Json<InterveneRunResponse>> {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     // P0 #7 & P1 #5: Validate closure reason BEFORE dispatching any abort commands, route
@@ -4594,7 +4622,7 @@ async fn post_intervene_run(
     if req.action == InterveneAction::Abort {
         let abort_reason = validate_close_reason(note, "aborted")?
             .unwrap_or_else(|| "operator_intervention_abort".to_string());
-        let closed = abort_run_holding_lock(&state, &run_id, &abort_reason, true).await?;
+        let closed = abort_run_holding_lock(state, &run_id, &abort_reason, true).await?;
         let message = if closed.dispatch_failures.is_empty() {
             "Run aborted and archived cleanly by operator intervention".into()
         } else {
@@ -4619,7 +4647,7 @@ async fn post_intervene_run(
         let stuck = state
             .engine
             .find_current_stuck_attempt_for_run(&state.store, &run_id)?;
-        crate::watcher::read_verified_completion_artifacts(&state, &stuck.id)
+        crate::watcher::read_verified_completion_artifacts(state, &stuck.id)
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?
     } else {
@@ -4995,9 +5023,17 @@ async fn get_artifact_content(
         }));
     }
 
+    verified_content(&state, artifact, false).await
+}
+
+async fn verified_content(
+    state: &AppState,
+    artifact: ArtifactRecord,
+    reject_truncated: bool,
+) -> ApiResult<Json<ArtifactContentResponse>> {
     // P0 #3 & #5: Shared bounded, symlink-safe, SHA-256 verified artifact read helper!
     let (bytes, truncated) = state
-        .read_verified_artifact(&artifact, MAX_ARTIFACT_READ_BYTES, false)
+        .read_verified_artifact(&artifact, MAX_ARTIFACT_READ_BYTES, reject_truncated)
         .await
         .map_err(|err| match err {
             VerifiedArtifactError::UnsafePath(msg) => ApiError::BadRequest(msg),
@@ -9048,14 +9084,14 @@ async fn post_poll_run_prs(
             "live PR polling is disabled in daemon demo mode".into(),
         ));
     }
+    let run_lock = state.run_lock(&run_id)?;
+    let _run_guard = run_lock.lock().await;
+    ensure_run_not_paused_for_takeover(&state, &run_id)?;
     if !state.engine.has_any_pr_plugin() {
         return Err(ApiError::Conflict(
             "no PR sensor plugin is configured (add ~/.aifragments-factory/plugins/*.yaml or pass --pr-plugin)".into(),
         ));
     }
-
-    let run_lock = state.run_lock(&run_id)?;
-    let _run_guard = run_lock.lock().await;
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let (wait_groups, direct_pr_ids) = {
@@ -9063,16 +9099,6 @@ async fn post_poll_run_prs(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        let run = store
-            .list_runs()?
-            .into_iter()
-            .find(|r| r.id == run_id)
-            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
-        if run.status == RunStatus::PausedForTakeover {
-            return Err(ApiError::Conflict(
-                "cannot poll PRs while Human Takeover (PausedForTakeover) is active — hand back to Factory first".into(),
-            ));
-        }
         let advanceable = store.is_run_advanceable(&run_id)?;
         let pending_waits = if advanceable {
             store.list_external_waits(Some(&run_id), true)?

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { classifyList } from '$lib/empty-states';
 	import { page } from '$app/state';
 	import CopyPill from '$lib/components/CopyPill.svelte';
 	import {
@@ -63,6 +64,13 @@
 		filterPrRows(allRows, { projectId, bucket, query, includeSuperseded, includeHidden })
 	);
 	const projectGroups = $derived(groupPrRowsByProject(visibleRows));
+	const listState = $derived(
+		classifyList(
+			missionStore.snapshot.projects.length,
+			allRows.length,
+			viewMode === 'queue' ? stackQueues.length : projectGroups.length
+		)
+	);
 
 	async function handleToggleAutoMerge(runId: string, nextEnabled: boolean) {
 		if (!missionStore.canMutate || togglingAutoMergeRuns.has(runId)) return;
@@ -223,7 +231,7 @@
 				onclick={() => void handlePollAll()}
 				title={prPluginActive
 					? 'Immediately poll all open active-plan PRs (bypasses 90s watcher backoff)'
-					: 'Start factoryd with --pr-plugin to enable live PR polling'}
+					: 'Configure a PR plugin profile in Factory Hub to enable live PR polling'}
 				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
 			>
 				{pollingAll ? 'Polling…' : '↻ Poll All Open PRs'}
@@ -239,8 +247,8 @@
 
 	{#if !prPluginActive}
 		<div class="rounded-xl border border-ctp-yellow/50 bg-ctp-yellow/12 px-4 py-3 text-xs text-ctp-status-yellow">
-			<strong>No external PR sensor plugin is active.</strong> Start <code class="font-mono">factoryd</code> with
-			<code class="font-mono">--pr-plugin plugins/factory-plugin-github/factory-plugin-github.mjs</code> to enable live
+			<strong>No external PR sensor plugin is active.</strong> Configure a declarative PR plugin profile in
+			<a class="underline" href="/hub?tab=nodes">Factory Hub → Nodes</a> to enable live
 			<strong>Poll Now</strong> and <strong>Active Merge</strong>. Stored PR records and links remain browsable below.
 		</div>
 	{/if}
@@ -275,11 +283,26 @@
 		</div>
 	</div>
 
-	{#if viewMode === 'queue'}
+	{#if listState === 'no_projects'}
+		<section class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext1">
+			<h2 class="text-sm font-semibold text-ctp-text">Track pull requests for your repositories</h2>
+			<p>
+				<a class="text-ctp-lavender hover:underline" href="/hub?tab=projects">Add your first project</a>
+				and <a class="text-ctp-lavender hover:underline" href="/hub?tab=nodes">configure a PR plugin profile</a> for live updates.
+			</p>
+		</section>
+	{:else if listState === 'no_items'}
+		<p class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center text-xs text-ctp-subtext1">
+			No pull requests opened yet. <a class="text-ctp-lavender hover:underline" href="/">Start a requirement on the board</a> with pull request delivery.
+		</p>
+	{:else if viewMode === 'queue'}
 		<!-- Track 2C: Ordered Parent→Child Stack Merge Queue / Inbox -->
-		{#if stackQueues.length === 0}
+		{#if listState === 'filter_mismatch'}
 			<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext0">
-				<div class="font-medium text-ctp-text">No active open remote PR stacks in the merge queue.</div>
+				<div class="font-medium text-ctp-text">No active open remote PR stacks match this view.</div>
+				{#if projectId !== 'all'}
+					<button type="button" class="text-ctp-lavender hover:underline cursor-pointer" onclick={() => (projectId = 'all')}>Show all projects</button>
+				{/if}
 				<p class="text-[11px] text-ctp-overlay1">
 					Open pull requests from active Plans appear here in strict parent → child merge order with 1-click Merge Next and opt-in Auto-Merge Stack.
 				</p>
@@ -540,18 +563,18 @@
 		</div>
 	</section>
 
-	{#if projectGroups.length === 0}
+	{#if listState === 'filter_mismatch'}
 		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext0">
 			<div class="font-medium text-ctp-text">No factory pull requests match the current filters.</div>
-			{#if query || projectId !== 'all' || bucket !== 'open' || includeSuperseded || includeHidden}
+			{#if query || projectId !== 'all' || bucket !== 'all' || !includeSuperseded || !includeHidden}
 				<button
 					type="button"
 					onclick={() => {
 						query = '';
 						projectId = 'all';
 						bucket = 'all';
-						includeSuperseded = false;
-						includeHidden = false;
+						includeSuperseded = true;
+						includeHidden = true;
 					}}
 					class="rounded-md border border-ctp-surface1 bg-ctp-base hover:bg-ctp-surface0 px-3 py-1 text-ctp-text cursor-pointer"
 				>

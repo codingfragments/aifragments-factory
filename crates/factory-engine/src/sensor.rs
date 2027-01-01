@@ -1170,6 +1170,142 @@ pub fn evaluate_poll_batch_in_store_with_providers_on_node(
         None
     };
 
+    commit_wait_transition(
+        s,
+        run,
+        attempt,
+        change_id,
+        wait_id,
+        transition_key,
+        target_node_id,
+        now_ms,
+        WaitObservations {
+            updated_prs,
+            new_ledger_entries,
+            consumed_ledger_ids,
+            review_tm,
+            coalesced_comments,
+            actionable,
+            change_prs,
+        },
+    )
+}
+
+#[derive(Default)]
+struct WaitObservations<'a> {
+    updated_prs: Vec<ChangeRepoPr>,
+    new_ledger_entries: Vec<ExternalEventLedgerEntry>,
+    consumed_ledger_ids: Vec<String>,
+    review_tm: Option<TaskMemoryEntry>,
+    coalesced_comments: usize,
+    actionable: Vec<(&'a str, &'a ExternalEvent)>,
+    change_prs: Vec<ChangeRepoPr>,
+}
+
+/// Apply a declared operator override without fabricating provider events or review replies.
+pub fn override_external_wait(
+    store: &Mutex<FactoryStore>,
+    run_id: &str,
+    wait_id: &str,
+    key: &str,
+    now_ms: i64,
+) -> EngineResult<()> {
+    let s = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?;
+    let run = s
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "run",
+            id: run_id.into(),
+        })?;
+    let wait = s
+        .list_external_waits(Some(run_id), true)?
+        .into_iter()
+        .find(|w| w.id == wait_id && w.consumed_at_ms.is_none())
+        .ok_or_else(|| EngineError::NotFound {
+            entity: "external_wait",
+            id: wait_id.into(),
+        })?;
+    let attempt = s
+        .list_stage_attempts(Some(run_id))?
+        .into_iter()
+        .find(|a| {
+            a.id == wait.attempt_id
+                && a.stage_kind == StageKind::Wait
+                && a.status == StageAttemptStatus::WaitingForExternal
+        })
+        .ok_or_else(|| EngineError::InvalidState("not an active wait stage".into()))?;
+    let change_id = attempt
+        .change_id
+        .clone()
+        .ok_or_else(|| EngineError::InvalidState("expected a Change wait".into()))?;
+    let wf = parse_and_validate_workflow_v2(&run.workflow_yaml)?;
+    let stage = find_stage_v2(&wf, &attempt.stage_id, true)?;
+    if stage.kind != StageKind::Wait || !stage.transitions.contains_key(key) {
+        return Err(EngineError::InvalidState(format!(
+            "undeclared wait transition `{key}`"
+        )));
+    }
+    let plan = s
+        .get_active_plan(run_id)?
+        .ok_or_else(|| EngineError::InvalidState("no active plan".into()))?;
+    if !s.is_run_advanceable(run_id)?
+        || !s.is_attempt_current_and_unconsumed(run_id, &attempt.id)?
+        || !s
+            .list_changes(Some(run_id), Some(&plan.id))?
+            .iter()
+            .any(|c| {
+                c.id == change_id
+                    && !matches!(
+                        c.status,
+                        ChangeStatus::Merged | ChangeStatus::Cancelled | ChangeStatus::Superseded
+                    )
+            })
+    {
+        return Err(EngineError::InvalidState("stale or inactive wait".into()));
+    }
+    let node = run.node_id.clone();
+    commit_wait_transition(
+        s,
+        run,
+        attempt,
+        &change_id,
+        wait_id,
+        key,
+        &node,
+        now_ms,
+        WaitObservations::default(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_wait_transition(
+    s: std::sync::MutexGuard<'_, FactoryStore>,
+    run: Run,
+    attempt: StageAttempt,
+    change_id: &str,
+    wait_id: &str,
+    transition_key: &str,
+    target_node_id: &NodeId,
+    now_ms: i64,
+    observations: WaitObservations<'_>,
+) -> EngineResult<SensorEvaluationOutcome> {
+    let run_id = run.id.as_str();
+    let attempt_id = attempt.id.as_str();
+    let active_plan = s.get_active_plan(run_id)?;
+    let WaitObservations {
+        updated_prs,
+        new_ledger_entries,
+        consumed_ledger_ids,
+        review_tm,
+        coalesced_comments,
+        actionable,
+        change_prs,
+    } = observations;
     // P0 #3: Resolve the Workflow v2 target and build the durable successor (Harness / Human / Wait
     // OR outer `all_merged` stage like `doc`!) AND durable control-action intent so NOTHING is ever
     // lost if the daemon crashes right after consuming the external wait!

@@ -44,6 +44,11 @@
 		emptyMcpServerDraft,
 		emptyPersonaFormDraft,
 		filterMemoryDocs,
+		filterMemoryDocsByScope,
+		filterMemoryProposals,
+		PROPOSAL_TABS,
+		type MemoryScope,
+		type ProposalTab,
 		getWorkflowDisplayMeta,
 		isAwarenessUnacknowledged,
 		isBuiltinPersonaId,
@@ -270,6 +275,8 @@
 	let memoryResultsSnapshotGen = $state(-1);
 	let memoryResultsDocsRev = $state('');
 	let memorySearchSeq = 0;
+	let activeMemoryScope = $state<MemoryScope>('all');
+	let proposalTab = $state<ProposalTab>('Open');
 	let activeMemoryLayer = $state<MemoryLayer | 'all'>('all');
 	let activeSourceKind = $state<MemorySourceKind | 'all'>('all');
 	let busyAwarenessIds = $state<Set<string>>(new Set());
@@ -327,6 +334,8 @@
 			memoryResultsSnapshotGen = -1;
 			memoryResultsDocsRev = '';
 			memorySearchSeq += 1;
+			activeMemoryScope = 'all';
+			proposalTab = 'Open';
 			memoryDocModalOpen = false;
 			editingMemoryDoc = null;
 			confirmingDeleteMemoryDocId = null;
@@ -446,9 +455,10 @@
 	const unackedAwarenessCount = $derived(
 		awarenessAttentionCount(missionStore.snapshot.memory_awareness_events)
 	);
-	const pendingProposalsCount = $derived(
-		missionStore.snapshot.memory_proposals.filter((p) => p.status === 'pending').length
+	const proposalGroups = $derived(
+		filterMemoryProposals(missionStore.snapshot.memory_proposals, missionStore.snapshot.memory_awareness_events)
 	);
+	const pendingProposalsCount = $derived(proposalGroups.Open.length);
 	const telemetryRollup = $derived(
 		computeTelemetryRollup(missionStore.snapshot.telemetry_summaries)
 	);
@@ -460,10 +470,13 @@
 			memoryResultsSnapshotGen === missionStore.snapshotGeneration &&
 			memoryResultsDocsRev === currentMemoryDocsRev
 	);
-	const baseMemoryDocs = $derived(
+	const searchDocs = $derived(
 		hasFreshSearchResults && memoryResults !== null
 			? memoryResults
 			: missionStore.snapshot.memory_docs
+	);
+	const baseMemoryDocs = $derived(
+		filterMemoryDocsByScope(searchDocs, activeMemoryScope, missionStore.snapshot)
 	);
 	const displayedMemoryDocs = $derived(
 		filterMemoryDocs(baseMemoryDocs, activeMemoryLayer, activeSourceKind)
@@ -864,6 +877,12 @@
 	</div>
 
 	<!-- PILLAR 0: PROJECTS & REPOSITORY SETTINGS -->
+	{#if activeTab !== 'projects' && missionStore.snapshot.projects.length === 0}
+		<p class="rounded-lg border border-ctp-surface1 bg-ctp-mantle px-4 py-3 text-xs text-ctp-subtext1">
+			No projects yet. <a class="text-ctp-lavender hover:underline" href="/hub?tab=projects">Add your first project</a> to start running requirements.
+		</p>
+	{/if}
+
 	{#if activeTab === 'projects'}
 		<ProjectSettingsPanel
 			createTrigger={newProjectTrigger}
@@ -992,6 +1011,10 @@
 						</span>
 					</div>
 				</div>
+			{:else}
+				<p class="col-span-full rounded-xl border border-ctp-surface0 bg-ctp-mantle p-6 text-xs text-ctp-subtext1">
+					No personas configured. Select <strong>+ New Persona</strong> to define instructions and tools for a stage.
+				</p>
 			{/each}
 		</div>
 
@@ -1684,7 +1707,7 @@
 									</div>
 								</div>
 
-								<pre class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-status-green overflow-x-auto whitespace-pre-wrap">{ev.diff_markdown}</pre>
+								<MarkdownView content={ev.diff_markdown} title="Awareness Feed" subtitle={ev.rel_path} promotionDiff forcePopup />
 
 								{#if ev.status === 'indexed'}
 									<div class="flex flex-wrap items-center gap-2">
@@ -1720,14 +1743,28 @@
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-status-yellow">
 						Memory Promotion Proposals ({missionStore.snapshot.memory_proposals.length})
 					</h2>
-					{#each missionStore.snapshot.memory_proposals as mp (mp.id)}
+					<div role="group" aria-label="Proposal status" class="flex flex-wrap gap-1.5 text-[11px]">
+						{#each PROPOSAL_TABS as tab}
+							<button
+								type="button"
+								aria-pressed={proposalTab === tab}
+								onclick={() => (proposalTab = tab)}
+								class="rounded-md border px-2.5 py-1 transition cursor-pointer {proposalTab === tab
+									? 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender'
+									: 'border-ctp-surface0 bg-ctp-mantle text-ctp-subtext0 hover:text-ctp-text'}"
+							>
+								{tab} ({proposalGroups[tab].length})
+							</button>
+						{/each}
+					</div>
+					{#each proposalGroups[proposalTab] as mp (mp.id)}
 						<div class="rounded-xl border border-ctp-yellow/40 bg-ctp-mantle p-4 text-xs space-y-2">
 							<div class="flex items-center justify-between gap-2">
 								<span class="font-mono text-ctp-status-yellow">[{mp.target_layer}] {mp.target_path}</span>
-								<span class="uppercase font-mono text-[10px] text-ctp-subtext0">{mp.status}</span>
+								<span class="uppercase font-mono text-[10px] text-ctp-subtext0">{proposalGroups.Edited.includes(mp) ? 'Edited' : mp.status}</span>
 							</div>
 							<p class="text-ctp-subtext1">{mp.rationale}</p>
-							<pre class="rounded-lg border border-ctp-surface0 bg-ctp-base p-2.5 font-mono text-[11px] text-ctp-status-green overflow-x-auto">{mp.diff_markdown}</pre>
+							<MarkdownView content={mp.diff_markdown} title="Memory Promotion Proposal" subtitle={mp.target_path} promotionDiff forcePopup />
 							{#if mp.status === 'pending'}
 								<div class="flex gap-2">
 									<button
@@ -1749,6 +1786,8 @@
 								</div>
 							{/if}
 						</div>
+					{:else}
+						<p class="text-xs text-ctp-subtext0">No {proposalTab.toLowerCase()} proposals.</p>
 					{/each}
 				</div>
 			{/if}
@@ -1759,6 +1798,16 @@
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
 						6-Dimension Orthogonal Memory Explorer (SQLite FTS5)
 					</h2>
+					<label class="flex items-center gap-2 text-xs text-ctp-subtext1">
+						Scope
+						<select bind:value={activeMemoryScope} class="rounded-md border border-ctp-surface1 bg-ctp-mantle px-2 py-1 text-ctp-text">
+							<option value="all">All Scopes</option>
+							<option value="global">Global</option>
+							{#each missionStore.snapshot.projects as project (project.id)}
+								<option value={`project:${project.id}`}>Project: {project.name}</option>
+							{/each}
+						</select>
+					</label>
 					<div class="flex flex-wrap gap-1.5 text-[11px]">
 						{#each [
 							{ id: 'all', label: 'All Sources' },
@@ -1896,7 +1945,7 @@
 									title={doc.title}
 									subtitle={`${doc.layer} · ${doc.rel_path}`}
 									compact
-									allowPopup
+									forcePopup
 									maxHeightClass="max-h-48"
 								/>
 							</div>
@@ -2383,6 +2432,12 @@
 								</td>
 								<td class="px-4 py-2.5 text-right font-mono text-ctp-subtext1">
 									{t.retry_count}
+								</td>
+							</tr>
+						{:else}
+							<tr>
+								<td colspan="7" class="p-6 text-center text-ctp-subtext1">
+									No telemetry yet. Token usage and costs appear here when runs report them.
 								</td>
 							</tr>
 						{/each}

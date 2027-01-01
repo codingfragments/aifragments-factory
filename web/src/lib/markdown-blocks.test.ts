@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { isSafeMarkdownHref, parseSafeMarkdownBlocks } from './markdown-blocks';
+import { isSafeMarkdownHref, parseSafeMarkdownBlocks, promotionMarkdown } from './markdown-blocks';
+
+it('renders addition-only promotion headings without dropping mixed diff content', () => {
+	expect(promotionMarkdown('+ ## Title\n+\n+ Body')).toBe('## Title\n\nBody');
+	for (const input of ['## Note\n+ bullet', '- old\n+ new', '@@ -1 +1 @@\n+ foo']) {
+		expect(promotionMarkdown(input)).toBe(input);
+	}
+});
 
 describe('parseSafeMarkdownBlocks (XSS-safe universal renderer)', () => {
 	it('parses headings, bullet/task lists, inline code/bold/italic/safe links, tables, blockquotes, and fenced code blocks without HTML injection', () => {
