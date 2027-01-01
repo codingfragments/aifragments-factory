@@ -3,6 +3,93 @@ import { resolveDefaultApiBase } from './api';
 import { createStaticDemoSnapshot } from './demo-snapshot';
 import { FactoryMissionStore } from './store.svelte';
 
+describe('intake and archive mutations', () => {
+	const sync = {
+		project_id: 'proj-atlas',
+		plugin_id: 'issues',
+		config: {},
+		limit: null,
+		target_repo_ids: ['repo-atlas-api'],
+		preferred_workflow_id: null,
+		dry_run: false,
+		reset_cursor: false
+	};
+
+	it('previews and imports once, patches per row, restores and starts offline', async () => {
+		const fetch = vi.fn();
+		vi.stubGlobal('fetch', fetch);
+		const store = new FactoryMissionStore();
+		store.enableStaticDemoMode();
+		const size = store.snapshot.requirements.length;
+		await store.syncTracker({ ...sync, dry_run: true });
+		expect(store.snapshot.requirements.length).toBe(size);
+		const {
+			items: [req]
+		} = await store.syncTracker(sync);
+		expect((await store.syncTracker(sync)).skipped).toBe(1);
+		expect(store.snapshot.requirements.length).toBe(size + 1);
+		const results = await store.bulkPatchRequirements([req.id, 'gone'], {
+			priority: 'high',
+			preferred_workflow_id: 'bugfix-fast-v2'
+		});
+		expect(results[0].error).toBeUndefined();
+		expect(results[1].error).toContain('not found');
+		expect(req.priority).toBe('high');
+		await store.bulkPatchRequirements([req.id], { archive: true });
+		expect(await store.unarchiveRequirement(req.id)).toBe(true);
+		expect(await store.unarchiveRequirement(req.id)).toBe(false);
+		const id = await store.startQueuedRequirement(req.id);
+		expect(store.snapshot.runs.find((r) => r.id === id)).toMatchObject({
+			requirement_id: req.id,
+			workflow_id: 'bugfix-fast-v2',
+			current_stage: 'enqueue'
+		});
+		await expect(store.startQueuedRequirement(req.id)).rejects.toThrow();
+		await store.archiveRequirement(req.id);
+		expect(await store.unarchiveRequirement(req.id)).toBe(false);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('uses encoded live endpoints, keeps partial failures and refreshes once per mutation', async () => {
+		const store = new FactoryMissionStore();
+		const refresh = vi.spyOn(store, 'refreshState').mockResolvedValue();
+		const fetch = vi.fn(async (url: string) =>
+			url.endsWith('/bad')
+				? new Response('conflict', { status: 409 })
+				: Response.json({ run_id: 'run', ok: true })
+		);
+		vi.stubGlobal('fetch', fetch);
+		await store.syncTracker({ ...sync, dry_run: true });
+		expect(refresh).not.toHaveBeenCalled();
+		await store.syncTracker(sync);
+		expect(await store.unarchiveRequirement('a/b')).toBe(true);
+		expect(await store.startQueuedRequirement('a/b')).toBe('run');
+		const rows = await store.bulkPatchRequirements(['ok', 'bad', 'ok'], { archive: true });
+		expect(rows).toEqual([{ id: 'ok' }, { id: 'bad', error: expect.any(String) }]);
+		expect(refresh).toHaveBeenCalledTimes(4);
+		expect(fetch.mock.calls.map(([url]) => url.split('/requirements/')[1])).toEqual([
+			'sync-tracker',
+			'sync-tracker',
+			'a%2Fb/unarchive',
+			'a%2Fb/start',
+			'ok',
+			'bad'
+		]);
+		expect(fetch).toHaveBeenLastCalledWith(
+			expect.any(String),
+			expect.objectContaining({ method: 'PATCH', body: '{"archive":true}' })
+		);
+	});
+
+	it('discards a start completion after switching to demo', async () => {
+		const store = new FactoryMissionStore();
+		vi.stubGlobal('fetch', async () => Response.json({ run_id: 'late' }));
+		const pending = store.startQueuedRequirement('id');
+		store.enableStaticDemoMode();
+		await expect(pending).rejects.toThrow('Connection mode changed');
+	});
+});
+
 class FakeEventSource {
 	static instances: FakeEventSource[] = [];
 	url: string;

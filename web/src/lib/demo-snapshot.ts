@@ -300,6 +300,49 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_harness_id: null,
 				external_metadata_json: null,
 				created_at_ms: BASE + 35_000
+			},
+			{
+				id: 'req-atlas-timeout',
+				project_id: 'proj-atlas',
+				slug: 'checkout-timeout',
+				title: 'Investigate checkout timeouts',
+				description: 'Review slow payment callbacks.',
+				target_repo_ids: ['repo-atlas-api'],
+				workflow_family: 'feature-sdlc',
+				status: 'queued',
+				external_ref: {
+					source_plugin: 'demo-tracker',
+					external_id: '18',
+					external_key: 'AT-18',
+					external_url: 'https://example.org/issues/18'
+				},
+				work_kind: 'bug',
+				priority: 'urgent',
+				labels: ['billing'],
+				preferred_workflow_id: 'bugfix-fast-v2',
+				preferred_workflow_params: {},
+				preferred_harness_id: null,
+				external_metadata_json: null,
+				created_at_ms: BASE + 36_000
+			},
+			{
+				id: 'req-atlas-legacy',
+				project_id: 'proj-atlas',
+				slug: 'legacy-export',
+				title: 'Restore legacy export',
+				description: 'Superseded by reporting API.',
+				target_repo_ids: ['repo-atlas-web'],
+				workflow_family: 'feature-sdlc',
+				status: 'archived',
+				external_ref: null,
+				work_kind: 'feature',
+				priority: 'low',
+				labels: ['reporting'],
+				preferred_workflow_id: null,
+				preferred_workflow_params: {},
+				preferred_harness_id: null,
+				external_metadata_json: null,
+				created_at_ms: BASE + 37_000
 			}
 		],
 		runs: [
@@ -502,6 +545,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 			},
 			{
 				id: 'run-m0-domain',
+				archived_at_ms: BASE + 55_000,
 				requirement_id: 'req-m0-domain',
 				workflow_id: 'default-sdlc-v1',
 				workflow_yaml: 'id: default-sdlc-v1\n',

@@ -85,6 +85,8 @@ import type {
 	StageTerminalResponse,
 	StartHarnessTestRequest,
 	StartHarnessTestResponse,
+	SyncTrackerRequest,
+	SyncTrackerResponse,
 	StartQueuedRequirementRequest,
 	StartRequirementRequest,
 	StartRequirementResponse,
@@ -444,6 +446,49 @@ export const factoryApi = {
 		if (params.source) qs.set('source', params.source);
 		const suffix = qs.toString() ? `?${qs.toString()}` : '';
 		return fetchJson<ListRequirementsResponse>(`${base}/api/requirements${suffix}`, { signal });
+	},
+
+	async syncTracker(payload: SyncTrackerRequest, base = DEFAULT_API_BASE, signal?: AbortSignal) {
+		return fetchJson<SyncTrackerResponse>(`${base}/api/requirements/sync-tracker`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
+			signal
+		});
+	},
+
+	async unarchiveRequirement(id: string, base = DEFAULT_API_BASE, signal?: AbortSignal) {
+		// State is read back from the authoritative snapshot, not the mutation acknowledgement.
+		await fetchJson(`${base}/api/requirements/${encodeURIComponent(id)}/unarchive`, {
+			method: 'POST',
+			body: '{}',
+			signal
+		});
+	},
+
+	async bulkPatchRequirements(
+		ids: readonly string[],
+		patch: PatchRequirementRequest,
+		base = DEFAULT_API_BASE,
+		signal?: AbortSignal
+	) {
+		const results: { id: string; error?: string }[] = [];
+		const unique = [...new Set(ids)];
+		// Bound concurrency even for large tracker imports. Preserve the input order for retries.
+		for (let i = 0; i < unique.length; i += 6) {
+			signal?.throwIfAborted();
+			const batch = await Promise.all(
+				unique.slice(i, i + 6).map(async (id) => {
+					try {
+						await factoryApi.patchRequirement(id, patch, base, signal);
+						return { id };
+					} catch (error) {
+						return { id, error: String(error) };
+					}
+				})
+			);
+			results.push(...batch);
+		}
+		return results;
 	},
 
 	async patchRequirement(
