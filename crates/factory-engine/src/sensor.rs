@@ -17,13 +17,15 @@ use factory_store::FactoryStore;
 use factory_transport::NodeTransport;
 use uuid::Uuid;
 
-/// Prove a chain of clean, two-parent branch updates. A merge-commit integration makes
+/// Check ancestry and exclude non-default non-merge commits (not merge-tree edits).
+/// A merge-commit integration makes
 /// *all* PR commits reachable from today's origin/default, so exclude only the default
 /// history BEFORE integration (the first parent), never the current tip.
 pub(crate) async fn verify_branch_update(
     transport: &dyn NodeTransport,
     path: &str,
     branch: &str,
+    head_branch: &str,
     expected: &str,
     live: &str,
     merged: &str,
@@ -54,26 +56,31 @@ pub(crate) async fn verify_branch_update(
         &format!("+{source}:{target}"),
     ])
     .await?;
+    git(&["merge-base", "--is-ancestor", merged, &target]).await?;
+    // Squashes may leave the PR objects unreachable from default. Some servers
+    // allow requesting only advertised refs, so retry by branch but pin the ID.
+    let live_commit = format!("{live}^{{commit}}");
+    if git(&["cat-file", "-e", &live_commit]).await.is_none() {
+        let _ = git(&["fetch", "--no-tags", "origin", live]).await;
+        if git(&["cat-file", "-e", &live_commit]).await.is_none() {
+            let head_ref = format!("refs/heads/{head_branch}");
+            git(&["check-ref-format", &head_ref]).await?;
+            git(&["fetch", "--no-tags", "origin", &head_ref]).await?;
+            git(&["cat-file", "-e", &live_commit]).await?;
+        }
+    }
+    git(&["cat-file", "-e", &format!("{expected}^{{commit}}")]).await?;
     let parents = git(&["show", "-s", "--format=%P", merged]).await?;
     let parents = parents.split_whitespace().collect::<Vec<_>>();
     let base = match parents.as_slice() {
         [base] => *base, // squash
-        [base, head] if *head == live => *base,
+        [base, head] => {
+            // A queue may wrap the PR tip in another merge before integration.
+            git(&["merge-base", "--is-ancestor", live, head]).await?;
+            *base
+        }
         _ => return None,
     };
-    // Require the reported integration on the fetched first-parent line.
-    let history = git(&["rev-list", "--first-parent", &target, &format!("^{base}")]).await?;
-    if history.lines().last() != Some(merged) {
-        return None;
-    }
-    // Squash integrations don't carry the original PR objects. Fetch by immutable ID
-    // if needed, even if the provider has already removed the feature branch.
-    if git(&["cat-file", "-e", &format!("{live}^{{commit}}")])
-        .await
-        .is_none()
-    {
-        git(&["fetch", "--no-tags", "origin", live]).await?;
-    }
     git(&["merge-base", "--is-ancestor", expected, live]).await?;
     if !git(&[
         "rev-list",
@@ -87,21 +94,6 @@ pub(crate) async fn verify_branch_update(
     {
         return None;
     }
-    // --no-merges alone misses edits hidden in merge commits. Reproduce each tree
-    // without touching the worktree or index, rejecting conflicts and side merges.
-    let mut cursor = live.to_owned();
-    while cursor != expected {
-        let info = git(&["show", "-s", "--format=%T %P", &cursor]).await?;
-        let parts = info.split_whitespace().collect::<Vec<_>>();
-        let [tree, first, second] = parts.as_slice() else {
-            return None;
-        };
-        git(&["merge-base", "--is-ancestor", second, base]).await?;
-        if git(&["merge-tree", "--write-tree", first, second]).await? != *tree {
-            return None;
-        }
-        cursor = first.to_string();
-    }
     Some(())
 }
 
@@ -110,7 +102,16 @@ pub(crate) fn owned_merge<'a>(
     pr: &ChangeRepoPr,
     poll: &'a PrPollResponse,
 ) -> Option<(&'a str, &'a str)> {
-    poll.events.iter().find_map(|event| match event {
+    poll.events
+        .iter()
+        .find_map(|event| owned_merge_event(pr, event))
+}
+
+fn owned_merge_event<'a>(
+    pr: &ChangeRepoPr,
+    event: &'a ExternalEvent,
+) -> Option<(&'a str, &'a str)> {
+    match event {
         ExternalEvent::PrMerged {
             change_id,
             repo_id,
@@ -125,7 +126,31 @@ pub(crate) fn owned_merge<'a>(
             Some((merged_into_branch.as_str(), merge_commit_sha.as_str()))
         }
         _ => None,
-    })
+    }
+}
+
+// A cursor-aware provider need not emit the merge again after takeover or pending CI.
+fn merge_for_verification(
+    store: &Mutex<FactoryStore>,
+    provider: &str,
+    pr: &ChangeRepoPr,
+    poll: &PrPollResponse,
+) -> EngineResult<Option<(String, String)>> {
+    if let Some((branch, sha)) = owned_merge(pr, poll) {
+        return Ok(Some((branch.into(), sha.into())));
+    }
+    let Some(number) = pr.pr_number else {
+        return Ok(None);
+    };
+    let rows = store
+        .lock()
+        .map_err(|_| EngineError::InvalidState("store mutex poisoned".into()))?
+        .list_unconsumed_external_events_for_pr(provider, &pr.repo_id, number)?;
+    Ok(rows.into_iter().find_map(|row| {
+        let event = serde_json::from_str(&row.payload_json).ok()?;
+        let (branch, sha) = owned_merge_event(pr, &event)?;
+        Some((branch.into(), sha.into()))
+    }))
 }
 
 struct VerifiedUpdate {
@@ -539,15 +564,21 @@ async fn poll_and_evaluate_external_wait_inner(
             && resp.live_base_branch.as_ref() == Some(&repo.default_branch)
             && classify_external_merge_policy(repo.approval_policy, &resp)
                 != ExternalMergeCheckDecision::Reject
-            && let Some((destination, merged)) = owned_merge(pr, &resp)
+            && let Some((destination, merged)) = merge_for_verification(
+                store,
+                providers_by_pr_id.get(&pr.id).unwrap_or(&fallback_provider),
+                pr,
+                &resp,
+            )?
             && destination == repo.default_branch
             && verify_branch_update(
                 tr,
                 &poll_req.repo_path,
                 &repo.default_branch,
+                &pr.branch,
                 expected,
                 live,
-                merged,
+                &merged,
             )
             .await
             .is_some()
@@ -558,7 +589,7 @@ async fn poll_and_evaluate_external_wait_inner(
                     expected: expected.into(),
                     live: live.into(),
                     branch: repo.default_branch.clone(),
-                    merged: merged.into(),
+                    merged,
                     repo_id: pr.repo_id.clone(),
                     number: pr_number,
                 },

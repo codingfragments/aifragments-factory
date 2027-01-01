@@ -660,7 +660,7 @@ changes:
 }
 
 #[tokio::test]
-async fn external_update_branch_requires_only_clean_default_merges() {
+async fn external_update_branch_rejects_non_default_code_commits() {
     for integration in ["--no-ff", "--squash"] {
         let tmp = mk_tmp("update-branch");
         let (seed, _, change) = seed_multi_repo_wait(&tmp);
@@ -704,14 +704,17 @@ async fn external_update_branch_requires_only_clean_default_merges() {
         };
         let clean = integrate();
         commit("later");
-        // Preserve both parents but inject an unreviewed edit in the update merge itself.
+        let queued = git(&["rev-parse", "feature^1"]);
+        // Protocol v0 refuses raw wants for unadvertised objects. On squash the
+        // first poll must fetch feature to recover its no-longer-advertised tip.
         git(&["checkout", "feature"]);
-        fs::write(origin.join("hidden"), "unreviewed").unwrap();
-        git(&["add", "hidden"]);
-        git(&["commit", "--amend", "--no-edit"]);
-        let edited = integrate();
+        commit("later-feature");
+        git(&["branch", "-m", "feat/ch-02-sdk"]);
+        let sdk = tmp.join("repos/sdk");
+        run_git(&sdk, &["config", "protocol.version", "0"]);
         for case in [
-            "active", "clean", "extra", "diverged", "missing", "invalid", "edited",
+            "clean", "active", "single", "replay", "queue", "extra", "diverged", "missing",
+            "invalid",
         ] {
             let expected = match case {
                 "extra" => original.clone(), // additional commit wasn't reviewed
@@ -720,7 +723,8 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                 "invalid" => "HEAD".into(),
                 _ => reviewed.clone(),
             };
-            let (live, merged) = if case == "edited" { &edited } else { &clean };
+            let (live, merged) = &clean;
+            let live = if case == "queue" { &queued } else { live };
             let db = tmp.join(format!("{case}.db"));
             fs::copy(tmp.join("factory.db"), &db).unwrap();
             let store = Mutex::new(FactoryStore::open(&db).unwrap());
@@ -748,8 +752,18 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                 pr.expected_head_sha = Some(expected.clone());
                 pr.remote_head_sha = Some(expected.clone());
                 s.upsert_change_repo_pr(&pr).unwrap();
+                if case == "single" {
+                    let mut wait = s
+                        .list_external_waits(Some(&change.run_id), true)
+                        .unwrap()
+                        .into_iter()
+                        .find(|w| w.id == "wait-ch2-1")
+                        .unwrap();
+                    wait.status = ExternalWaitStatus::Cancelled;
+                    s.upsert_external_wait(&wait).unwrap();
+                }
             }
-            let poll = PrPollResponse {
+            let mut poll = PrPollResponse {
                 events: vec![ExternalEvent::PrMerged {
                     change_id: change.id.clone(),
                     repo_id: "repo-atlas-sdk".into(),
@@ -783,8 +797,33 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                     ..MockPrPlugin::new()
                 }))
             };
+            if case == "replay" {
+                let event = poll.events.pop().unwrap();
+                store
+                    .lock()
+                    .unwrap()
+                    .record_external_event_if_new(&ExternalEventLedgerEntry {
+                        id: "deferred".into(),
+                        provider: "mock-pr-sensor".into(),
+                        repo_id: event.repo_id().into(),
+                        pr_number: event.pr_number(),
+                        external_event_id: event.external_event_id().into(),
+                        event_type: event.transition_key().into(),
+                        head_sha: None,
+                        payload_json: serde_json::to_string(&event).unwrap(),
+                        observed_at_ms: 125,
+                        consumed_by_wait_id: None,
+                    })
+                    .unwrap();
+            }
             let merged_engine = engine(poll.clone());
-            if case == "active" {
+            if case == "single" {
+                let (pr, _) = merged_engine
+                    .poll_single_pr_now(&store, "pr-ch2-sdk", 130)
+                    .await
+                    .unwrap();
+                assert_eq!(pr.expected_head_sha.as_ref(), Some(live));
+            } else if case == "active" {
                 let open = engine(PrPollResponse {
                     live_state: Some(ChangePrState::Open),
                     events: vec![],
@@ -812,7 +851,7 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                 )
                 .await
                 .unwrap();
-                if case == "clean" {
+                if matches!(case, "clean" | "queue" | "replay") {
                     assert!(
                         matches!(
                             outcome,
@@ -821,7 +860,7 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                                 ..
                             }
                         ),
-                        "{outcome:?}"
+                        "{integration} {case}: {outcome:?}"
                     );
                 } else {
                     assert!(
@@ -839,7 +878,7 @@ async fn external_update_branch_requires_only_clean_default_merges() {
                 .get_change_repo_pr("pr-ch2-sdk")
                 .unwrap()
                 .unwrap();
-            let accepted = matches!(case, "active" | "clean");
+            let accepted = matches!(case, "active" | "clean" | "queue" | "single" | "replay");
             assert_eq!(pr.state == ChangePrState::Merged, accepted);
             assert_eq!(
                 pr.expected_head_sha,

@@ -6373,6 +6373,7 @@ impl FactoryEngine {
                 self.transport.as_ref(),
                 repo_path,
                 &repo.default_branch,
+                &pr.branch,
                 recorded_sha,
                 live_head,
                 merge_sha,
