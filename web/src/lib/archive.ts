@@ -1,5 +1,5 @@
 import type { FactorySnapshot } from './generated';
-import { matchesRequirement } from './intake';
+import { matchesFuzzyQuery, matchesRequirement, projectSearchFields } from './intake';
 
 export interface ArchiveFilters {
 	projectId?: string;
@@ -12,6 +12,7 @@ export function partitionArchive(
 	filters: ArchiveFilters = {},
 	now = Date.now()
 ) {
+	const fields = projectSearchFields(snapshot.projects);
 	const byId = new Map(snapshot.requirements.map((req) => [req.id, req]));
 	const started = new Set(snapshot.runs.map((run) => run.requirement_id));
 	const days = { all: Infinity, '24h': 1, '7d': 7, '30d': 30 }[filters.range ?? 'all'];
@@ -22,7 +23,9 @@ export function partitionArchive(
 			timestamp >= since &&
 			(!filters.projectId || req?.project_id === filters.projectId) &&
 			(!filters.query ||
-				(req ? matchesRequirement(req, filters.query, ...extra) : extra.includes(filters.query)))
+				(req
+					? matchesRequirement(req, filters.query, ...(fields.get(req.project_id) ?? []), ...extra)
+					: matchesFuzzyQuery(filters.query, [id, ...extra])))
 		);
 	};
 	const runs = snapshot.runs.filter(

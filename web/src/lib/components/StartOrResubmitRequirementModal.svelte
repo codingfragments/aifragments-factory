@@ -52,10 +52,7 @@
 		const valid = new Set(projectRepos.map((r) => r.id));
 		selectedRepoIds = requirement.target_repo_ids.filter((id) => valid.has(id));
 		resubmitMissingRepos = requirement.target_repo_ids.filter((id) => !valid.has(id));
-		const preferred = requirement.preferred_workflow_id;
-		if (preferred && !missionStore.workflows.some((w) => w.id === preferred))
-			resubmitUnavailableWorkflowId = preferred;
-		else newWorkflowOverrideId = preferred;
+		predecessorWorkflowId = requirement.preferred_workflow_id?.trim() || null;
 	});
 	function showModal(dialog: HTMLDialogElement) {
 		dialog.showModal();
@@ -64,7 +61,7 @@
 	let selectedProjectId = $state('');
 	let selectedRepoIds = $state<string[]>([]);
 	let selectedWorkKind = $state<RequirementWorkKind>('story');
-	let newWorkflowOverrideId = $state<string | null>(null);
+	let chosenWorkflowId = $state<string | null>(null);
 	let selectedHarnessOverrideId = $state<string>('');
 	let selectedTargetNodeRef = $state<string>('');
 	let newReqTitle = $state('');
@@ -72,7 +69,23 @@
 	let resubmitParentTitle = $state<string | null>(null);
 	let resubmitNotes = $state('');
 	let resubmitMissingRepos = $state<string[]>([]);
-	let resubmitUnavailableWorkflowId = $state<string | null>(null);
+	const catalogReady = $derived(
+		missionStore.staticMode ||
+			(missionStore.connected && missionStore.workflowsLoaded && !missionStore.workflowsError)
+	);
+	let predecessorWorkflowId = $state<string | null>(null);
+	const resubmitUnavailableWorkflowId = $derived(
+		catalogReady &&
+			predecessorWorkflowId &&
+			predecessorWorkflowId !== 'default-sdlc-v1' &&
+			!missionStore.workflows.some((w) => w.id === predecessorWorkflowId)
+			? predecessorWorkflowId
+			: null
+	);
+	const newWorkflowOverrideId = $derived(
+		chosenWorkflowId ??
+			(catalogReady && !resubmitUnavailableWorkflowId ? predecessorWorkflowId : null)
+	);
 	const resubmitNeedsWorkflowReplacement = $derived(
 		resubmitUnavailableWorkflowId != null && !newWorkflowOverrideId
 	);
@@ -93,10 +106,6 @@
 	let liveEffectiveDeliveryByRepo = $state<Record<string, EffectiveRepoDeliveryInfo>>({});
 	const prPluginActive = $derived(isPrPluginActiveInSnapshot(missionStore.snapshot));
 
-	const catalogReady = $derived(
-		missionStore.staticMode ||
-			(missionStore.connected && missionStore.workflowsLoaded && !missionStore.workflowsError)
-	);
 	const selectedProject = $derived(
 		missionStore.snapshot.projects.find((p) => p.id === selectedProjectId) ?? null
 	);
@@ -175,7 +184,7 @@
 			? resolveWorkflowParams(
 					selectedWorkflowSpec,
 					selectedProject?.workflow_param_defaults ?? {},
-					{},
+					requirement?.preferred_workflow_params ?? {},
 					newWorkflowPresetId,
 					newWorkflowParamOverrides
 				)
@@ -269,7 +278,7 @@
 			resubmitParentTitle = null;
 			resubmitNotes = '';
 			resubmitMissingRepos = [];
-			resubmitUnavailableWorkflowId = null;
+			predecessorWorkflowId = null;
 		}
 		newReqError = null;
 	}
@@ -292,18 +301,13 @@
 		const preferredRepos = originalRepos.filter((id) => projRepoIds.includes(id));
 		const missingRepos = originalRepos.filter((id) => !projRepoIds.includes(id));
 
-		const wfAvailable =
-			parentRun.workflow_id === 'default-sdlc-v1' ||
-			missionStore.workflows.some((w) => w.id === parentRun.workflow_id);
-
 		selectedProjectId = projId;
 		// PR 3 P1 #5: NEVER silently broaden scope to all project repos if original targets are missing!
 		selectedRepoIds = preferredRepos;
 		resubmitMissingRepos = missingRepos;
 		selectedWorkKind = parentReq?.work_kind ?? 'story';
 		// PR 3 P1 #6: Surface unavailable custom/file-based predecessor workflows explicitly!
-		newWorkflowOverrideId = wfAvailable ? parentRun.workflow_id : null;
-		resubmitUnavailableWorkflowId = wfAvailable ? null : parentRun.workflow_id;
+		predecessorWorkflowId = parentRun.workflow_id;
 		selectedHarnessOverrideId = parentRun.harness_id || '';
 		selectedTargetNodeRef = '';
 		newReqTitle = parentReq?.title ?? parentRun.id;
@@ -522,7 +526,7 @@
 							value={resubmitNeedsWorkflowReplacement ? '' : selectedWorkflowId}
 							onchange={(e) => {
 								const val = (e.currentTarget as HTMLSelectElement).value;
-								newWorkflowOverrideId = val || null;
+								chosenWorkflowId = val || null;
 							}}
 							class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 						>

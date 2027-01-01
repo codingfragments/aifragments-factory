@@ -7,14 +7,14 @@ export function queuedRequirements(snapshot: FactorySnapshot) {
 }
 
 export function sourcePlugin(req: Requirement) {
-	return req.external_ref?.source_plugin.trim().toLowerCase() || 'local';
+	return req.external_ref?.source_plugin.trim().toLowerCase() || 'manual';
 }
 
 /** Mirror the queued start endpoint's v2 fallback for legacy project defaults. */
 export function queuedWorkflowId(req: Requirement, projectDefault?: string) {
 	const id = projectDefault?.trim();
 	return (
-		req.preferred_workflow_id?.trim() ?? (!id || id === 'default-sdlc-v1' ? 'feature-sdlc-v2' : id)
+		req.preferred_workflow_id?.trim() || (!id || id === 'default-sdlc-v1' ? 'feature-sdlc-v2' : id)
 	);
 }
 
@@ -26,7 +26,7 @@ export function resolveQueuedWorkflow(
 ) {
 	const project = snapshot.projects.find((p) => p.id === req.project_id);
 	const id = queuedWorkflowId(req, project?.workflow_id);
-	const source = req.preferred_workflow_id != null ? 'explicit' : 'project';
+	const source = req.preferred_workflow_id?.trim() ? 'explicit' : 'project';
 	const spec = workflows.find((w) => w.id === id);
 	let warning: string | null = null;
 	if (!project) warning = 'Project unavailable';
@@ -51,9 +51,14 @@ export function resolveQueuedWorkflow(
 	return { id, source, warning, ready: warning === null } as const;
 }
 
+export function projectSearchFields(projects: FactorySnapshot['projects']) {
+	return new Map(projects.map((p) => [p.id, [p.name, p.slug]]));
+}
+
 export function matchesRequirement(req: Requirement, query: string, ...extra: string[]) {
-	const fields = [
+	return matchesFuzzyQuery(query, [
 		req.id,
+		req.slug,
 		req.title,
 		req.description,
 		req.external_ref?.external_key,
@@ -62,7 +67,12 @@ export function matchesRequirement(req: Requirement, query: string, ...extra: st
 		req.preferred_workflow_id,
 		...req.labels,
 		...extra
-	].map((s) => s?.toLowerCase() ?? '');
+	]);
+}
+
+export function matchesFuzzyQuery(query: string, values: (string | null | undefined)[]) {
+	if (!query.trim()) return true;
+	const fields = values.map((s) => s?.toLowerCase() ?? '');
 	return query
 		.toLowerCase()
 		.trim()
@@ -89,7 +99,12 @@ export interface IntakeFilters {
 	sort?: 'newest' | 'oldest' | 'priority' | 'title';
 }
 
-export function filterIntake(items: readonly Requirement[], f: IntakeFilters) {
+export function filterIntake(
+	items: readonly Requirement[],
+	f: IntakeFilters,
+	projects: FactorySnapshot['projects']
+) {
+	const fields = projectSearchFields(projects);
 	const rank = { urgent: 0, high: 1, normal: 2, low: 3 };
 	return items
 		.filter(
@@ -99,7 +114,7 @@ export function filterIntake(items: readonly Requirement[], f: IntakeFilters) {
 				(!f.workKind || req.work_kind === f.workKind) &&
 				(!f.label || req.labels.includes(f.label)) &&
 				(!f.source || sourcePlugin(req) === f.source) &&
-				(!f.query || matchesRequirement(req, f.query))
+				(!f.query || matchesRequirement(req, f.query, ...(fields.get(req.project_id) ?? [])))
 		)
 		.sort((a, b) => {
 			if (f.sort === 'title') return a.title.localeCompare(b.title);

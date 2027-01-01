@@ -19,6 +19,21 @@ it('counts archived runs once, never their backing requirement, including multip
 	expect(partitionArchive(snapshot, { projectId: 'removed' }).total).toBe(0);
 });
 
+it('searches project names and slugs and fuzzy matches orphaned runs', () => {
+	const snapshot = createStaticDemoSnapshot();
+	const { runs, requirements } = partitionArchive(snapshot);
+	const project = snapshot.projects.find((p) => p.id === requirements[0].project_id)!;
+	project.name = 'Quartz';
+	project.slug = 'zircon';
+	expect(partitionArchive(snapshot, { query: 'qrtz zrcn' }).requirements).toEqual(requirements);
+	runs[0].id = 'orphaned-run';
+	runs[0].archived_at_ms = Date.now();
+	runs[0].requirement_id = 'missing';
+	for (const query of ['ORphn RN', '   ', 'phan'])
+		expect(partitionArchive(snapshot, { query }).runs).toEqual(runs);
+	expect(partitionArchive(snapshot, { query: 'unmatched' }).runs).toEqual([]);
+});
+
 it.each([
 	['24h', 1],
 	['7d', 7],

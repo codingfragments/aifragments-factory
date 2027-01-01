@@ -69,11 +69,12 @@
 			: []
 	);
 	// Start with the same project default as one-click Start, not the work-kind suggestion.
-	const inheritedId = $derived(
-		startQueuedReq && !startQueuedReq.preferred_workflow_id
-			? queuedWorkflowId(startQueuedReq, queuedProject?.workflow_id)
-			: null
-	);
+	const inheritedId = $derived.by(() => {
+		if (!catalogReady || !startQueuedReq || startQueuedReq.preferred_workflow_id?.trim())
+			return null;
+		const candidate = queuedWorkflowId(startQueuedReq, queuedProject?.workflow_id);
+		return missionStore.workflows.some((w) => w.id === candidate) ? candidate : null;
+	});
 	const queuedSelection = $derived(
 		startQueuedReq
 			? resolveWorkflowSelection({
