@@ -2052,7 +2052,7 @@
 					<input
 						type="text"
 						bind:value={hRefreshPresetsText}
-						placeholder="pareto, all"
+						placeholder="e.g. preset-a, preset-b"
 						class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-[11px]"
 					/>
 				</label>
@@ -2142,7 +2142,7 @@
 						<input
 							type="text"
 							bind:value={refreshExtraArgs[i]}
-							placeholder="e.g. all"
+							placeholder="e.g. preset-a"
 							class="flex-1 rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1 font-mono text-xs"
 						/>
 						<button
@@ -2263,7 +2263,7 @@
 			rows="14"
 			readonly={yamlMode === 'export'}
 			bind:value={yamlContent}
-			placeholder="Paste a HarnessProfile YAML file (e.g. from ~/.dotfiles/factory/…)…"
+			placeholder="Paste a HarnessProfile YAML file (e.g. from /path/to/profile.yaml)…"
 			class="w-full rounded-lg border border-ctp-surface1 bg-ctp-base p-3 font-mono text-[11px] text-ctp-text"
 		></textarea>
 

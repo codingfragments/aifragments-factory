@@ -506,7 +506,7 @@ export function emptyPersonaFormDraft(): PersonaFormDraft {
 		system_instructions: '',
 		modelsText: '',
 		max_transient_errors_before_failover: '2',
-		stage_budget_cap_usd: '2.50',
+		stage_budget_cap_usd: '',
 		skillsText: '',
 		extensionsText: 'factory-bridge.ts',
 		mcpServers: []

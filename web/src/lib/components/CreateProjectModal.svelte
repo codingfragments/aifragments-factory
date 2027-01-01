@@ -68,7 +68,7 @@
 			local_path: '',
 			git_url: '',
 			default_branch: 'main',
-			arch_role: 'service',
+			arch_role: '',
 			delivery_mode: 'auto',
 			pr_plugin_id: '',
 			prPluginTouched: false,
@@ -377,7 +377,7 @@
 								required
 								bind:value={nameDraft}
 								oninput={handleNameInput}
-								placeholder="e.g. aifragments-factory"
+								placeholder="e.g. My Project"
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
 							/>
 						</label>
@@ -388,7 +388,7 @@
 								required
 								bind:value={slugDraft}
 								oninput={() => (slugTouched = true)}
-								placeholder="e.g. aifragments-factory"
+								placeholder="e.g. my-project"
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 							/>
 						</label>
@@ -518,7 +518,7 @@
 												required
 												value={row.local_path}
 												oninput={(e) => updateRepoLocalPath(row, e.currentTarget.value)}
-												placeholder="/Users/you/code/my-repo"
+												placeholder="/path/to/repo"
 												class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 											/>
 										</label>
@@ -585,7 +585,7 @@
 																type="search"
 																value={autocompleteQuery}
 																oninput={(e) => handleAutocompleteQueryInput(e.currentTarget.value)}
-																placeholder="Filter or search repositories (e.g. aifragments)…"
+																placeholder="Filter or search repositories (e.g. my-repo)…"
 																class="w-full rounded border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 text-xs text-ctp-text"
 															/>
 															{#if autocompleteLoading}
@@ -646,7 +646,7 @@
 													required
 													value={row.git_url}
 													oninput={(e) => updateRepoGitUrl(row, e.currentTarget.value)}
-													placeholder="git@github.com:codingfragments/my-repo.git"
+													placeholder="git@git.example.org:org/my-repo.git"
 													class="w-full rounded-md border border-ctp-surface1 bg-ctp-mantle px-2.5 py-1.5 font-mono text-xs text-ctp-text"
 												/>
 											</label>
@@ -680,7 +680,7 @@
 											<input
 												type="text"
 												bind:value={row.arch_role}
-												placeholder="service"
+												placeholder="Defaults to workspace"
 												class="w-full rounded border border-ctp-surface1 bg-ctp-mantle px-2 py-1 font-mono text-xs text-ctp-text"
 											/>
 										</label>

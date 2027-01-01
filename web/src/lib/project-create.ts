@@ -225,7 +225,7 @@ export function buildCreateProjectRequest(
 			if (!localPath || !localPath.startsWith('/')) {
 				return {
 					ok: false,
-					error: `Repository "${repoSlug}": local checkout path must be an absolute path (e.g. /Users/.../repo).`
+					error: `Repository "${repoSlug}": local checkout path must be an absolute path (e.g. /path/to/repo).`
 				};
 			}
 			gitUrl = null;
@@ -247,7 +247,7 @@ export function buildCreateProjectRequest(
 			rel_path: null,
 			local_path: localPath,
 			default_branch: defaultBranch,
-			arch_role: row.arch_role.trim() || 'service',
+			arch_role: row.arch_role.trim(),
 			in_repo_memory_paths: inRepoMemoryPaths,
 			delivery_mode: row.delivery_mode,
 			pr_plugin_id: row.pr_plugin_id.trim() || undefined
