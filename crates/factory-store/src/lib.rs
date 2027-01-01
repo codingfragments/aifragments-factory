@@ -3527,6 +3527,30 @@ impl FactoryStore {
         })
     }
 
+    /// Restore a standalone archived Requirement. Run-backed history must use Run unarchive.
+    pub fn unarchive_queued_requirement_atomic(&self, id: &str) -> StoreResult<Requirement> {
+        self.with_write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE requirements SET status = 'queued'
+                 WHERE id = ?1 AND status = 'archived'
+                   AND NOT EXISTS (SELECT 1 FROM runs WHERE requirement_id = ?1)",
+                params![id],
+            )?;
+            let requirement = self
+                .get_requirement(id)?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "requirement",
+                    id: id.to_string(),
+                })?;
+            if changed == 0 {
+                return Err(StoreError::TransitionConflict(format!(
+                    "requirement `{id}` must be archived and have no runs to return to the queue"
+                )));
+            }
+            Ok(requirement)
+        })
+    }
+
     /// Atomically patch a `Queued` Requirement's fields or archive it (`Queued -> Archived`).
     /// Refuses edits once a Requirement is no longer `Queued` (RFC-006 §2.3).
     pub fn patch_queued_requirement(

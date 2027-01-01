@@ -453,6 +453,14 @@ pub struct ArchiveRunResponse {
     pub run: Run,
 }
 
+/// Response for `POST /api/requirements/{id}/unarchive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnarchiveRequirementResponse {
+    pub ok: bool,
+    pub requirement: Requirement,
+}
+
 /// Body for `POST /api/runs/{run_id}/abort` and `POST /api/requirements/{id}/archive`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

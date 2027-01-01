@@ -236,6 +236,7 @@ export type * from './TestThisResponse';
 export type * from './TestThisWorktreeEntry';
 export type * from './ThinkingLevel';
 export type * from './TransportKind';
+export type * from './UnarchiveRequirementResponse';
 export type * from './UpdateDefaultHarnessRequest';
 export type * from './UpdateDefaultHarnessResponse';
 export type * from './UpdateFeedbackStatusRequest';
