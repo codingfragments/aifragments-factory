@@ -771,7 +771,9 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         .unwrap();
 
     let (state, work_root) = build_test_state(&tmp);
-    let now = chrono::Utc::now().timestamp_millis();
+    // Anchor synthetic history in the past: its positive offsets must never
+    // outrank the engine's wall-clock remediation attempt on fast runners.
+    let now: i64 = 1_700_000_000_000;
 
     let proj_id = "proj-reg".to_string();
     let repo_id = "repo-reg".to_string();
@@ -1137,6 +1139,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
     std::fs::write(crash_art_dir.join("crash-only.md"), crash_bytes).unwrap();
 
     let bt_att_id = "att-reg-bt".to_string();
+    let bt_ended_at_ms = now + 40;
     let bt_art_dir = work_root.join("stages").join(&bt_att_id).join("artifacts");
     std::fs::create_dir_all(&bt_art_dir).unwrap();
     let prior_cycle_report = "# Verification Report\n\n## Cycle 1\nOld issue.\n\n<!-- factory:engine-checks-start -->\nOLD FOOTER\n<!-- factory:engine-checks-end -->\n\n## Cycle 2\nTrailing narrative must survive!\n";
@@ -1205,7 +1208,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                 outcome_transition: Some("backtrack_implement".into()),
                 intervention_reason: None,
                 started_at_ms: now + 30,
-                ended_at_ms: Some(now + 40),
+                ended_at_ms: Some(bt_ended_at_ms),
             })
             .unwrap();
         store
@@ -1229,6 +1232,10 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
     let rem_att = bt_out
         .launched_attempt
         .expect("remediation implement must launch");
+    assert!(
+        rem_att.started_at_ms >= bt_ended_at_ms,
+        "remediation must start after the simulated backtrack completes"
+    );
     let rem_dir = work_root.join("stages").join(&rem_att.id);
 
     let rem_vrep =
