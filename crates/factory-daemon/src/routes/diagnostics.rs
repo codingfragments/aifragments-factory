@@ -344,6 +344,7 @@ pub(super) async fn post_unblock_run(
                     action,
                     note: req.reason,
                 },
+                None,
             )
             .await?;
             attempt_id = resp.attempt_id;

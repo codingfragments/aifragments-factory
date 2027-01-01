@@ -2,6 +2,9 @@ use super::*;
 use axum::{RequestExt, extract::MatchedPath};
 use serde_json::Value;
 
+#[derive(Clone)]
+pub(super) struct AuditId(pub String);
+
 /// Resolved by the handler under the run lock for actions with implicit targets.
 #[derive(Clone)]
 pub(super) struct ResolvedTarget {
@@ -118,6 +121,7 @@ pub(super) async fn dispatch(
         }
     }
     db(state)?.begin_operator_audit(&entry)?;
+    req.extensions_mut().insert(AuditId(entry.id.clone()));
     let response = match rejection {
         Some(err) => err.into_response(),
         None => next.run(req).await,
