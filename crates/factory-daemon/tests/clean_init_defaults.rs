@@ -56,6 +56,7 @@ fn assert_clean(s: &FactorySnapshot, empty: bool) {
     assert!(s.plugin_profiles.is_empty());
     assert!(s.feedback_items.is_empty());
     assert!(s.run_comments.is_empty());
+    assert!(s.operator_audit_log.is_empty());
     if empty {
         assert!(s.personas.is_empty());
     } else {

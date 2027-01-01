@@ -227,6 +227,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0021_run_mux_session_cleanup.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 22,
+        sql: include_str!("../migrations/0022_operator_audit_log.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -7893,6 +7898,79 @@ impl FactoryStore {
         Ok(!run_is_durably_closed(&self.conn, run_id)?)
     }
 
+    /// Commit intent before dispatch. Resolve stage/gate owners in the same statement.
+    pub fn begin_operator_audit(&self, e: &OperatorAuditEntry) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO operator_audit_log
+             (id, actor_token_id, actor_label, actor_scope, action, run_id, attempt_id, gate_id, wait_id, reason, outcome, details_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                COALESCE(?6, (SELECT run_id FROM stage_attempts WHERE id=?7), (SELECT run_id FROM gates WHERE id=?8)),
+                COALESCE(?7, (SELECT attempt_id FROM gates WHERE id=?8), (SELECT attempt_id FROM external_waits WHERE id=?9 AND run_id=?6)), ?8, ?9, ?10, 'pending', '{}', ?11)",
+            params![e.id,e.actor_token_id,e.actor_label,e.actor_scope,e.action,e.run_id,e.attempt_id,e.gate_id,e.wait_id,e.reason,e.created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_operator_audit(
+        &self,
+        id: &str,
+        status: u16,
+        attempt_id: Option<&str>,
+        gate_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let outcome = match status {
+            200..=299 => "success",
+            500.. => "error",
+            _ => "rejected",
+        };
+        self.conn.execute(
+            "UPDATE operator_audit_log SET outcome=?2, details_json=?3,
+                attempt_id=COALESCE(attempt_id,?4), gate_id=COALESCE(gate_id,?5) WHERE id=?1",
+            params![
+                id,
+                outcome,
+                serde_json::json!({"http_status":status}).to_string(),
+                attempt_id,
+                gate_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_operator_audit(
+        &self,
+        run_id: Option<&str>,
+    ) -> StoreResult<Vec<OperatorAuditEntry>> {
+        let filter = if run_id.is_some() {
+            "WHERE run_id=?1"
+        } else {
+            ""
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, actor_token_id, actor_label, actor_scope, action, run_id,
+                    attempt_id, gate_id, wait_id, reason, outcome, details_json, created_at_ms
+             FROM operator_audit_log {filter} ORDER BY created_at_ms, rowid"
+        ))?;
+        let entries = stmt.query_map(rusqlite::params_from_iter(run_id), |r| {
+            Ok(OperatorAuditEntry {
+                id: r.get(0)?,
+                actor_token_id: r.get(1)?,
+                actor_label: r.get(2)?,
+                actor_scope: r.get(3)?,
+                action: r.get(4)?,
+                run_id: r.get(5)?,
+                attempt_id: r.get(6)?,
+                gate_id: r.get(7)?,
+                wait_id: r.get(8)?,
+                reason: r.get(9)?,
+                outcome: r.get(10)?,
+                details_json: r.get(11)?,
+                created_at_ms: r.get(12)?,
+            })
+        })?;
+        Ok(entries.collect::<Result<_, _>>()?)
+    }
+
     /// List operator comments in chronological order, optionally scoped to one Run.
     pub fn list_run_comments(&self, run_id: Option<&str>) -> StoreResult<Vec<RunComment>> {
         let mut out = Vec::new();
@@ -8173,6 +8251,7 @@ impl FactoryStore {
             plugin_profiles: Vec::new(),
             feedback_items: self.list_feedback()?,
             run_comments: self.list_run_comments(None)?,
+            operator_audit_log: self.list_operator_audit(None)?,
         };
         tx.commit()?;
         Ok(snapshot)

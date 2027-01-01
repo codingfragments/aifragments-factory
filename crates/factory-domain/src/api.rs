@@ -1093,7 +1093,7 @@ pub enum InterveneAction {
     Abort,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct OperatorAuditEntry {
     pub id: String,

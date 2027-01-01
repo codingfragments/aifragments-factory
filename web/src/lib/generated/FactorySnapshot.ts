@@ -14,6 +14,7 @@ import type { MemoryDoc } from "./MemoryDoc";
 import type { MemoryProposal } from "./MemoryProposal";
 import type { Node } from "./Node";
 import type { NodeGroup } from "./NodeGroup";
+import type { OperatorAuditEntry } from "./OperatorAuditEntry";
 import type { Plan } from "./Plan";
 import type { PluginProfileSummary } from "./PluginProfileSummary";
 import type { PluginRecord } from "./PluginRecord";
@@ -66,4 +67,4 @@ plugin_profiles: Array<PluginProfileSummary>, feedback_items: Array<FeedbackItem
  * Operator comments attached to Runs (rendered on the Run detail view and injected into
  * later stage prompts — feedback `fb-37dc8f1d`).
  */
-run_comments: Array<RunComment>, };
+run_comments: Array<RunComment>, operator_audit_log: Array<OperatorAuditEntry>, };
