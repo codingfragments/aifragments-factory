@@ -1,21 +1,24 @@
 <script lang="ts">
-	import { parseSafeMarkdownBlocks, type InlineRun } from '$lib/markdown-blocks';
+	import { parseSafeMarkdownBlocks, promotionMarkdown, type InlineRun } from '$lib/markdown-blocks';
 
 	interface Props {
 		open: boolean;
 		title: string;
 		subtitle?: string;
 		content: string;
+		promotionDiff?: boolean;
 		onClose: () => void;
 	}
 
-	let { open, title, subtitle = '', content, onClose }: Props = $props();
+	let { open, title, subtitle = '', content, promotionDiff = false, onClose }: Props = $props();
 
 	let dialogEl: HTMLDialogElement | undefined = $state();
 	let viewMode = $state<'rendered' | 'raw'>('rendered');
 	let copied = $state(false);
 
-	const blocks = $derived(open ? parseSafeMarkdownBlocks(content) : []);
+	const blocks = $derived(
+		open ? parseSafeMarkdownBlocks(promotionDiff ? promotionMarkdown(content) : content) : []
+	);
 
 	$effect(() => {
 		const el = dialogEl;

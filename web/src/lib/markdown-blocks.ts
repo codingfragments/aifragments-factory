@@ -138,6 +138,14 @@ function parseListItem(rawItem: string): ListItemNode {
 	};
 }
 
+/** Strip only addition-only promotion markers. Keep mixed and unified diffs intact. */
+export function promotionMarkdown(input: string): string {
+	const lines = input.split(/\r?\n/);
+	return lines.every((line) => !line.trim() || line === '+' || line.startsWith('+ '))
+		? lines.map((line) => line.replace(/^\+ ?/, '')).join('\n')
+		: input;
+}
+
 export function parseSafeMarkdownBlocks(input: string): MarkdownBlock[] {
 	const lines = input.replace(/\r\n/g, '\n').split('\n');
 	const blocks: MarkdownBlock[] = [];
