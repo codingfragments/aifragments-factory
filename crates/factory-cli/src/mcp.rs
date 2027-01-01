@@ -1,11 +1,7 @@
 //! Coordinator-local stdio MCP server (`factory mcp`, RFC-006 §2.4).
 //!
 //! Strictly coordinator-local (refuses non-loopback `--url` / `FACTORY_URL` to preserve the
-//! zero-inbound worker networking invariant) and exposes ONLY the 4 strictly safe tools:
-//! - `factory_list_projects`
-//! - `factory_list_requirements`
-//! - `factory_enqueue_requirement` (queues `Requirement` only; NEVER starts a Run or spends tokens)
-//! - `factory_get_run_status` (read-only)
+//! zero-inbound worker networking invariant). All operations go through Coordinator HTTP.
 
 use std::io::{BufRead, Write};
 
@@ -47,9 +43,50 @@ pub fn verify_loopback_mcp_url(raw_url: &str) -> CliResult<String> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-/// Return the canonical MCP `tools/list` schema for the 4 strictly safe v1 tools.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+pub struct McpOptions {
+    /// Hide and reject writes, including backlog intake.
+    #[arg(long)]
+    read_only: bool,
+    /// Permit operator calls without a bearer on a trusted loopback Coordinator.
+    #[arg(long, conflicts_with = "read_only")]
+    allow_unauthenticated_mutations: bool,
+}
+
+#[derive(PartialEq)]
+enum Access {
+    Read,
+    Intake,
+    Operator,
+}
+
+fn access(name: &str) -> Access {
+    match name {
+        "factory_list_projects"
+        | "factory_list_requirements"
+        | "factory_get_run_status"
+        | "list_runs"
+        | "get_run_diagnostics"
+        | "list_pending_gates"
+        | "list_external_waits"
+        | "get_pr_ledger"
+        | "read_stage_artifact"
+        | "get_node_health" => Access::Read,
+        "factory_enqueue_requirement" | "queue_requirement" => Access::Intake,
+        _ => Access::Operator,
+    }
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name":name,"description":description,"inputSchema":{
+        "type":"object","additionalProperties":false,"properties":properties,"required":required
+    }})
+}
+
+static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(mcp_tool_definitions);
+
 pub fn mcp_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "factory_list_projects",
             "description": "List registered Projects, Repositories (slug, arch_role), and available Workflow IDs on the local coordinator.",
@@ -128,7 +165,32 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    let mut queue = tools
+        .iter()
+        .find(|t| t["name"] == "factory_enqueue_requirement")
+        .unwrap()
+        .clone();
+    queue["name"] = json!("queue_requirement");
+    let id = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"});
+    let text = json!({"type":"string","minLength":1});
+    let run = json!({"run_id":id});
+    tools.extend([
+        tool("list_runs", "List Coordinator Runs.", json!({}), &[]),
+        tool("get_run_diagnostics", "Inspect attempts, waits, gates, PR events, artifacts and audit history.", run.clone(), &["run_id"]),
+        tool("list_pending_gates", "List gates awaiting human input.", run.clone(), &[]),
+        tool("list_external_waits", "Inspect external sensor waits.", json!({"run_id":id,"pending_only":{"type":"boolean"}}), &[]),
+        tool("get_pr_ledger", "Read PR events, newest first.", json!({"run_id":id,"repo_id":id,"pr_number":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}}), &[]),
+        tool("read_stage_artifact", "Read a registered SHA-256 verified text artifact.", json!({"attempt_id":id,"name":text}), &["attempt_id","name"]),
+        tool("get_node_health", "Read stored node health.", json!({}), &[]),
+        tool("intervene_run", "Recover or escalate a stuck Run.", json!({"run_id":id,"action":{"type":"string","enum":["reingest","retry_stage","escalate"]},"reason":text}), &["run_id","action"]),
+        tool("poll_run_pr", "Re-poll PRs for a Run.", run, &["run_id"]),
+        tool("resolve_gate", "Submit a gate-specific response.", json!({"gate_id":id,"response":{"type":"object"}}), &["gate_id","response"]),
+        tool("steer_stage", "Send instructions to an attempt.", json!({"attempt_id":id,"message":text,"mode":{"type":"string","enum":["steer","follow_up"]}}), &["attempt_id","message"]),
+        tool("abort_run", "Abort and archive the Run unless under takeover.", json!({"run_id":id,"reason":text}), &["run_id"]),
+        queue,
+    ]);
+    tools
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {
@@ -166,7 +228,11 @@ fn mcp_tool_result(payload: Value, is_error: bool) -> Value {
 
 /// Handle a single JSON-RPC 2.0 MCP message line against `client`.
 /// Returns `Ok(None)` for JSON-RPC notifications (no `id`), or `Ok(Some(response_json))`.
-pub async fn handle_mcp_request_line(client: &FactoryClient, line: &str) -> Option<Value> {
+async fn handle_with_options(
+    client: &FactoryClient,
+    line: &str,
+    options: McpOptions,
+) -> Option<Value> {
     let req: JsonRpcRequest = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(err) => return Some(rpc_err(Value::Null, -32700, format!("parse error: {err}"))),
@@ -198,12 +264,15 @@ pub async fn handle_mcp_request_line(client: &FactoryClient, line: &str) -> Opti
             }),
         )),
         "ping" => Some(rpc_ok(id, json!({}))),
-        "tools/list" => Some(rpc_ok(
-            id,
-            json!({
-                "tools": mcp_tool_definitions(),
-            }),
-        )),
+        "tools/list" => {
+            let tools: Vec<_> = TOOLS
+                .iter()
+                .filter(|t| {
+                    !options.read_only || access(t["name"].as_str().unwrap()) == Access::Read
+                })
+                .collect();
+            Some(rpc_ok(id, json!({"tools":tools})))
+        }
         "tools/call" => {
             let Some(name) = req.params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_err(id, -32602, "tools/call missing required `name`"));
@@ -213,7 +282,7 @@ pub async fn handle_mcp_request_line(client: &FactoryClient, line: &str) -> Opti
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match execute_mcp_tool(client, name, &args).await {
+            match execute_mcp_tool(client, name, &args, options).await {
                 Ok(val) => Some(rpc_ok(id, mcp_tool_result(val, false))),
                 Err(msg) => Some(rpc_ok(id, mcp_tool_result(json!({ "error": msg }), true))),
             }
@@ -222,11 +291,140 @@ pub async fn handle_mcp_request_line(client: &FactoryClient, line: &str) -> Opti
     }
 }
 
+// The admin schemas are flat. Check them before constructing any URL or issuing a write.
+fn validate_admin_args(schema: &Value, args: &Value) -> Result<(), String> {
+    let fields = args.as_object().ok_or("arguments must be an object")?;
+    for key in schema["required"].as_array().unwrap() {
+        if !fields.contains_key(key.as_str().unwrap()) {
+            return Err(format!("missing required argument {key}"));
+        }
+    }
+    for (key, value) in fields {
+        let spec = &schema["properties"][key];
+        let valid = match spec["type"].as_str() {
+            Some("string") => value.as_str().is_some_and(|s| {
+                !s.trim().is_empty()
+                    && (spec.get("pattern").is_none()
+                        || factory_tui::validate_safe_path_id(s).is_ok())
+                    && spec["enum"]
+                        .as_array()
+                        .is_none_or(|items| items.contains(value))
+                    && (key != "name"
+                        || (!matches!(s, "." | "..") && !s.contains(['/', '\\', '\0'])))
+            }),
+            Some("integer") => value
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= spec["maximum"].as_u64().unwrap_or(u32::MAX.into())),
+            Some("boolean") => value.is_boolean(),
+            Some("object") => value.is_object(),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("invalid or unknown argument `{key}`"));
+        }
+    }
+    Ok(())
+}
+
+async fn admin_call(client: &FactoryClient, name: &str, args: &Value) -> CliResult<Value> {
+    let field = |key: &str| args[key].as_str().unwrap_or_default();
+    let run = field("run_id");
+    Ok(match name {
+        "list_runs" => json!({"runs": client.state().await?.runs}),
+        "get_run_diagnostics" => json!(client.diagnose_run(run).await?),
+        "list_pending_gates" => {
+            let mut query = args.clone();
+            query["pending_only"] = json!(true);
+            json!({"gates":client.diagnostic_get::<Vec<GateRecord>>(&["api","gates"], &query).await?})
+        }
+        "list_external_waits" => {
+            json!({"waits":client.diagnostic_get::<Vec<ExternalWait>>(&["api","external-waits"], args).await?})
+        }
+        "get_pr_ledger" => {
+            json!({"events":client.diagnostic_get::<Vec<ExternalEventLedgerEntry>>(&["api","external-events"], args).await?})
+        }
+        "get_node_health" => {
+            json!({"nodes":client.diagnostic_get::<Vec<NodeHealthEntry>>(&["api","nodes","health"], args).await?})
+        }
+        "read_stage_artifact" => json!(
+            client
+                .diagnostic_get::<ArtifactContentResponse>(
+                    &[
+                        "api",
+                        "stages",
+                        field("attempt_id"),
+                        "artifacts",
+                        field("name"),
+                        "content"
+                    ],
+                    &json!({})
+                )
+                .await?
+        ),
+        "poll_run_pr" => json!(client.poll_run_prs(run).await?),
+        "resolve_gate" => json!(
+            client
+                .resolve_gate(field("gate_id"), args["response"].clone())
+                .await?
+        ),
+        "steer_stage" => {
+            let mode = if field("mode") == "follow_up" {
+                SteerMode::FollowUp
+            } else {
+                SteerMode::Steer
+            };
+            json!(
+                client
+                    .steer_stage(field("attempt_id"), mode, Some(field("message").into()))
+                    .await?
+            )
+        }
+        // Use intervention even for anonymous opt-in aborts: it always vetoes takeover.
+        "intervene_run" | "abort_run" => {
+            let action = match (name, field("action")) {
+                ("abort_run", _) => InterveneAction::Abort,
+                (_, "reingest") => InterveneAction::ReingestAndAdvance,
+                (_, "retry_stage") => InterveneAction::RetryStage,
+                (_, "escalate") => InterveneAction::Escalate,
+                _ => return Err(CliError::Message("invalid intervention".into())),
+            };
+            json!(
+                client
+                    .intervene_run(run, action, args["reason"].as_str().map(String::from))
+                    .await?
+            )
+        }
+        _ => return Err(CliError::Message("unknown admin tool".into())),
+    })
+}
+
 async fn execute_mcp_tool(
     client: &FactoryClient,
     name: &str,
     args: &Value,
+    options: McpOptions,
 ) -> Result<Value, String> {
+    if options.read_only && access(name) != Access::Read {
+        return Err("mutation disabled by --read-only".into());
+    }
+    let definition = TOOLS
+        .iter()
+        .find(|t| t["name"] == name)
+        .ok_or_else(|| format!("unknown tool `{name}`"))?;
+    if access(name) == Access::Operator
+        && !client.has_bearer
+        && !options.allow_unauthenticated_mutations
+    {
+        return Err(
+            "operator tool requires a bearer credential (--token-file or FACTORY_TOKEN)".into(),
+        );
+    }
+    if !name.starts_with("factory_") && name != "queue_requirement" {
+        validate_admin_args(&definition["inputSchema"], args)?;
+        return admin_call(client, name, args)
+            .await
+            .map_err(|e| e.to_string());
+    }
     match name {
         "factory_list_projects" => {
             let snap = client.state().await.map_err(|e| e.to_string())?;
@@ -288,7 +486,7 @@ async fn execute_mcp_tool(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&resp).map_err(|e| e.to_string())
         }
-        "factory_enqueue_requirement" => {
+        "factory_enqueue_requirement" | "queue_requirement" => {
             #[derive(Debug, Deserialize)]
             #[serde(deny_unknown_fields)]
             struct McpExternalRefInput {
@@ -441,7 +639,7 @@ async fn execute_mcp_tool(
 
 /// Run the coordinator-local newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
 /// Strictly disables HTTP redirects so a loopback listener cannot bounce requests off-host (P1 #6).
-pub async fn run_stdio_mcp_server(raw_url: &str) -> CliResult<()> {
+pub async fn run_stdio_mcp_server(raw_url: &str, options: McpOptions) -> CliResult<()> {
     let loopback_url = verify_loopback_mcp_url(raw_url)?;
     let client = FactoryClient::new_no_redirects(&loopback_url)?;
     let stdin = std::io::stdin();
@@ -454,7 +652,7 @@ pub async fn run_stdio_mcp_server(raw_url: &str) -> CliResult<()> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(resp) = handle_mcp_request_line(&client, trimmed).await {
+        if let Some(resp) = handle_with_options(&client, trimmed, options).await {
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| CliError::Message(format!("failed to encode MCP response: {e}")))?;
             writeln!(out, "{encoded}")
@@ -477,8 +675,12 @@ mod tests {
     use factory_transport::LocalTransport;
     use uuid::Uuid;
 
+    async fn handle_mcp_request_line(client: &FactoryClient, line: &str) -> Option<Value> {
+        handle_with_options(client, line, McpOptions::default()).await
+    }
+
     #[test]
-    fn mcp_refuses_non_loopback_urls_and_exposes_only_four_safe_tools() {
+    fn mcp_refuses_non_loopback_urls_and_preserves_v1_tools() {
         assert!(verify_loopback_mcp_url("http://127.0.0.1:4170").is_ok());
         assert!(verify_loopback_mcp_url("http://localhost:4170").is_ok());
         assert!(verify_loopback_mcp_url("http://[::1]:4170").is_ok());
@@ -492,7 +694,7 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(
-            names,
+            names[..4],
             vec![
                 "factory_list_projects",
                 "factory_list_requirements",
@@ -500,6 +702,234 @@ mod tests {
                 "factory_get_run_status",
             ]
         );
+    }
+
+    async fn call(
+        client: &FactoryClient,
+        options: McpOptions,
+        name: &str,
+        args: Value,
+        error: bool,
+    ) -> Value {
+        let line = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let reply = handle_with_options(client, &line.to_string(), options)
+            .await
+            .unwrap();
+        assert_eq!(reply["id"], 7);
+        let result = &reply["result"];
+        assert_eq!(
+            result["isError"], error,
+            "{name}: {}",
+            result["structuredContent"]["error"]
+        );
+        result["structuredContent"].clone()
+    }
+
+    #[tokio::test]
+    async fn admin_protocol_over_loopback_enforces_scopes_takeover_and_audit() {
+        const RUN: &str = "run-atlas-stacked-v2";
+        let dir = std::env::temp_dir().join(format!("factory-admin-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = FactoryStore::open_in_memory().unwrap();
+        factory_store::demo::seed_demo(&store).unwrap();
+        let state = factory_daemon::AppState::new(
+            store,
+            Arc::new(LocalTransport::local()),
+            Arc::new(RexAdapter::local()),
+            Arc::new(PiHarnessAdapter::new()),
+            dir.clone(),
+            false,
+        );
+        let artifacts = state
+            .stage_dir("att-gw-sdk-mv-1")
+            .unwrap()
+            .join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(artifacts.join("merge-verify.md"), b"4").unwrap();
+        let auth = AuthStore::open_in_memory().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let scoped = |scope, label: &str| {
+            let file = dir.join(label);
+            let token = auth.create_token(label, &[scope], 10).unwrap();
+            std::fs::write(&file, token.plaintext_token).unwrap();
+            crate::client::TOKEN_FILE.sync_scope(file.clone(), || {
+                let client = FactoryClient::new_no_redirects(&url).unwrap();
+                std::fs::remove_file(file).unwrap();
+                client
+            })
+        };
+        let reader = scoped(TokenScope::ReadOnly, "reader");
+        let intake = scoped(TokenScope::Intake, "intake");
+        let operator = scoped(TokenScope::Operator, "on-call");
+        let anonymous = FactoryClient::new_no_redirects(&url).unwrap();
+        state.set_auth_store(auth);
+        state.set_require_peer_connect_info(true);
+        let app = factory_daemon::build_app(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let normal = McpOptions::default();
+        let ro = McpOptions {
+            read_only: true,
+            ..normal
+        };
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        for (opts, count) in [(normal, 17), (ro, 10)] {
+            let reply = handle_with_options(&operator, list, opts).await.unwrap();
+            let tools = reply["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), count);
+            for tool in tools {
+                assert_eq!(tool["inputSchema"]["type"], "object");
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            }
+            let intervention = tools.iter().find(|t| t["name"] == "intervene_run");
+            if opts.read_only {
+                assert!(intervention.is_none());
+            } else {
+                assert_eq!(
+                    intervention.unwrap()["inputSchema"]["properties"]["action"]["enum"],
+                    json!(["reingest", "retry_stage", "escalate"])
+                );
+            }
+        }
+        let run = json!({"run_id":RUN});
+        for (tool, args, key) in [
+            ("list_runs", json!({}), "runs"),
+            ("list_pending_gates", run.clone(), "gates"),
+            (
+                "list_external_waits",
+                json!({"run_id":RUN,"pending_only":true}),
+                "waits",
+            ),
+            (
+                "get_pr_ledger",
+                json!({"run_id":RUN,"repo_id":"repo-atlas-sdk","pr_number":102,"limit":1}),
+                "events",
+            ),
+            ("get_node_health", json!({}), "nodes"),
+        ] {
+            let payload = call(&reader, ro, tool, args, false).await;
+            assert!(payload[key].is_array());
+            if key != "events" {
+                assert!(!payload[key].as_array().unwrap().is_empty());
+            }
+        }
+        let artifact = json!({"attempt_id":"att-gw-sdk-mv-1","name":"merge-verify.md"});
+        assert_eq!(
+            call(&reader, ro, "read_stage_artifact", artifact, false).await["content"],
+            "4"
+        );
+        assert_eq!(
+            call(&reader, ro, "get_run_diagnostics", run.clone(), false).await["run"]["id"],
+            RUN
+        );
+        let action = json!({"run_id":RUN,"action":"escalate","reason":"stalled"});
+        for (name, args) in [
+            ("intervene_run", action.clone()),
+            ("abort_run", run.clone()),
+            ("poll_run_pr", run.clone()),
+            ("resolve_gate", json!({"gate_id":"gate","response":{}})),
+            (
+                "steer_stage",
+                json!({"attempt_id":"attempt","message":"stop"}),
+            ),
+        ] {
+            assert!(
+                call(&anonymous, normal, name, args.clone(), true)
+                    .await
+                    .to_string()
+                    .contains("bearer")
+            );
+            assert!(
+                call(&operator, ro, name, args.clone(), true)
+                    .await
+                    .to_string()
+                    .contains("read-only")
+            );
+            for client in [&reader, &intake] {
+                assert!(
+                    call(client, normal, name, args.clone(), true)
+                        .await
+                        .to_string()
+                        .contains("HTTP 403")
+                );
+            }
+        }
+        for name in ["queue_requirement", "factory_enqueue_requirement"] {
+            assert!(
+                call(&operator, ro, name, json!({}), true)
+                    .await
+                    .to_string()
+                    .contains("read-only")
+            );
+        }
+        for (name, args) in [
+            ("intervene_run", json!({"run_id":RUN,"action":"abort"})),
+            (
+                "read_stage_artifact",
+                json!({"attempt_id":"attempt","name":"../file"}),
+            ),
+            ("get_run_diagnostics", json!({"run_id":"../state"})),
+            ("list_runs", json!({"unexpected":true})),
+        ] {
+            assert!(
+                call(&operator, normal, name, args, true)
+                    .await
+                    .to_string()
+                    .contains("argument")
+            );
+        }
+        call(&operator, normal, "intervene_run", action.clone(), false).await;
+        let diag = call(&reader, ro, "get_run_diagnostics", run.clone(), false).await;
+        let entry = diag["operator_audit_log"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(entry["actor_label"], "on-call");
+        assert_eq!(entry["reason"], "stalled");
+        assert_eq!(entry["outcome"], "success");
+        {
+            let store = state.store.lock().unwrap();
+            let mut row = store
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == RUN)
+                .unwrap();
+            row.status = RunStatus::PausedForTakeover;
+            store.upsert_run(&row).unwrap();
+        }
+        for (name, args) in [
+            ("intervene_run", action),
+            ("abort_run", run.clone()),
+            ("poll_run_pr", run.clone()),
+        ] {
+            assert!(
+                call(&operator, normal, name, args, true)
+                    .await
+                    .to_string()
+                    .contains("HTTP 409")
+            );
+        }
+        let opt_in = McpOptions {
+            allow_unauthenticated_mutations: true,
+            ..normal
+        };
+        assert!(
+            call(&anonymous, opt_in, "abort_run", run, true)
+                .await
+                .to_string()
+                .contains("HTTP 409")
+        );
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -684,6 +1114,12 @@ mod tests {
             enq_2["result"]["structuredContent"]["requirement_id"],
             req_id
         );
+
+        let queued = call(&client, McpOptions::default(), "queue_requirement", json!({
+            "project":"atlas", "title":"Add rate limiting middleware", "external_id":"mcp-followup-42"
+        }), false).await;
+        assert_eq!(queued["requirement_id"], req_id);
+        assert_eq!(queued["deduped"], true);
 
         // Forbidden tool call returns isError: true
         let forbidden_mcp = handle_mcp_request_line(
