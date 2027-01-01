@@ -53,6 +53,7 @@
 				return 'border-ctp-blue/45 bg-ctp-blue/15 text-ctp-blue';
 			case 'operator_steer':
 				return 'border-ctp-peach/45 bg-ctp-peach/15 text-ctp-peach';
+			case 'operator_audit':
 			case 'operator_handback':
 				return 'border-ctp-teal/45 bg-ctp-teal/15 text-ctp-teal';
 			case 'operator_comment':
@@ -150,7 +151,7 @@
 								{item.kindLabel}
 							</span>
 							<span class="font-semibold text-ctp-text">
-								{item.stageName} #{item.attemptNo}
+								{item.stageName}{item.attemptId ? ` #${item.attemptNo}` : ''}
 							</span>
 							{#if item.changeSlug}
 								<span class="rounded bg-ctp-surface0 px-1.5 py-0.2 font-mono text-[10px] text-ctp-teal">
@@ -187,7 +188,7 @@
 							<span class="font-mono text-[10px] text-ctp-overlay1">
 								{formatTime(item.tsMs)}
 							</span>
-							{#if onSelectAttempt && item.attemptId !== selectedAttemptId}
+							{#if onSelectAttempt && item.attemptId && item.attemptId !== selectedAttemptId}
 								<button
 									type="button"
 									onclick={() => onSelectAttempt(item.attemptId)}
@@ -199,11 +200,15 @@
 						</div>
 					</div>
 
-					<div class="text-xs font-medium text-ctp-text">{item.headline}</div>
+					<div class="text-xs font-medium text-ctp-text break-words">{item.headline}</div>
 
 					{#if item.detail}
 						<div class="rounded border border-ctp-surface0 bg-ctp-mantle/80 p-2 text-[11px] text-ctp-subtext1">
-							<MarkdownView content={item.detail} compact allowPopup={false} />
+							{#if item.kind === 'operator_audit'}
+								<p class="whitespace-pre-wrap break-words">{item.detail}</p>
+							{:else}
+								<MarkdownView content={item.detail} compact allowPopup={false} />
+							{/if}
 						</div>
 					{/if}
 

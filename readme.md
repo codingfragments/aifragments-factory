@@ -49,6 +49,7 @@ factory up --demo
 - **[Hands-On Tutorial](docs/tutorial.md)** — Step-by-step CLI walkthrough: 5-minute demo tour → onboarding your first local Git project (`factory project add`) → running a live Workflow v2 pipeline (`factory run start`).
 
 ### Deep Dives & Operator Manuals
+- **[Scoped Access & Operator Audit](docs/auth-and-audit.md)** — Grant read, intake, operator or admin access, recover runs from the CLI and inspect decisions in the Web UI.
 - **[Coordinator Diagnostics & Unblocking](docs/diagnostics-and-unblocking.md)** — Inspect timelines, waits, PR events, gates and verified artifacts over HTTP; recover stalled work without editing SQLite or overriding Human Takeover.
 - **[Complete User Manual (Web UI, TUI, CLI & Advanced Settings)](docs/manual.md)** — Detailed guide to the Web Mission Control views, the 6-Pillar Factory Hub, the Ratatui TUI cockpit, principal CLI options, project/persona/workflow policies, and tuning parameters.
 - **[Workflow v2 Playbook Catalog & Methodologies](docs/workflows/README.md)** — Summary, index, selection guide, and dedicated per-workflow documentation for all 10 built-in playbooks (`feature-sdlc-v2`, `bugfix-fast-v2`, `refactor-stacked-v2`, `research-spike-v2`, `doc-sync-v2`, `gsd-waves-v2`, `superpowers-tdd-v2`, `openspec-brownfield-v2`, `ralph-oracle-v2`, `bmad-agile-v2`) plus [optional future roadmap ideas](docs/workflows/future-roadmap.md).

@@ -40,26 +40,72 @@ pub struct FactoryClient {
     http: reqwest::Client,
 }
 
+tokio::task_local! {
+    // Scope the global option to this invocation, never to process or child environments.
+    pub(crate) static TOKEN_FILE: std::path::PathBuf;
+}
+
+fn bearer_headers() -> CliResult<reqwest::header::HeaderMap> {
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+    let invalid = || CliError::Message("invalid or empty bearer credential".into());
+    let raw = match TOKEN_FILE.try_with(Clone::clone) {
+        Ok(path) => std::fs::read_to_string(path)
+            .map_err(|_| CliError::Message("cannot read --token-file".into()))?,
+        Err(_) => match std::env::var("FACTORY_TOKEN") {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(HeaderMap::new()),
+            Err(_) => return Err(invalid()),
+        },
+    };
+    let token = raw.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
+    value.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, value);
+    Ok(headers)
+}
+
 impl FactoryClient {
     pub fn new(raw_url: &str) -> CliResult<Self> {
-        let base_url =
-            normalize_daemon_url(raw_url).map_err(|_| CliError::InvalidUrl(raw_url.to_string()))?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(CLI_HTTP_TIMEOUT_SECS))
-            .build()?;
-        Ok(Self { base_url, http })
+        Self::build(raw_url, false)
     }
 
     /// Construct a client that strictly disables HTTP redirects (used by coordinator-local
     /// `factory mcp` so a loopback listener can never redirect off-host — P1 #6).
     pub fn new_no_redirects(raw_url: &str) -> CliResult<Self> {
+        Self::build(raw_url, true)
+    }
+
+    fn build(raw_url: &str, no_redirects: bool) -> CliResult<Self> {
         let base_url =
             normalize_daemon_url(raw_url).map_err(|_| CliError::InvalidUrl(raw_url.to_string()))?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(CLI_HTTP_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let headers = bearer_headers()?;
+        let mut builder =
+            reqwest::Client::builder().timeout(Duration::from_secs(CLI_HTTP_TIMEOUT_SECS));
+        if no_redirects || !headers.is_empty() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let http = builder.default_headers(headers).build()?;
         Ok(Self { base_url, http })
+    }
+
+    pub async fn diagnose_run(&self, id: &str) -> CliResult<RunDiagnosticsResponse> {
+        Self::check_id(id)?;
+        let url = self.endpoint(&["api", "runs", id, "diagnostics"])?;
+        Self::decode_json(self.http.get(url).send().await?).await
+    }
+
+    pub async fn unblock_run(
+        &self,
+        id: &str,
+        request: &UnblockRunRequest,
+    ) -> CliResult<UnblockRunResponse> {
+        Self::check_id(id)?;
+        let url = self.endpoint(&["api", "runs", id, "unblock"])?;
+        Self::decode_json(self.http.post(url).json(request).send().await?).await
     }
 
     pub fn base_url_str(&self) -> &str {

@@ -34,6 +34,10 @@ use crate::client::{CliError, CliResult, FactoryClient};
     about = "aifragments-factory — Sovereign, harness-agnostic agentic coding factory"
 )]
 pub struct FactoryCli {
+    /// Bearer credential file (overrides FACTORY_TOKEN).
+    #[arg(long, global = true)]
+    pub token_file: Option<PathBuf>,
+
     /// Coordinator daemon base URL (env: FACTORY_URL).
     #[arg(long, global = true, env = "FACTORY_URL", default_value = DEFAULT_DAEMON_URL)]
     pub url: String,
@@ -383,7 +387,47 @@ pub struct ProjectAddArgs {
 }
 
 #[derive(Debug, Clone, Subcommand)]
+pub enum Recovery {
+    #[command(alias = "reconcile_watcher")]
+    ReconcileWatcher {
+        #[arg(long)]
+        attempt_id: String,
+    },
+    #[command(alias = "poll_wait")]
+    PollWait {
+        #[arg(long)]
+        wait_id: String,
+    },
+    Reingest,
+    #[command(alias = "retry_stage")]
+    RetryStage,
+    #[command(alias = "cancel_attempt")]
+    CancelAttempt {
+        #[arg(long)]
+        attempt_id: String,
+    },
+    #[command(alias = "override_wait")]
+    OverrideWait {
+        #[arg(long)]
+        wait_id: String,
+        #[arg(long)]
+        transition_key: String,
+    },
+    Escalate,
+}
+
+#[derive(Debug, Clone, Subcommand)]
 pub enum RunCommand {
+    /// Show Coordinator diagnostics as JSON.
+    Diagnose { run_id: String },
+    /// Request a takeover-safe recovery action.
+    Unblock {
+        run_id: String,
+        #[arg(long, global = true)]
+        reason: Option<String>,
+        #[command(subcommand)]
+        action: Recovery,
+    },
     /// Start a new Requirement pipeline run.
     Start(RunStartArgs),
     /// List runs (optionally filtered by project, attention state, or semantic column).
@@ -1025,8 +1069,8 @@ pub struct ReqStartArgs {
 pub enum TokenCommand {
     /// Issue a new scoped bearer token in local `auth.db` (prints plaintext token once).
     Create {
-        /// Comma-separated scopes (`read`, `intake:write`).
-        #[arg(long, default_value = "intake:write,read")]
+        /// Comma-separated scopes: read_only, intake, operator, admin.
+        #[arg(long, default_value = "intake,read_only")]
         scope: String,
         /// Human-readable token label.
         #[arg(long, default_value = "integration")]
@@ -2113,6 +2157,13 @@ pub fn resolve_up_target(
 
 /// Main CLI dispatcher returning exit code (`0` on success, non-zero on failure).
 pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>> {
+    match cli.token_file.clone() {
+        Some(path) => client::TOKEN_FILE.scope(path, dispatch_inner(cli)).await,
+        None => dispatch_inner(cli).await,
+    }
+}
+
+async fn dispatch_inner(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>> {
     let json = cli.json;
     let no_color = resolve_no_color(cli.no_color);
     let url = cli.url.clone();
@@ -2565,6 +2616,39 @@ pub async fn dispatch(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Error>
         TopCommand::Run { command } => {
             let client = FactoryClient::new(&url)?;
             match command {
+                RunCommand::Diagnose { run_id } => {
+                    print_json(&client.diagnose_run(&run_id).await?)?
+                }
+                RunCommand::Unblock {
+                    run_id,
+                    action,
+                    reason,
+                } => {
+                    let action = match action {
+                        Recovery::ReconcileWatcher { attempt_id } => {
+                            UnblockAction::ReconcileWatcher { attempt_id }
+                        }
+                        Recovery::CancelAttempt { attempt_id } => {
+                            UnblockAction::CancelAttempt { attempt_id }
+                        }
+                        Recovery::PollWait { wait_id } => UnblockAction::PollWait { wait_id },
+                        Recovery::OverrideWait {
+                            wait_id,
+                            transition_key,
+                        } => UnblockAction::OverrideWait {
+                            wait_id,
+                            transition_key,
+                        },
+                        Recovery::Reingest => UnblockAction::Reingest,
+                        Recovery::RetryStage => UnblockAction::RetryStage,
+                        Recovery::Escalate => UnblockAction::Escalate,
+                    };
+                    print_json(
+                        &client
+                            .unblock_run(&run_id, &UnblockRunRequest { action, reason })
+                            .await?,
+                    )?;
+                }
                 RunCommand::Start(args) => {
                     let snap = client.state().await?;
                     let proj = snap
@@ -4532,6 +4616,49 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn scoped_cli_credentials_and_recovery_arguments() {
+        assert!(FactoryCli::try_parse_from(["factory", "--token", "bad", "run", "list"]).is_err());
+        let cli = FactoryCli::try_parse_from([
+            "factory",
+            "--token-file",
+            "missing-token-file",
+            "run",
+            "unblock",
+            "r1",
+            "override_wait",
+            "--wait-id",
+            "w1",
+            "--transition-key",
+            "done",
+            "--reason",
+            "verified",
+        ])
+        .unwrap();
+        assert!(
+            matches!(&cli.command, TopCommand::Run {command: RunCommand::Unblock {reason: Some(reason), action: Recovery::OverrideWait {..}, ..}} if reason == "verified")
+        );
+        assert!(
+            dispatch(cli)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("--token-file")
+        );
+        let (url, server) = spawn_demo_daemon().await;
+        let path = std::env::temp_dir().join(format!("token-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "test-invalid-credential\n").unwrap();
+        let client = client::TOKEN_FILE
+            .scope(path.clone(), async { FactoryClient::new(&url).unwrap() })
+            .await;
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(
+            client.diagnose_run("run-atlas-stacked-v2").await,
+            Err(CliError::Api { status: 401, .. })
+        ));
+        server.abort();
     }
 
     #[test]

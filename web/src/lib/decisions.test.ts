@@ -467,6 +467,21 @@ describe('decisions & Q&A trail helpers (Phase C1 Item #3)', () => {
 		expect(runWideAll).toHaveLength(3);
 	});
 
+	it('shows audit actor, action, outcome and reason only on the target run', () => {
+		const snapshot = createStaticDemoSnapshot();
+		const runId = 'run-atlas-stacked-v2';
+		const entry = {
+			id: 'audit-1', actor_token_id: 't1', actor_label: 'On call', actor_scope: 'operator',
+			run_id: runId, action: 'unblock:retry_stage', outcome: 'rejected', reason: 'Retry stalled work',
+			attempt_id: null, gate_id: null, wait_id: null, created_at_ms: 100, details_json: '{}'
+		};
+		snapshot.operator_audit_log = [entry, { ...entry, id: 'other', run_id: 'other-run' }];
+		const trail = buildDecisionTrail({ snapshot, runId, selectedAttemptId: null, includeParents: false });
+		expect(trail.filter((i) => i.kind === 'operator_audit')).toMatchObject([
+			{ headline: 'On call · unblock:retry_stage · rejected', detail: 'Retry stalled work' }
+		]);
+	});
+
 	it('surfaces persisted UI steerings, follow-ups, and handback notes in Decision Trail (Phase D3 #13)', () => {
 		const snap = createStaticDemoSnapshot();
 		const runId = 'run-atlas-stacked-v2';
