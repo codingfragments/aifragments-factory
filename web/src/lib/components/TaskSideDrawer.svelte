@@ -17,7 +17,7 @@
 	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
-	import { canPromoteRunToStacked } from '$lib/prs';
+	import { canAcceptExternalMergeIntervention, canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
@@ -940,6 +940,17 @@
 						></textarea>
 					</label>
 					<div class="flex flex-wrap gap-1.5">
+						{#if canAcceptExternalMergeIntervention(missionStore.snapshot, run.id)}
+							<p class="w-full">Only accept if you’ve reviewed the changes at the new PR head.</p>
+							<button
+								type="button"
+								disabled={!missionStore.canMutate || intervening !== null}
+								onclick={() => void triggerIntervention('accept_external_merge')}
+								class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+							>
+								{intervening === 'accept_external_merge' ? 'Accepting…' : 'Accept External Merge & Continue'}
+							</button>
+						{/if}
 						<button
 							type="button"
 							disabled={!missionStore.canMutate || intervening !== null}
