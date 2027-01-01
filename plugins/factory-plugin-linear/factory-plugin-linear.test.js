@@ -53,7 +53,7 @@ async function invokePlugin(rpcRequest, extraEnv = {}) {
 		});
 		let out = '';
 		let err = '';
-		child.stdout.on('data', (d) => (out += d.toString('utf8')));
+		child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
 		child.stderr.on('data', (d) => (err += d.toString('utf8')));
 		child.on('error', rejectDone);
 		child.on('close', (code) => {
@@ -77,7 +77,7 @@ beforeAll(async () => {
 		const chunks = [];
 		for await (const ch of req) chunks.push(ch);
 		const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-		recordedRequests.push({ auth: req.headers.authorization, variables: body.variables });
+		recordedRequests.push({ auth: req.headers.authorization, variables: body.variables, query: body.query });
 
 		if (mode === 'redirect') {
 			res.writeHead(302, { location: 'https://evil.example/steal' });
@@ -178,6 +178,34 @@ beforeAll(async () => {
 					makeIssue(414, '2026-12-10T10:00:00.000Z', { priority: 3 }),
 					makeIssue(415, '2026-12-15T12:00:00.000Z', { priority: 4 })
 				];
+			} else if (mode === 'hierarchy') {
+				const ts = '2026-12-10T10:00:00.000Z';
+				dataset = [
+					makeIssue(18, ts, {
+						parent: null,
+						children: {
+							nodes: [
+								makeIssue(32, ts, { title: 'Add\u0007checks', description: 'Verify:\n\t- OK\u0085' }),
+								null,
+								makeIssue(30, ts, { state: null, description: null }),
+								makeIssue(31, ts, { description: '' })
+							],
+							pageInfo: { hasNextPage: true }
+						}
+					}),
+					makeIssue(30, ts, { parent: { identifier: ' LIN-18\u0000' }, children: { nodes: [] } }),
+					makeIssue(33, ts, { children: null }),
+					makeIssue(34, ts, { children: { nodes: [null, { identifier: 'bad' }] } })
+				];
+			} else if (mode === 'large_hierarchy') {
+				const ts = '2026-12-10T10:00:00.000Z';
+				const child = makeIssue(99, ts, { description: '🚀'.repeat(12_000) });
+				for (let n = 1; n <= 16; n++) {
+					dataset.push(makeIssue(n, ts, {
+						description: 'A'.repeat(20_000),
+						children: { nodes: [child] }
+					}));
+				}
 			} else if (mode === 'large_1050_with_boundary_tie') {
 				// 1,050 issues where #49..#53 share the EXACT page-cap boundary timestamp T(51)!
 				for (let n = 1; n <= 1050; n++) {
@@ -397,6 +425,50 @@ afterAll(async () => {
 });
 
 describe('factory-plugin-linear JSON-RPC 2.0 tracker plugin', () => {
+	test('tracker.poll_issues inlines ordered sub-issues and records hierarchy without credentials', async () => {
+		mode = 'hierarchy';
+		recordedRequests = [];
+		const response = await invokePlugin({
+			jsonrpc: '2.0', id: 1, method: 'tracker.poll_issues', params: { config: { team: 'ENG' } }
+		});
+		const query = recordedRequests[0].query.replace(/\s+/g, ' ');
+		expect(query).toContain('parent { id identifier title }');
+		expect(query).toContain('children(first: 25) { nodes { id identifier title description state { name type } } pageInfo { hasNextPage } }');
+		expect(JSON.stringify(response)).not.toContain('lin_api_test_secret_key');
+		expect(JSON.stringify(response)).not.toContain('LINEAR_API_KEY');
+		const [story, child, flat, invalid] = response.result.issues;
+		expect(story.description).toBe([
+			'Body for LIN-18', '## Sub-Issues', '### LIN-32: Add checks [Todo]', 'Verify:\n\t- OK',
+			'### LIN-30: Linear Issue 30', '### LIN-31: Linear Issue 31 [Todo]',
+			'[Sub-issues truncated after 25 — see remaining sub-issues in Linear]'
+		].join('\n\n'));
+		expect(story.metadata_json).toMatchObject({
+			parent_key: null, child_keys: ['LIN-32', 'LIN-30', 'LIN-31'], children_truncated: true
+		});
+		expect(child.metadata_json.parent_key).toBe('LIN-18');
+		for (const issue of [child, flat, invalid]) {
+			expect(issue.description).toBe(`Body for ${issue.external_key}`);
+			expect(issue.metadata_json.child_keys).toBeUndefined();
+			expect(issue.metadata_json.children_truncated).toBeUndefined();
+		}
+	});
+
+	test('tracker.poll_issues bounds combined UTF-8 descriptions and the serialized hierarchy batch', async () => {
+		mode = 'large_hierarchy';
+		const response = await invokePlugin({
+			jsonrpc: '2.0', id: 2, method: 'tracker.poll_issues', params: { limit: 20, config: { team: 'ENG' } }
+		});
+		expect(Buffer.byteLength(JSON.stringify(response)) + 1).toBeLessThan(850 * 1024);
+		expect(response.result.issues.length).toBeLessThan(16);
+		const issue = response.result.issues[0];
+		expect(issue.metadata_json.description_truncated).toBe(true);
+		expect(issue.description).toContain('## Sub-Issues\n\n### LIN-99: Linear Issue 99 [Todo]\n\n🚀');
+		expect(issue.description.endsWith('[Truncated by factory-plugin-linear — see full issue in Linear]')).toBe(true);
+		expect(Buffer.byteLength(issue.description)).toBeLessThanOrEqual(65_536);
+		expect(Buffer.byteLength(issue.description)).toBeGreaterThan(65_532);
+		expect(issue.description).not.toMatch(/[\p{Cs}\uFFFD]/u);
+	});
+
 	test('tracker.poll_issues sends exact filters, drains all 1,050 issues w/ boundary ties with zero stalls/dups, and enforces strict validation', async () => {
 		mode = 'normal';
 		recordedRequests = [];
