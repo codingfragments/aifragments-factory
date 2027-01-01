@@ -1717,6 +1717,17 @@ export class FactoryMissionStore {
 		}
 	}
 
+	async applyMemory(payload: import('./generated').ApplyMemoryToProjectsRequest) {
+		if (this.staticMode || this.snapshot.demo_mode || !this.connected) {
+			throw new Error('Connect to a live daemon to apply memory.');
+		}
+		const gen = this.modeGeneration;
+		const result = await factoryApi.applyMemory(payload, DEFAULT_API_BASE, this.modeAbortController?.signal);
+		if (gen !== this.modeGeneration) return;
+		await this.refreshState();
+		if (gen === this.modeGeneration) return result;
+	}
+
 	async saveMemoryDoc(payload: import('./generated').UpsertMemoryDocRequest): Promise<{
 		ok: boolean;
 		doc?: import('./generated').MemoryDoc;

@@ -9,6 +9,21 @@ import {
 import type { MemoryDoc } from './generated';
 
 describe('memory-docs helpers', () => {
+	it('targets template skills by safe slug and preserves canonical paths on edit', () => {
+		const skill = buildMemorySkillTemplate('review');
+		const draft = {
+			layer: 'project_template' as const, scopeId: 'ui', scopeSlugForPrefix: 'ui',
+			relPath: skill.relPath, content: skill.content, overwrite: false
+		};
+		const path = previewCanonicalMemoryPath(draft.layer, 'ui', draft.relPath);
+		expect(path).toBe('templates/projects/ui/skills/review/SKILL.md');
+		expect(buildUpsertMemoryDocRequest(draft)).toMatchObject({ ok: true, payload: { scope_id: 'ui' } });
+		expect(buildUpsertMemoryDocRequest({ ...draft, scopeId: '../ui' }).ok).toBe(false);
+		expect(buildUpsertMemoryDocRequest({ ...draft, relPath: 'templates/projects/api/a.md' }).ok).toBe(false);
+		expect(buildUpsertMemoryDocRequest({ ...draft, docId: 'doc', relPath: path, overwrite: true }))
+			.toMatchObject({ ok: true, payload: { doc_id: 'doc', rel_path: path, overwrite: true } });
+	});
+
 	it('auto-appends .md for bare filenames and previews canonical paths', () => {
 		expect(normalizeMemoryFilename('invariants')).toBe('invariants.md');
 		expect(normalizeMemoryFilename('skills/api-rules/SKILL.md')).toBe('skills/api-rules/SKILL.md');

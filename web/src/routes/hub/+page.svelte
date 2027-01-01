@@ -6,6 +6,7 @@
 	import HarnessModelsPanel from '$lib/components/HarnessModelsPanel.svelte';
 	import HarnessTestModal from '$lib/components/HarnessTestModal.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
+	import ApplyMemoryModal from '$lib/components/ApplyMemoryModal.svelte';
 	import MemoryDocModal from '$lib/components/MemoryDocModal.svelte';
 	import PluginProfileModal from '$lib/components/PluginProfileModal.svelte';
 	import ProjectSettingsPanel from '$lib/components/ProjectSettingsPanel.svelte';
@@ -64,6 +65,7 @@
 	import { missionStore } from '$lib/store.svelte';
 
 	let newProjectTrigger = $state(0);
+	let applyingDoc = $state<MemoryDoc | null>(null);
 	let memoryDocModalOpen = $state(false);
 	let editingMemoryDoc = $state<MemoryDoc | null>(null);
 	let confirmingDeleteMemoryDocId = $state<string | null>(null);
@@ -336,6 +338,7 @@
 			memorySearchSeq += 1;
 			activeMemoryScope = 'all';
 			proposalTab = 'Open';
+			applyingDoc = null;
 			memoryDocModalOpen = false;
 			editingMemoryDoc = null;
 			confirmingDeleteMemoryDocId = null;
@@ -792,7 +795,7 @@
 				Factory Hub — 6-Pillar Control Plane
 			</h1>
 			<p class="text-xs text-ctp-subtext0">
-				Personas, Workflow v2 Playbooks, Skills &amp; MCP Declarations, 6-Dimension Memory &amp; Awareness Feed, Worker Nodes &amp; Plugins, and Run Telemetry.
+				Personas, Workflow v2 Playbooks, Skills &amp; MCP Declarations, Memory &amp; Awareness Feed, Worker Nodes &amp; Plugins, and Run Telemetry.
 			</p>
 		</div>
 		{#if activeTab === 'projects' && !missionStore.staticMode}
@@ -1642,7 +1645,7 @@
 			</div>
 		</div>
 
-	<!-- PILLAR 4: 6-DIMENSION ORTHOGONAL MEMORY & AWARENESS FEED -->
+	<!-- PILLAR 4: ORTHOGONAL MEMORY & AWARENESS FEED -->
 	{:else if activeTab === 'memory'}
 		<div class="space-y-5">
 			<!-- Awareness Feed -->
@@ -1792,17 +1795,18 @@
 				</div>
 			{/if}
 
-			<!-- 6-Dimension FTS5 Explorer -->
+			<!-- Memory FTS5 Explorer -->
 			<div class="space-y-3">
 				<div class="flex flex-wrap items-center justify-between gap-2">
 					<h2 class="text-xs font-semibold uppercase tracking-wider text-ctp-text">
-						6-Dimension Orthogonal Memory Explorer (SQLite FTS5)
+						Memory Explorer (SQLite FTS5)
 					</h2>
 					<label class="flex items-center gap-2 text-xs text-ctp-subtext1">
 						Scope
 						<select bind:value={activeMemoryScope} class="rounded-md border border-ctp-surface1 bg-ctp-mantle px-2 py-1 text-ctp-text">
 							<option value="all">All Scopes</option>
 							<option value="global">Global</option>
+							<option value="templates">Project Templates</option>
 							{#each missionStore.snapshot.projects as project (project.id)}
 								<option value={`project:${project.id}`}>Project: {project.name}</option>
 							{/each}
@@ -1835,7 +1839,7 @@
 							? 'border-ctp-lavender/50 bg-ctp-lavender/15 text-ctp-lavender font-semibold'
 							: 'border-ctp-surface0 bg-ctp-mantle text-ctp-subtext0 hover:text-ctp-text'}"
 					>
-						All 6 Dimensions ({baseMemoryDocs.length})
+						All {MEMORY_DIMENSIONS.length} Dimensions ({baseMemoryDocs.length})
 					</button>
 					{#each MEMORY_DIMENSIONS as dim (dim.layer)}
 						{@const count = baseMemoryDocs.filter((d) => d.layer === dim.layer).length}
@@ -1865,7 +1869,7 @@
 								submittedMemoryQuery = '';
 							}
 						}}
-						placeholder="Search all 6 Memory Dimensions (SQLite FTS5)..."
+						placeholder="Search all Memory Dimensions (SQLite FTS5)..."
 						class="flex-1 rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0"
 					/>
 					<button
@@ -1939,7 +1943,14 @@
 								</div>
 								<div class="font-mono text-[11px] text-ctp-overlay1">
 									{doc.rel_path} · scope={doc.scope_id}
+									{#if doc.layer === 'project_template'}
+										· Linked projects: {missionStore.snapshot.projects.filter((p) => p.memory_templates.includes(doc.scope_id)).length}
+									{/if}
 								</div>
+								{#if doc.layer === 'project_template' || doc.layer === 'project'}
+									<button type="button" class="rounded border border-ctp-blue/50 px-2 py-1 text-ctp-blue hover:bg-ctp-blue/10 cursor-pointer"
+										onclick={() => (applyingDoc = doc)}>Apply to Projects…</button>
+								{/if}
 								<MarkdownView
 									content={doc.body}
 									title={doc.title}
@@ -1954,12 +1965,13 @@
 				{/if}
 			</div>
 
+			<ApplyMemoryModal source={applyingDoc} onClose={() => (applyingDoc = null)} />
 			<MemoryDocModal
 				open={memoryDocModalOpen}
 				editing={editingMemoryDoc}
 				defaultLayer={activeMemoryLayer !== 'all' && activeMemoryLayer !== 'task'
 					? (activeMemoryLayer as DurableMemoryLayer)
-					: 'project'}
+					: activeMemoryScope === 'templates' ? 'project_template' : 'project'}
 				onClose={() => (memoryDocModalOpen = false)}
 				onSaved={() => {
 					memoryResults = null;

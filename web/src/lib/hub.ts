@@ -79,7 +79,7 @@ export interface MemoryDimensionMeta {
 }
 
 /**
- * Canonical 6-dimension Orthogonal Hybrid Memory matrix (RFC-004 §8).
+ * Canonical Orthogonal Hybrid Memory matrix (RFC-004 §8).
  */
 export const MEMORY_DIMENSIONS: readonly MemoryDimensionMeta[] = [
 	{
@@ -97,6 +97,14 @@ export const MEMORY_DIMENSIONS: readonly MemoryDimensionMeta[] = [
 		governance: 'approval_gate',
 		governanceLabel: 'Approval Gate',
 		description: 'Multi-repo topology.yaml, shared contracts, and cross-service boundaries.'
+	},
+	{
+		layer: 'project_template',
+		label: 'Project Templates',
+		shortLabel: 'Templates',
+		governance: 'approval_gate',
+		governanceLabel: 'Approval Gate',
+		description: 'Shared notes and skills for subscribed projects only.'
 	},
 	{
 		layer: 'repository',
@@ -136,7 +144,7 @@ export function dimensionMetaFor(layer: MemoryLayer): MemoryDimensionMeta {
 	return MEMORY_DIMENSIONS.find((d) => d.layer === layer) ?? MEMORY_DIMENSIONS[0];
 }
 
-export type MemoryScope = 'all' | 'global' | `project:${string}`;
+export type MemoryScope = 'all' | 'global' | 'templates' | `project:${string}`;
 
 export function filterMemoryDocsByScope(
 	docs: readonly MemoryDoc[],
@@ -144,6 +152,7 @@ export function filterMemoryDocsByScope(
 	{ projects, repositories, requirements, runs }: Pick<FactorySnapshot, 'projects' | 'repositories' | 'requirements' | 'runs'>
 ): readonly MemoryDoc[] {
 	if (scope === 'all') return docs;
+	if (scope === 'templates') return docs.filter((doc) => doc.layer === 'project_template');
 	if (scope === 'global') return docs.filter((doc) => doc.layer === 'global');
 	const project = projects.find((p) => `project:${p.id}` === scope);
 	if (!project) return [];
@@ -152,6 +161,8 @@ export function filterMemoryDocsByScope(
 	const runOwners = new Map(runs.map((r) => [r.id, requirementOwners.get(r.requirement_id)]));
 	return docs.filter(({ layer, scope_id, rel_path }) => {
 		switch (layer) {
+			case 'project_template':
+				return project.memory_templates.includes(scope_id);
 			case 'project': {
 				const owner = projects.find((p) => p.id === scope_id) ?? projects.find((p) => p.slug === scope_id);
 				return owner?.id === project.id;

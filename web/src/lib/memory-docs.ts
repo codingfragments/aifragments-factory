@@ -1,5 +1,7 @@
 import type { MemoryDoc, MemoryLayer, UpsertMemoryDocRequest } from './generated';
 
+import { isValidSafeId } from './requirement-edit';
+
 export type DurableMemoryLayer = Exclude<MemoryLayer, 'task'>;
 
 export const MAX_MEMORY_DOC_BYTES = 256 * 1024;
@@ -94,6 +96,9 @@ export function buildUpsertMemoryDocRequest(
 	const scopeId = input.scopeId.trim();
 	if (!scopeId) {
 		return { ok: false, error: 'Select a target scope for this memory note.' };
+	}
+	if (input.layer === 'project_template' && !isValidSafeId(scopeId)) {
+		return { ok: false, error: 'Template slug must use 1–128 letters, digits, hyphens or underscores.' };
 	}
 	if (input.layer === 'global' && scopeId !== 'global') {
 		return { ok: false, error: 'Global memory notes must use scope `global`.' };
