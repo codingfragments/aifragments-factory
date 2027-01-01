@@ -1828,6 +1828,14 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     cat <<'JSON'
 {"number":105,"title":"Unknown Mixed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""},{"name":"weird-check","status":"COMPLETED","conclusion":"UNRECOGNIZED"}]}
 JSON
+  elif [ "$FAKE_GH_CASE" = "contradictory_pending" ]; then
+    cat <<'JSON'
+{"number":107,"title":"Contradictory","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"weird-in-progress","status":"IN_PROGRESS","conclusion":"UNRECOGNIZED"}]}
+JSON
+  elif [ "$FAKE_GH_CASE" = "contradictory_cancelled" ]; then
+    cat <<'JSON'
+{"number":108,"title":"Contradictory Cancelled","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[{"name":"cancelled-in-progress","status":"IN_PROGRESS","conclusion":"CANCELLED"}]}
+JSON
   else
     cat <<'JSON'
 {"number":106,"title":"Malformed","state":"MERGED","headRefOid":"13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52","baseRefName":"main","reviewDecision":"","mergeCommit":{"oid":"4c22af2f3736c3ae80633ba417ca894e1ad6cf08"},"mergedAt":"2027-01-01T17:43:35Z","mergedBy":{"login":"op"},"reviews":[],"comments":[],"statusCheckRollup":[null,{"name":"ci-pending","status":"IN_PROGRESS","conclusion":""}]}
@@ -1844,7 +1852,12 @@ echo "[]"
             .join("../../plugins/factory-plugin-github/factory-plugin-github.mjs");
         let orig_path = std::env::var("PATH").unwrap_or_default();
         let merged_path = format!("{}:{orig_path}", fake_bin.display());
-        for case_name in ["unknown_mixed", "malformed"] {
+        for case_name in [
+            "unknown_mixed",
+            "malformed",
+            "contradictory_pending",
+            "contradictory_cancelled",
+        ] {
             let mut child = std::process::Command::new("node")
                 .arg(&plugin_script)
                 .env("PATH", &merged_path)

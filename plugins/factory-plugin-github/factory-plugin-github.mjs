@@ -768,7 +768,12 @@ function handlePoll(params) {
 		const name = ck.name || ck.context || 'check';
 		const status = (ck.status || '').toUpperCase();
 		const conclusion = (ck.conclusion || ck.state || '').toUpperCase();
-		if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
+		if (PENDING_STATES.has(status) && conclusion && !PENDING_STATES.has(conclusion)) {
+			// Contradictory record (e.g. status=IN_PROGRESS with conclusion=UNRECOGNIZED or CANCELLED):
+			// fail closed as unverifiable instead of masking as pending CI!
+			unverifiableChecks = true;
+			allChecksAcceptable = false;
+		} else if (PENDING_STATES.has(status) || PENDING_STATES.has(conclusion)) {
 			pendingChecks = true;
 			pendingChecksCount += 1;
 			allChecksAcceptable = false;
