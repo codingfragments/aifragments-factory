@@ -1081,6 +1081,8 @@ pub struct UpdateRepositorySettingsResponse {
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum InterveneAction {
+    /// Park the current attempt for explicit operator recovery.
+    Escalate,
     /// Launch a fresh retry attempt of the stuck stage with optional operator instructions.
     RetryStage,
     /// Re-validate and re-ingest the stuck stage's artifacts on disk and advance the workflow.
@@ -1089,6 +1091,102 @@ pub enum InterveneAction {
     SpawnController,
     /// Cancel/abort the Run cleanly.
     Abort,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct OperatorAuditEntry {
+    pub id: String,
+    pub actor_token_id: Option<String>,
+    pub actor_label: String,
+    pub actor_scope: String,
+    pub action: String,
+    pub run_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub gate_id: Option<String>,
+    pub wait_id: Option<String>,
+    pub reason: Option<String>,
+    pub outcome: String,
+    pub details_json: String,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PendingPrFeedbackReply {
+    #[serde(default)]
+    pub change_id: Option<String>,
+    pub repo_id: String,
+    pub pr_number: u32,
+    pub authors: Vec<String>,
+    pub trigger_head_sha: String,
+    pub transition_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunDiagnosticsResponse {
+    pub run: Run,
+    pub changes: Vec<crate::Change>,
+    pub stage_attempts: Vec<crate::StageAttempt>,
+    pub external_waits: Vec<crate::ExternalWait>,
+    pub external_events: Vec<crate::ExternalEventLedgerEntry>,
+    pub pending_pr_feedback_replies: Vec<PendingPrFeedbackReply>,
+    pub gates: Vec<crate::GateRecord>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub run_comments: Vec<crate::RunComment>,
+    pub operator_audit_log: Vec<OperatorAuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeHealthEntry {
+    pub node_id: crate::NodeId,
+    pub label: String,
+    pub health: NodeHealth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[ts(export)]
+pub enum UnblockAction {
+    ReconcileWatcher {
+        attempt_id: String,
+    },
+    PollWait {
+        wait_id: String,
+    },
+    Reingest,
+    RetryStage,
+    CancelAttempt {
+        attempt_id: String,
+    },
+    OverrideWait {
+        wait_id: String,
+        transition_key: String,
+    },
+    Escalate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct UnblockRunRequest {
+    pub action: UnblockAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnblockRunResponse {
+    pub ok: bool,
+    pub run_id: String,
+    pub action: UnblockAction,
+    pub message: String,
+    pub attempt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
