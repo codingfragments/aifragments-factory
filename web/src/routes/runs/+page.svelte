@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { classifyList } from '$lib/empty-states';
 	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
 	import CopyPill from '$lib/components/CopyPill.svelte';
 	import {
@@ -30,6 +31,9 @@
 	);
 	const visibleRows = $derived(
 		filterAndSortRunRows(allRows, { query, projectId, workflowId, status, sort })
+	);
+	const listState = $derived(
+		classifyList(missionStore.snapshot.projects.length, allRows.length, visibleRows.length)
 	);
 
 	// P1 #6: Immediately invalidate stale abort confirmation if SSE transitions that run to terminal/archived!
@@ -200,7 +204,15 @@
 	</section>
 
 	<!-- Runs List -->
-	{#if visibleRows.length === 0}
+	{#if listState === 'no_projects'}
+		<p class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center text-xs text-ctp-subtext1">
+			<a class="text-ctp-lavender hover:underline" href="/hub?tab=projects">Add your first project</a> to start tracking runs.
+		</p>
+	{:else if listState === 'no_items'}
+		<p class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center text-xs text-ctp-subtext1">
+			No runs yet. <a class="text-ctp-lavender hover:underline" href="/">Start a requirement on the board</a> to see it here.
+		</p>
+	{:else if listState === 'filter_mismatch'}
 		<div class="rounded-xl border border-ctp-surface0 bg-ctp-mantle p-8 text-center space-y-2 text-xs text-ctp-subtext0">
 			<div class="font-medium text-ctp-text">No runs match the current filters.</div>
 			{#if query || projectId !== 'all' || workflowId !== 'all' || status !== 'all'}

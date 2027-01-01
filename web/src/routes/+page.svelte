@@ -1,4 +1,5 @@
 <script lang="ts">
+	import CreateProjectModal from '$lib/components/CreateProjectModal.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { factoryApi } from '$lib/api';
@@ -351,7 +352,9 @@
 	}
 
 	let launchOpen = $state(false);
-	let projectName = $state('aifragments-factory');
+	let createProjectOpen = $state(false);
+	const noProjects = $derived(missionStore.snapshot.projects.length === 0);
+	let projectName = $state('');
 	let repoPath = $state('');
 	let reqTitle = $state('');
 	let stageId = $state('discover');
@@ -889,7 +892,7 @@
 		launching = true;
 		try {
 			const runId = await missionStore.launchStage({
-				project_name: projectName,
+				project_name: projectName.trim() || null,
 				repo_path: repoPath,
 				title: reqTitle,
 				stage_id: stageId,
@@ -921,7 +924,7 @@
 			</p>
 		</div>
 
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
 			{#if archivedRunCount > 0 || showArchived}
 				<label
 					class="flex items-center gap-1.5 rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-2 text-[11px] text-ctp-subtext1 cursor-pointer"
@@ -931,6 +934,7 @@
 				</label>
 			{/if}
 			<div
+				hidden={noProjects}
 				class="inline-flex items-center rounded-md border border-ctp-surface1 bg-ctp-base p-0.5 text-[11px]"
 				role="group"
 				aria-label="Subtask card visibility"
@@ -963,12 +967,36 @@
 			<button
 				type="button"
 				onclick={openNewRequirementModal}
-				class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
+				disabled={noProjects}
+				class="rounded-md disabled:opacity-45 disabled:cursor-not-allowed bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3.5 py-2 text-xs font-semibold text-ctp-action-primary-text shadow transition cursor-pointer"
 			>
 				+ New Requirement (6-Stage DAG)
 			</button>
 		</div>
 	</div>
+
+	{#if noProjects}
+		<section class="rounded-xl border border-ctp-surface1 bg-ctp-mantle p-6 space-y-4 text-xs text-ctp-subtext1">
+			<h2 class="text-base font-semibold text-ctp-text">Start with a Git repository</h2>
+			<p>Add a local checkout or remote Git URL to create your first project. Then start a requirement and follow its progress here.</p>
+			<div class="flex flex-wrap items-center gap-4">
+				<button
+					type="button"
+					disabled={!missionStore.connected}
+					onclick={() => (createProjectOpen = true)}
+					class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-2 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+				>
+					+ Add Your First Project
+				</button>
+				<a class="text-ctp-lavender hover:underline" href="/hub?tab=projects">Project settings</a>
+			</div>
+			<p>From your checkout: <code class="rounded bg-ctp-base px-2 py-1">factory project add .</code></p>
+			<button type="button" class="text-ctp-lavender hover:underline cursor-pointer" onclick={() => missionStore.enableStaticDemoMode()}>
+				Preview in Static Demo Mode
+			</button>
+		</section>
+	{/if}
+	<CreateProjectModal open={createProjectOpen} onClose={() => (createProjectOpen = false)} />
 
 	{#each swimlanes as lane (lane.project.id)}
 		{@const visibleSubCardsByCol = buildVisibleSubCardsByColumn({
@@ -1721,7 +1749,7 @@
 					<input
 						type="text"
 						bind:value={newReqTitle}
-						placeholder="Add idempotency keys across API, SDK, and Web"
+						placeholder="Describe the desired outcome"
 						required
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 					/>
@@ -1842,7 +1870,7 @@
 			<form onsubmit={handleLaunch} class="p-5 space-y-3 text-xs">
 				<div class="grid grid-cols-2 gap-3">
 					<label class="space-y-1 block">
-						<span class="text-ctp-subtext0">Project Name</span>
+						<span class="text-ctp-subtext0">Project Name (optional)</span>
 						<input
 							type="text"
 							bind:value={projectName}
@@ -1870,7 +1898,7 @@
 					<input
 						type="text"
 						bind:value={repoPath}
-						placeholder="/Users/.../my-repo"
+						placeholder="/path/to/repository"
 						required
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 font-mono text-ctp-text"
 					/>
@@ -1881,7 +1909,7 @@
 					<input
 						type="text"
 						bind:value={reqTitle}
-						placeholder="Inspect workspace crates and propose M1a engine plan"
+						placeholder="Review the repository structure"
 						required
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 					/>
@@ -1892,7 +1920,7 @@
 					<textarea
 						bind:value={prompt}
 						rows="4"
-						placeholder="Explore the repo, ask any clarifying questions with factory_ask, and emit discovery.md..."
+						placeholder="Describe the task and expected output..."
 						required
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-ctp-text"
 					></textarea>
