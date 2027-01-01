@@ -15646,16 +15646,14 @@ impl FactoryEngine {
         project: &Project,
         run: &Run,
         stuck: &StageAttempt,
+        note: Option<&str>,
     ) -> EngineResult<(ChangeRepoPr, Repository, String, RunComment)> {
         let invalid = || {
             EngineError::InvalidState(
-                "expected a stuck pr_review_wait with external merge head drift".into(),
+                "expected a stuck PR wait with external merge head drift".into(),
             )
         };
-        if stuck.stage_id != "pr_review_wait"
-            || stuck.stage_kind != StageKind::Wait
-            || self.transport.node_id() != &run.node_id
-        {
+        if stuck.stage_kind != StageKind::Wait || self.transport.node_id() != &run.node_id {
             return Err(invalid());
         }
         let cid = stuck.change_id.as_deref().ok_or_else(invalid)?;
@@ -15671,6 +15669,7 @@ impl FactoryEngine {
                 p.run_id == run.id
                     && p.plan_id == plan.id
                     && change.target_repos.contains(&p.repo_id)
+                    && p.state != ChangePrState::Merged
                     && p.pr_number.is_some_and(|n| {
                         reason.starts_with(&format!(
                             "PR #{n} for repo `{}` merged into ",
@@ -15740,21 +15739,26 @@ impl FactoryEngine {
                 "remote PR is not merged at the observed head".into(),
             ));
         }
-        let mut candidate = pr.clone();
-        candidate.expected_head_sha = Some(head.into());
+        let candidate = pr.with_operator_external_head(head);
         let merge = self
             .validate_live_external_merge_for_pr(&candidate, &repo, parent, &live, &path)
             .await?;
+        let mut body = format!(
+            "Operator accepted external merge of {} PR #{number} into {} ({merge}); expected head changed from {old} to {head}.",
+            repo.slug, repo.default_branch
+        );
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            let remaining =
+                FactoryStore::MAX_RUN_COMMENT_CHARS.saturating_sub(body.chars().count());
+            body.extend(std::iter::once('\n').chain(note.chars()).take(remaining));
+        }
         let comment = RunComment {
             id: Uuid::new_v4().to_string(),
             run_id: run.id.clone(),
             requirement_id: run.requirement_id.clone(),
             stage_id: Some(stuck.stage_id.clone()),
             attempt_id: Some(stuck.id.clone()),
-            body: format!(
-                "Operator accepted external merge of {} PR #{number} into {} ({merge}); expected head changed from {old} to {head}.",
-                repo.slug, repo.default_branch
-            ),
+            body,
             created_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let head = head.to_owned();
@@ -15872,7 +15876,13 @@ impl FactoryEngine {
                             )
                         })?;
                         let (pr, repo, head, comment) = self
-                            .confirm_operator_external_merge(store, &project, &run, &stuck_attempt)
+                            .confirm_operator_external_merge(
+                                store,
+                                &project,
+                                &run,
+                                &stuck_attempt,
+                                note,
+                            )
                             .await?;
                         with_store(store, |s| {
                             s.accept_external_merge_and_retry_wait_atomic(

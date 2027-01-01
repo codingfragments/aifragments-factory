@@ -1681,7 +1681,13 @@ async fn exercise_external_merge(head_drift: bool) {
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
         git(&["remote", "add", "origin", "."]);
-        for (number, extra) in [(120, false), (121, true)] {
+        for (number, prior_state) in [
+            (120, None),
+            (121, Some(ChangePrState::ChecksFailed)),
+            (122, Some(ChangePrState::ChangesRequested)),
+            (123, Some(ChangePrState::Open)),
+        ] {
+            let extra = prior_state.is_some();
             let branch = format!("factory/ch-{number}");
             git(&["checkout", "-b", &branch]);
             git(&["commit", "--allow-empty", "-m", "reviewed"]);
@@ -1717,6 +1723,9 @@ async fn exercise_external_merge(head_drift: bool) {
                     .remove(0)
             };
             let mut row = pr();
+            if let Some(prior) = prior_state {
+                row.state = prior;
+            }
             row.expected_head_sha = Some(expected.clone());
             row.remote_head_sha = Some(expected.clone());
             state
@@ -1734,12 +1743,15 @@ async fn exercise_external_merge(head_drift: bool) {
                 )
                 .await
                 .unwrap();
-            if extra {
+            if let Some(prior) = prior_state {
+                assert_eq!(pr().state, prior);
                 let accept = || {
                     app.clone().oneshot(
                         Request::post(format!("/api/runs/{run}/intervene"))
                             .header("content-type", "application/json")
-                            .body(Body::from(r#"{"action":"accept_external_merge"}"#))
+                            .body(Body::from(
+                                r#"{"action":"accept_external_merge","note":"  Reviewed fix  "}"#,
+                            ))
                             .unwrap(),
                     )
                 };
@@ -1792,6 +1804,7 @@ async fn exercise_external_merge(head_drift: bool) {
                         .is_err()
                 );
                 assert_eq!(pr().expected_head_sha.as_ref(), Some(&expected));
+                assert_eq!(pr().state, prior);
                 {
                     let s = state.store.lock().unwrap();
                     assert!(s.list_run_comments(Some(&run)).unwrap().is_empty());
@@ -1811,12 +1824,11 @@ async fn exercise_external_merge(head_drift: bool) {
                 let result: serde_json::Value = json_body(resp).await;
                 assert_eq!(status, StatusCode::OK, "{result}");
                 let s = state.store.lock().unwrap();
-                assert!(
-                    s.list_run_comments(Some(&run))
-                        .unwrap()
-                        .iter()
-                        .any(|c| c.body.contains(&expected) && c.body.contains(&head))
-                );
+                assert!(s.list_run_comments(Some(&run)).unwrap().iter().any(|c| {
+                    c.body.contains(&expected)
+                        && c.body.contains(&head)
+                        && c.body.ends_with("\nReviewed fix")
+                }));
                 let audit = s.list_operator_audit(Some(&run)).unwrap();
                 assert!(
                     audit

@@ -4903,6 +4903,7 @@ impl FactoryStore {
                     || pr.repo_id != repo.id
                     || !self.list_repositories()?.contains(repo)
                     || pr.restack_state != RestackState::Idle
+                    || pr.state == ChangePrState::Merged
                     || head.trim().is_empty()
                     || pr.remote_head_sha.as_deref() != Some(head)
                     || pr.expected_head_sha.as_deref() == Some(head)
@@ -4923,9 +4924,7 @@ impl FactoryStore {
                         "external merge parent is not merged".into(),
                     ));
                 }
-                let mut synced = pr.clone();
-                synced.expected_head_sha = Some(head.into());
-                synced.remote_head_sha = Some(head.into());
+                let mut synced = pr.with_operator_external_head(head);
                 synced.updated_at_ms = retry.started_at_ms;
                 self.upsert_change_repo_pr(&synced)?;
                 self.insert_run_comment(comment)?;
