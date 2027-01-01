@@ -1,5 +1,7 @@
 import type {
 	ChangeExecutionMode,
+	FactorySnapshot,
+	MemoryProposal,
 	McpServerSpec,
 	MemoryAwarenessEvent,
 	MemoryDoc,
@@ -132,6 +134,69 @@ export const MEMORY_DIMENSIONS: readonly MemoryDimensionMeta[] = [
 
 export function dimensionMetaFor(layer: MemoryLayer): MemoryDimensionMeta {
 	return MEMORY_DIMENSIONS.find((d) => d.layer === layer) ?? MEMORY_DIMENSIONS[0];
+}
+
+export type MemoryScope = 'all' | 'global' | `project:${string}`;
+
+export function filterMemoryDocsByScope(
+	docs: readonly MemoryDoc[],
+	scope: MemoryScope,
+	{ projects, repositories, requirements, runs }: Pick<FactorySnapshot, 'projects' | 'repositories' | 'requirements' | 'runs'>
+): readonly MemoryDoc[] {
+	if (scope === 'all') return docs;
+	if (scope === 'global') return docs.filter((doc) => doc.layer === 'global');
+	const project = projects.find((p) => `project:${p.id}` === scope);
+	if (!project) return [];
+
+	const requirementOwners = new Map(requirements.map((r) => [r.id, r.project_id]));
+	const runOwners = new Map(runs.map((r) => [r.id, requirementOwners.get(r.requirement_id)]));
+	return docs.filter(({ layer, scope_id, rel_path }) => {
+		switch (layer) {
+			case 'project': {
+				const owner = projects.find((p) => p.id === scope_id) ?? projects.find((p) => p.slug === scope_id);
+				return owner?.id === project.id;
+			}
+			case 'repository': {
+				// Stable IDs win. Never guess the owner of an ambiguous legacy slug.
+				const repo = repositories.find((r) => r.id === scope_id);
+				if (repo) return repo.project_id === project.id;
+				const matches = repositories.filter((r) => r.slug === scope_id);
+				if (!matches.some((r) => r.project_id === project.id)) return false;
+				const prefix = `repos/${project.slug}/${scope_id}/`;
+				return matches.length === 1 || rel_path.replaceAll('\\', '/').startsWith(prefix);
+			}
+			case 'task':
+				return (requirementOwners.get(scope_id) ?? runOwners.get(scope_id)) === project.id;
+			default:
+				return false;
+		}
+	});
+}
+
+export const PROPOSAL_TABS = ['Open', 'Approved', 'Rejected', 'Edited', 'All'] as const;
+export type ProposalTab = (typeof PROPOSAL_TABS)[number];
+
+export function filterMemoryProposals(
+	proposals: MemoryProposal[],
+	events: readonly MemoryAwarenessEvent[]
+): Record<ProposalTab, MemoryProposal[]> {
+	const edited = new Set(events.filter((e) => e.edited_block_sha256 != null).map((e) => e.proposal_id));
+	const groups: Record<ProposalTab, MemoryProposal[]> = {
+		Open: [], Approved: [], Rejected: [], Edited: [], All: proposals
+	};
+	for (const proposal of proposals) {
+		switch (proposal.status) {
+			case 'pending':
+				groups.Open.push(proposal);
+				break;
+			case 'rejected':
+				groups.Rejected.push(proposal);
+				break;
+			case 'accepted':
+				groups[edited.has(proposal.id) ? 'Edited' : 'Approved'].push(proposal);
+		}
+	}
+	return groups;
 }
 
 export function filterMemoryDocs(
