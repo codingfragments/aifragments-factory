@@ -3246,7 +3246,8 @@ export class FactoryMissionStore {
 	async interveneRun(
 		runId: string,
 		action: InterveneAction,
-		note?: string
+		note?: string,
+		changeId?: string
 	): Promise<{ ok: boolean; response?: InterveneRunResponse; error?: string }> {
 		if (!this.canMutate) {
 			return { ok: false, error: 'Wait for daemon connection before intervening on a Run.' };
@@ -3259,7 +3260,7 @@ export class FactoryMissionStore {
 		try {
 			const res = await factoryApi.interveneRun(
 				runId,
-				{ action, note: note?.trim() ? note.trim() : undefined },
+				{ action, change_id: changeId, note: note?.trim() ? note.trim() : undefined },
 				DEFAULT_API_BASE,
 				signal
 			);

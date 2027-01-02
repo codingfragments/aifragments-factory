@@ -8,6 +8,7 @@ import {
 	countOpenActivePlanPrs,
 	countPrBuckets,
 	filterPrRows,
+	findExternalMergeInterventionTarget,
 	groupPrRowsByProject,
 	isConfirmingMergeStillValid
 } from './prs';
@@ -26,6 +27,78 @@ describe('canAcceptExternalMergeIntervention', () => {
 		wait.intervention_reason = `PR #102 for repo \`sdk\` merged into \`main\` (expected \`main\`, parent_state=None, restack=Idle, live_head=\`${pr.remote_head_sha}\`, approved_green=true)`;
 		return { snap, run, change, wait, pr, visible: () => canAcceptExternalMergeIntervention(snap, run.id) };
 	}
+
+	function stack() {
+		const { snap, run, change, wait, pr, visible } = drift();
+		pr.pr_number = 1;
+		wait.intervention_reason = wait.intervention_reason!.replace('#102', '#1');
+		const rows = [pr];
+		for (const number of [2, 3]) {
+			const id = `child-${number}`;
+			snap.changes.push({ ...change, id });
+			const child = {
+				...pr, id: `pr-${number}`, change_id: id, pr_number: number,
+				parent_change_id: rows[number - 2].change_id,
+				expected_head_sha: pr.remote_head_sha,
+				restack_state: number === 2 ? 'pending' as const : 'idle' as const
+			};
+			rows.push(child);
+			snap.change_repo_prs.unshift(child);
+			snap.stage_attempts.unshift({
+				...wait, id: `wait-${number}`, change_id: id, started_at_ms: wait.started_at_ms + number,
+				intervention_reason: wait.intervention_reason!.replace('#1', `#${number}`)
+					.replace('None', 'Some(Open)').replace('Idle', number === 2 ? 'Pending' : 'Idle')
+			});
+		}
+		return { rows, visible, target: () => findExternalMergeInterventionTarget(snap, run.id) };
+	}
+
+	it('advances #1 → #2 → #3 using current ancestry despite stale open-parent diagnostics', () => {
+		const { rows, visible, target } = stack();
+		for (const pr of rows) {
+			expect(visible()).toBe(true);
+			expect(target()).toBe(pr);
+			pr.state = 'merged';
+		}
+		expect(visible()).toBe(false);
+	});
+
+	it('prefers shallowest then oldest when separate waits are eligible', () => {
+		const { rows: [root, middle, leaf], target } = stack();
+		leaf.parent_change_id = null;
+		leaf.restack_state = 'pushed_pending_retarget';
+		expect(target()).toBe(root);
+		root.state = 'merged';
+		expect(target()).toBe(leaf);
+		leaf.state = 'merged';
+		expect(target()).toBe(middle);
+	});
+
+	it('rejects blocked, missing and cyclic ancestors even with a merged immediate parent', () => {
+		const { rows: [root, middle], visible } = stack();
+		middle.state = 'merged';
+		root.restack_state = 'conflict';
+		expect(visible()).toBe(false);
+		root.state = 'merged';
+		root.parent_change_id = 'missing';
+		expect(visible()).toBe(false);
+		root.parent_change_id = middle.change_id;
+		expect(visible()).toBe(false);
+	});
+
+	it.each([true, false])('accepts pushed_pending_retarget (equal head: %s)', (equal) => {
+		const { pr, wait, visible } = drift();
+		pr.restack_state = 'pushed_pending_retarget';
+		wait.intervention_reason = wait.intervention_reason!.replace('Idle', 'PushedPendingRetarget');
+		if (equal) pr.expected_head_sha = pr.remote_head_sha;
+		expect(visible()).toBe(true);
+	});
+
+	it.each(['pending', 'conflict', 'rebased_pending_push'] as const)('rejects standalone %s', (state) => {
+		const { pr, visible } = drift();
+		pr.restack_state = state;
+		expect(visible()).toBe(false);
+	});
 
 	it('offers acceptance for the stuck wait even though local PR state is still open', () => {
 		const { visible, pr } = drift();

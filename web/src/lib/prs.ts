@@ -10,19 +10,50 @@ import type {
 	RunStatus
 } from './generated';
 
-/** The sensor records a remote merge in the wait reason, but deliberately leaves
- * the PR locally unmerged until validation succeeds. The daemon rechecks live state. */
 export function canAcceptExternalMergeIntervention(snapshot: FactorySnapshot, runId: string): boolean {
+	return findExternalMergeInterventionTarget(snapshot, runId) !== undefined;
+}
+
+// The sensor's parent_state is historical. Require the entire current lineage to
+// be merged in this repository, even when the original wait reported Some(Open).
+function mergedStackDepth(pr: ChangeRepoPr, rows: ChangeRepoPr[]): number | undefined {
+	const seen = new Set<string>();
+	let parentId = pr.parent_change_id;
+	while (parentId !== null) {
+		if (seen.has(parentId)) return undefined;
+		seen.add(parentId);
+		const parent = rows.find((p) => p.change_id === parentId && p.repo_id === pr.repo_id);
+		if (parent?.state !== 'merged') return undefined;
+		parentId = parent.parent_change_id;
+	}
+	return seen.size;
+}
+
+function canRecoverExternalHead(pr: ChangeRepoPr): boolean {
+	if (pr.state === 'merged' || pr.state === 'closed_without_merge' ||
+		!pr.expected_head_sha?.trim() || !pr.remote_head_sha?.trim()) return false;
+	switch (pr.restack_state) {
+		case 'idle': return pr.parent_change_id !== null || pr.expected_head_sha !== pr.remote_head_sha;
+		case 'pending': return pr.parent_change_id !== null;
+		case 'pushed_pending_retarget': return true;
+		default: return false;
+	}
+}
+
+/** Mirror the daemon's (depth, start time, attempt id) selection. It rechecks live state. */
+export function findExternalMergeInterventionTarget(
+	snapshot: FactorySnapshot, runId: string
+): ChangeRepoPr | undefined {
 	const run = snapshot.runs.find((r) => r.id === runId);
-	if (run?.status !== 'needs_intervention') return false;
+	if (run?.status !== 'needs_intervention') return undefined;
 	const changes = snapshot.changes.filter((c) => c.run_id === runId);
 	const attempts = snapshot.stage_attempts.filter((a) => a.run_id === runId);
 	if (
 		changes.some((c) => c.status === 'paused_for_takeover') ||
 		attempts.some((a) => a.status === 'paused_for_takeover')
-	) return false;
+	) return undefined;
 
-	// Intervention targets the most recent stuck scope, not any historical failure.
+	// Only the latest non-controller attempt in each scope can be stuck.
 	const latest = new Map<string | null, (typeof attempts)[number]>();
 	for (const attempt of attempts) {
 		if (attempt.stage_id === CONTROLLER_RECOVER_STAGE_ID) continue;
@@ -44,41 +75,32 @@ export function canAcceptExternalMergeIntervention(snapshot: FactorySnapshot, ru
 					(controller.status === 'needs_intervention' && controller.ended_at_ms === null)))
 		) blocked.add(controller.change_id);
 	}
-	const stuck = [...latest.values()]
-		.filter((a) => a.status === 'needs_intervention' && !blocked.has(a.change_id))
-		.sort((a, b) => b.started_at_ms - a.started_at_ms)[0];
-	if (stuck?.stage_kind !== 'wait' || !stuck.intervention_reason) return false;
-	const reason = stuck.intervention_reason;
-	const change = changes.find((c) => c.id === stuck.change_id);
-	if (change?.status !== 'needs_intervention') return false;
-	const active = snapshot.plans.some(
-		(p) => p.run_id === runId && p.id === change.plan_id && p.status === 'active'
-	);
-	if (!active) return false;
-
-	return snapshot.change_repo_prs.some((pr) => {
-		if (
-			pr.run_id !== runId ||
-			pr.change_id !== change.id ||
-			pr.plan_id !== change.plan_id ||
-			!change.target_repos.includes(pr.repo_id) ||
-			pr.pr_number === null ||
-			pr.state === 'merged' ||
-			pr.restack_state !== 'idle' ||
-			!pr.expected_head_sha?.trim() ||
-			!pr.remote_head_sha?.trim() ||
-			pr.expected_head_sha === pr.remote_head_sha
-		) return false;
+	const plan = snapshot.plans.find((p) => p.run_id === runId && p.status === 'active');
+	if (!plan) return undefined;
+	const rows = snapshot.change_repo_prs.filter((p) => p.run_id === runId && p.plan_id === plan.id);
+	const eligible = [];
+	for (const wait of latest.values()) {
+		const reason = wait.intervention_reason;
+		if (wait.status !== 'needs_intervention' || wait.stage_kind !== 'wait' ||
+			blocked.has(wait.change_id) || !reason) continue;
+		const change = changes.find((c) => c.id === wait.change_id && c.plan_id === plan.id);
+		if (change?.status !== 'needs_intervention') continue;
+		const matches = rows.filter((p) =>
+			p.change_id === change.id && change.target_repos.includes(p.repo_id) &&
+			p.pr_number !== null && reason.startsWith(`PR #${p.pr_number} for repo \`${p.repo_slug}\` merged into `)
+		);
+		if (matches.length !== 1) continue;
+		const pr = matches[0];
 		const branch = snapshot.repositories.find((r) => r.id === pr.repo_id)?.default_branch;
-		const parent = pr.parent_change_id ? 'Some(Merged)' : 'None';
-		if (!branch) return false;
-		// Match the sensor diagnostic exactly so unrelated policy failures stay hidden.
-		const driftReason =
-			`PR #${pr.pr_number} for repo \`${pr.repo_slug}\` merged into \`${branch}\` ` +
-			`(expected \`${branch}\`, parent_state=${parent}, restack=Idle, ` +
-			`live_head=\`${pr.remote_head_sha}\`, approved_green=true)`;
-		return reason === driftReason;
-	});
+		if (!canRecoverExternalHead(pr) || !branch ||
+			!reason.includes(`merged into \`${branch}\` (`) ||
+			!reason.endsWith(`live_head=\`${pr.remote_head_sha}\`, approved_green=true)`)) continue;
+		const depth = mergedStackDepth(pr, rows);
+		if (depth !== undefined) eligible.push({ pr, depth, wait });
+	}
+	eligible.sort((a, b) => a.depth - b.depth || a.wait.started_at_ms - b.wait.started_at_ms ||
+		(a.wait.id < b.wait.id ? -1 : a.wait.id > b.wait.id ? 1 : 0));
+	return eligible[0]?.pr;
 }
 
 export type PrStatusBucket = 'all' | 'open' | 'attention' | 'merged' | 'closed';

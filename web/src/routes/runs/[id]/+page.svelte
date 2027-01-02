@@ -30,7 +30,7 @@
 		formatFullBriefMarkdown,
 		isStageAuditCommentBody
 	} from '$lib/decisions';
-	import { canAcceptExternalMergeIntervention, canPromoteRunToStacked } from '$lib/prs';
+	import { findExternalMergeInterventionTarget, canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import { formatFriendlyStageName, getAttemptTerminalState } from '$lib/task-display';
@@ -120,12 +120,12 @@
 		)
 	);
 
-	async function triggerIntervention(action: InterveneAction) {
+	async function triggerIntervention(action: InterveneAction, changeId?: string) {
 		if (!run || intervening) return;
 		intervening = action;
 		interveneError = null;
 		try {
-			const res = await missionStore.interveneRun(run.id, action, interveneNote);
+			const res = await missionStore.interveneRun(run.id, action, interveneNote, changeId);
 			if (!res.ok) {
 				interveneError = res.error ?? 'Intervention failed.';
 			} else {
@@ -177,6 +177,7 @@
 
 	const runId = $derived(page.params.id ?? '');
 	const run = $derived(missionStore.snapshot.runs.find((r) => r.id === runId));
+	const mergeTarget = $derived(findExternalMergeInterventionTarget(missionStore.snapshot, runId));
 	const requirement = $derived(
 		run ? missionStore.snapshot.requirements.find((r) => r.id === run.requirement_id) : undefined
 	);
@@ -1044,12 +1045,12 @@
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0 resize-y"
 					></textarea>
 					<div class="flex flex-wrap items-center gap-2 text-xs">
-						{#if canAcceptExternalMergeIntervention(missionStore.snapshot, run.id)}
-							<p class="w-full">Only accept if you’ve reviewed the changes at the new PR head.</p>
+						{#if mergeTarget}
+							<p class="w-full">Review <strong>{mergeTarget.repo_slug} #{mergeTarget.pr_number}</strong> at <code>{mergeTarget.remote_head_sha?.slice(0, 8)}</code> before accepting.</p>
 							<button
 								type="button"
 								disabled={!missionStore.canMutate || intervening !== null}
-								onclick={() => void triggerIntervention('accept_external_merge')}
+								onclick={() => void triggerIntervention('accept_external_merge', mergeTarget.change_id)}
 								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 							>
 								{intervening === 'accept_external_merge' ? 'Accepting…' : 'Accept External Merge & Continue'}
