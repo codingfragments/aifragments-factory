@@ -146,6 +146,8 @@ env:
 
 ## 4. How the Coordinator Picks a PR Plugin (4-Tier Binding Precedence)
 
+`pr.poll` may include `pr_url`, `git_url`, and, on local nodes only, `fallback_repo_path`. The managed worktree (`repo_path`) may have been pruned. The GitHub plugin targets the repository from the PR URL, clone URL, or `config.repo` (`owner/repo`), in that order, for both PR details and inline comments. Without a repository target it requires an existing worktree or fallback checkout.
+
 For every repository PR operation (`pr.poll`, `pr.merge`, `pr.retarget_base`, `pr.comment`, stacked restack, and `auto` delivery-mode detection), `PrPluginRegistry` resolves the plugin in strict order:
 
 1. **Repository Override (`Repository.pr_plugin_id`)** — Configured in **Hub → Projects → Edit Repository → PR Plugin Profile Override**. Highest precedence; ideal when one multi-repo Project spans multiple GitHub accounts.

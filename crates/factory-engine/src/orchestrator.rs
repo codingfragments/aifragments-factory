@@ -5836,16 +5836,8 @@ impl FactoryEngine {
                 .await?;
 
             // P0 #5: Fresh LIVE eligibility check right before mutating!
-            let live = plugin
-                .poll_pr(&PrPollRequest {
-                    repo_path: repo_path.clone(),
-                    change_id: change.id.clone(),
-                    repo_id: pr.repo_id.clone(),
-                    pr_number: pr_num,
-                    cursor_json: pr.cursor_json.clone(),
-                    config: serde_json::json!({}),
-                })
-                .await?;
+            let poll = PrPollRequest::for_pr(&pr, repo, repo_path.clone(), pr_num, is_local_node);
+            let live = plugin.poll_pr(&poll).await?;
             pr.mergeable_state = live.mergeable_state;
             pr.last_polled_at_ms = Some(now_ms);
             pr.last_poll_error = None;
@@ -5935,8 +5927,7 @@ impl FactoryEngine {
                     &pr,
                     repo_ref,
                     parent_state,
-                    &repo_path,
-                    pr_num,
+                    &poll,
                     expected_head,
                     &resp,
                 )
@@ -6305,11 +6296,11 @@ impl FactoryEngine {
         pr: &ChangeRepoPr,
         repo: &Repository,
         parent_pr_state: Option<ChangePrState>,
-        repo_path: &str,
-        pr_number: u32,
+        poll: &PrPollRequest,
         expected_sha: &str,
         resp: &factory_plugins::PrMergeResponse,
     ) -> EngineResult<(String, bool, Option<factory_plugins::PrPollResponse>)> {
+        let pr_number = poll.pr_number;
         if resp.pending {
             return Err(EngineError::InvalidState(format!(
                 "remote queued/deferred merge for PR #{pr_number} instead of confirming final merge"
@@ -6331,16 +6322,7 @@ impl FactoryEngine {
             )));
         }
         if resp.already_merged_externally {
-            let verify_live = plugin
-                .poll_pr(&PrPollRequest {
-                    change_id: pr.change_id.clone(),
-                    repo_id: pr.repo_id.clone(),
-                    repo_path: repo_path.to_string(),
-                    pr_number,
-                    cursor_json: pr.cursor_json.clone(),
-                    config: serde_json::json!({}),
-                })
-                .await?;
+            let verify_live = plugin.poll_pr(poll).await?;
             if verify_live.live_state != Some(ChangePrState::Merged)
                 || resp.head_sha != verify_live.live_head_sha
             {
@@ -6354,7 +6336,7 @@ impl FactoryEngine {
                     repo,
                     parent_pr_state,
                     &verify_live,
-                    repo_path,
+                    &poll.repo_path,
                 )
                 .await?;
             Ok((validated_sha, true, Some(verify_live)))
@@ -6619,14 +6601,13 @@ impl FactoryEngine {
             )
             .await?;
         let resp = match plugin
-            .poll_pr(&PrPollRequest {
-                change_id: change.id.clone(),
-                repo_id: pr.repo_id.clone(),
-                repo_path: repo_path.clone(),
+            .poll_pr(&PrPollRequest::for_pr(
+                &pr,
+                Some(&repo),
+                repo_path.clone(),
                 pr_number,
-                cursor_json: pr.cursor_json.clone(),
-                config: serde_json::json!({}),
-            })
+                is_local_node,
+            ))
             .await
         {
             Ok(resp) => resp,
@@ -7029,17 +7010,14 @@ impl FactoryEngine {
             is_local_node,
         )?;
 
-        let live = match plugin
-            .poll_pr(&PrPollRequest {
-                change_id: change.id.clone(),
-                repo_id: pr.repo_id.clone(),
-                repo_path: repo_path.clone(),
-                pr_number,
-                cursor_json: pr.cursor_json.clone(),
-                config: serde_json::json!({}),
-            })
-            .await
-        {
+        let poll = PrPollRequest::for_pr(
+            &pr,
+            Some(&repo),
+            repo_path.clone(),
+            pr_number,
+            is_local_node,
+        );
+        let live = match plugin.poll_pr(&poll).await {
             Ok(resp) => resp,
             Err(err) => {
                 let mut failed = pr.clone();
@@ -7220,8 +7198,7 @@ impl FactoryEngine {
                     &pr,
                     &repo,
                     parent_pr_state,
-                    &repo_path,
-                    pr_number,
+                    &poll,
                     expected_sha,
                     &resp,
                 )
@@ -15888,12 +15865,14 @@ impl FactoryEngine {
             .await?;
         let live = plugin
             .poll_pr(&PrPollRequest {
-                change_id: cid.into(),
-                repo_id: repo.id.clone(),
-                repo_path: path.clone(),
-                pr_number: number,
                 cursor_json: "{}".into(),
-                config: serde_json::json!({}),
+                ..PrPollRequest::for_pr(
+                    &pr,
+                    Some(&repo),
+                    path.clone(),
+                    number,
+                    self.transport.kind() == TransportKind::Local,
+                )
             })
             .await
             .map_err(|e| {

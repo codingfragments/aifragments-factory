@@ -517,12 +517,8 @@ async fn poll_and_evaluate_external_wait_inner(
         )?;
 
         let poll_req = PrPollRequest {
-            change_id: change.id.clone(),
-            repo_id: pr.repo_id.clone(),
-            repo_path,
-            pr_number,
-            cursor_json: pr.cursor_json.clone(),
             config: sensor_cfg.clone(),
+            ..PrPollRequest::for_pr(pr, repo_opt, repo_path, pr_number, is_local_node)
         };
 
         let resp_res = if registry.is_some() {

@@ -27,6 +27,62 @@ function invokePlugin(rpcRequest, fakeBinDir, extraEnv = {}) {
 	return JSON.parse(stdout.trim());
 }
 
+test('pr.poll keeps merge and inline events after worktree pruning', () => {
+	const fakeDir = makeFakeGhDir(`
+		const args = process.argv.slice(2);
+		const { TARGET, HOST } = process.env;
+		if (args[0] === 'pr') {
+			if (args[1] !== 'view' || args[2] !== '42' || !args.includes('-R') || args[args.indexOf('-R') + 1] !== TARGET) process.exit(1);
+			console.log(JSON.stringify({ state: 'MERGED', baseRefName: 'main', headRefOid: 'head', mergeCommit: { oid: 'sha' } }));
+		} else {
+			if (args[0] !== 'api' || args[1] !== 'repos/org/app/pulls/42/comments' || !args.includes('--paginate')) process.exit(1);
+			if (HOST && (!args.includes('--hostname') || args[args.indexOf('--hostname') + 1] !== HOST)) process.exit(1);
+			console.log(JSON.stringify([{ id: 1, user: { login: 'reviewer' }, path: 'src/app.js', line: 3 }]));
+		}
+	`);
+	try {
+		for (const [source, HOST, TARGET] of [
+			[{ pr_url: 'https://github.com/org/app/pull/42', git_url: 'git@github.com:fork/app.git' }, 'github.com', 'org/app'],
+			[{ pr_url: 'https://ghe.example.org/org/app/pull/42' }, 'ghe.example.org', 'ghe.example.org/org/app'],
+			[{ git_url: 'git@ghe.example.org:org/app.git' }, 'ghe.example.org', 'ghe.example.org/org/app'],
+			[{ git_url: 'https://github.com/org/app.git' }, 'github.com', 'org/app'],
+			[{ config: { repo: 'org/app' } }, '', 'org/app']
+		]) {
+			const reply = invokePlugin({
+				jsonrpc: '2.0', id: 1, method: 'pr.poll',
+				params: { repo_path: join(fakeDir, 'pruned'), pr_number: 42, ...source }
+			}, fakeDir, { HOST, TARGET });
+			expect(reply.error).toBeUndefined();
+			expect(reply.result.events).toContainEqual(expect.objectContaining({ type: 'pr_merged' }));
+			expect(reply.result.events).toContainEqual(expect.objectContaining({
+				external_event_id: 'inline_comment:1', path: 'src/app.js', line: 3
+			}));
+		}
+	} finally {
+		rmSync(fakeDir, { recursive: true, force: true });
+	}
+});
+
+test('pr.poll uses the fallback checkout or fails before invoking gh without a target', () => {
+	const fakeDir = makeFakeGhDir(`
+		if (process.cwd() !== require('node:fs').realpathSync(process.env.CHECKOUT)) process.exit(1);
+		console.log(process.argv[2] === 'api' ? '[]' : '{"state":"OPEN","headRefOid":"head"}');
+	`);
+	const poll = (extra) => invokePlugin({
+		jsonrpc: '2.0', id: 1, method: 'pr.poll',
+		params: { repo_path: join(fakeDir, 'pruned'), pr_number: 42, ...extra }
+	}, fakeDir, { CHECKOUT: fakeDir });
+	try {
+		expect(poll({ fallback_repo_path: fakeDir }).result.live_head_sha).toBe('head');
+		expect(poll({}).error.message).toContain('existing repo_path');
+		expect(poll({ config: { repo: '../app' } }).error.message).toContain('invalid GitHub repository');
+		expect(poll({ pr_url: 'https://user@ghe.example.org/org/app/pull/42' }).error.message).toContain('userinfo');
+		expect(poll({ pr_url: 'https://github.com/org/app/pull/41' }).error.message).toContain('does not match');
+	} finally {
+		rmSync(fakeDir, { recursive: true, force: true });
+	}
+});
+
 test('pr.poll reports mergeability and stable open-only conflict events', () => {
 	const fakeDir = makeFakeGhDir(`
 		const fields = process.argv.at(-1).split(',');
@@ -39,7 +95,7 @@ test('pr.poll reports mergeability and stable open-only conflict events', () => 
 	`);
 	const poll = (overrides, old = false) => invokePlugin({
 		jsonrpc: '2.0', id: 1, method: 'pr.poll',
-		params: { change_id: 'c', repo_id: 'r', pr_number: 42 }
+		params: { change_id: 'c', repo_id: 'r', repo_path: fakeDir, pr_number: 42 }
 	}, fakeDir, {
 		OLD_GH: old ? '1' : '',
 		TEST_PR: JSON.stringify({
