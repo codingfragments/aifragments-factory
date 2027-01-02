@@ -49,6 +49,19 @@ function makeRepo(overrides: Partial<Repository> = {}): Repository {
 }
 
 describe('project-settings draft reconciliation (Phase D)', () => {
+	it('preserves subscription order and local edits across concurrent roster updates', () => {
+		const base = draftFromProject(makeProject({ memory_templates: ['ui', 'api'] }));
+		const local = { ...base, memory_templates: ['api', 'ui'] };
+		const remote = { ...base, memory_templates: [] };
+		expect(buildDirtyProjectPatch(base, { ...base, memory_templates: ['ui', 'api'] })).toEqual({});
+		expect(buildDirtyProjectPatch(base, remote)).toEqual({ memory_templates: [] });
+		expect(reconcileProjectSnapshotUpdate(base, base, remote).draft.memory_templates).toEqual([]);
+		const result = reconcileProjectSnapshotUpdate(base, local, remote);
+		expect(result.conflictedFields).toEqual(['memory_templates']);
+		expect(buildDirtyProjectPatch(result.baseline, result.draft)).toEqual({ memory_templates: ['api', 'ui'] });
+		expect(reconcileProjectSnapshotUpdate(base, local, { ...local, memory_templates: ['api', 'ui'] }).conflictedFields).toEqual([]);
+	});
+
 	it('refreshes untouched fields from SSE without making a clean form appear dirty', () => {
 		const initial = draftFromProject(makeProject({ trust_project_pi: true }));
 		const remote = draftFromProject(makeProject({ trust_project_pi: false, name: 'Delta v2' }));

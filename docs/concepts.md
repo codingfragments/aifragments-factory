@@ -140,10 +140,15 @@ Institutional knowledge is organized along **three orthogonal axes (six dimensio
 |---|---|---|---|---|
 | **Domain (WHAT)** | **Global** | Org standards, security baselines | Factory Memory Git Repo (`global/`) | `strict_pr` (never silent) |
 | **Domain (WHAT)** | **Project** | `topology.yaml`, cross-repo ADRs, contracts | Factory Memory Git Repo (`projects/<slug>/`) | `strict_pr` (`topology.yaml`) / `approval_gate` (ADRs) |
+| **Domain (WHAT)** | **Project Template** | Opt-in packs within Project scope | `templates/projects/<template_slug>/` | `approval_gate` (never automatic) |
 | **Domain (WHAT)** | **Repository** | Build/test quirks, conventions | **Hybrid:** Factory Memory Repo (`repos/<slug>/`) + `in_repo_memory_paths` (read from `default_branch`) | `approval_gate` (factory-repo) / **edited inside Change PR** (in-repo) |
 | **Craft (HOW)** | **WorkflowType** | Playbook lessons per workflow family | Factory Memory Git Repo (`workflows/<id>/`) | `auto_with_awareness` |
 | **Craft (HOW)** | **Persona** | Role checklists (`merge-verifier`, `adversarial-reviewer`) | Factory Memory Git Repo (`personas/<id>/`) | `auto_with_awareness` |
 | **Working (THIS)** | **Task** | Workflow-configured scratchpads (`initiative` & `change`) | Coordinator-local SQLite (`task_memory_entries`) | Ephemeral per Run/Change; promoted explicitly |
+
+**Reusable project memory.** A `project_template` is a library pack, not another workflow read scope. A `scope: project` read includes local notes first, then linked packs in `memory_templates` subscription order and path order. Bundled `kind: skill` files under `skills/` enter skill extraction rather than the note text; a project skill wins over a template skill, which wins over a global skill of the same name. COD-60 init modules can install packs without enrolling any project.
+
+Hub → Memory → **Apply to Projects…** separates shared ownership (Link synchronizes the entire subscriber roster) from independent copies (Copy / Fork skips conflicts unless Overwrite is chosen). **Promote to Template & Link** keeps the original project note and adds subscribers rather than replacing the roster. See the [operator steps](manual.md#project-memory-templates).
 
 - **Live FTS5 Search vs. Task Storage:** SQLite FTS5 (`memory_docs` / `memory_fts`) indexes the **5 durable Git-backed dimensions** plus configured `in_repo_memory_paths` (read from each repo's `default_branch`). Ephemeral Task entries persist separately in `task_memory_entries`.
 - **Stage Bundle Compiler Status:** Live Workflow v2 stage launches declaring `stage.memory.read` compile all 6 orthogonal dimensions via `compile_memory_slice_v2` (including Change-isolated `task_memory_entries` ingested from `stage.memory.write` outputs and per-scope `task_max_bytes` budgets); legacy v1 runs and v2 stages without `memory.read` rules continue using `compile_memory_slice` (Global, Project, Repository).

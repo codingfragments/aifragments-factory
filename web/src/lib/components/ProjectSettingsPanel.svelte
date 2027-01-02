@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ProjectTemplateChecklist from './ProjectTemplateChecklist.svelte';
 	import { untrack } from 'svelte';
 	import type {
 		Project,
@@ -57,6 +58,7 @@
 		name: '',
 		workflow_id: 'feature-sdlc-v2',
 		memory_root: '',
+		memory_templates: [],
 		default_harness_id: '',
 		pr_plugin_id: '',
 		trust_project_pi: false,
@@ -93,6 +95,7 @@
 			p.name,
 			p.workflow_id,
 			p.memory_root,
+			p.memory_templates,
 			p.default_harness_id ?? null,
 			p.pr_plugin_id ?? null,
 			p.trust_project_pi,
@@ -728,6 +731,11 @@
 									Absolute directory storing this project's durable memory docs; strictly validated and re-indexed in FTS5 on change.
 								</p>
 							</label>
+							<ProjectTemplateChecklist docs={missionStore.snapshot.memory_docs}
+								selected={draft.memory_templates} onchange={(next) => {
+									draft.memory_templates = next;
+									markLocalEdit('memory_templates');
+								}} />
 						</div>
 						</fieldset>
 					</form>

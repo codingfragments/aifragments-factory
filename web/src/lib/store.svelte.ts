@@ -2816,6 +2816,7 @@ export class FactoryMissionStore {
 			if (payload.name !== undefined) cur.name = payload.name.trim();
 			if (payload.workflow_id !== undefined) cur.workflow_id = payload.workflow_id.trim();
 			if (payload.memory_root !== undefined) cur.memory_root = payload.memory_root.trim();
+			if (payload.memory_templates !== undefined) cur.memory_templates = [...payload.memory_templates];
 			if (payload.trust_project_pi !== undefined) cur.trust_project_pi = payload.trust_project_pi;
 			if (payload.trust_project_workflows !== undefined) {
 				cur.trust_project_workflows = payload.trust_project_workflows;

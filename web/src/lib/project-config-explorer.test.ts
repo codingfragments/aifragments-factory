@@ -4,6 +4,24 @@ import { resolveHubTab } from './hub';
 import { buildProjectConfigExplorerModel } from './project-config-explorer';
 
 describe('buildProjectConfigExplorerModel (#33 Project Config Explorer)', () => {
+	it('counts only subscribed packs, including skills once and retaining missing slugs', () => {
+		const snap = createStaticDemoSnapshot();
+		const project = snap.projects.find((p) => p.id === 'proj-atlas')!;
+		const memory = () => buildProjectConfigExplorerModel(snap, [], project.id, {
+			workflowsLoaded: false, workflowsError: null
+		})!.memory;
+		const before = memory();
+		expect(before.countsByLayer.project_template).toBe(0);
+		project.memory_templates = ['ui-review', 'missing'];
+		const after = memory();
+		expect(after.templates).toEqual([
+			{ slug: 'ui-review', docCount: 2, skillCount: 1 },
+			{ slug: 'missing', docCount: 0, skillCount: 0 }
+		]);
+		expect(after.countsByLayer.project_template).toBe(2);
+		expect(after.totalApplicableDocs).toBe(before.totalApplicableDocs + 2);
+	});
+
 	it('merges 3-layer MCP servers in ordinal order (with same-name overrides), filters fallback targets by real compatibility, separates online/offline nodes, and scopes legacy/v2 memory counts accurately', () => {
 		const snap = createStaticDemoSnapshot();
 		const proj = snap.projects.find((p) => p.id === 'proj-atlas')!;

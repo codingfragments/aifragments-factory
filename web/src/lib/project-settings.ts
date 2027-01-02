@@ -11,6 +11,7 @@ export interface ProjectSettingsDraft {
 	name: string;
 	workflow_id: string;
 	memory_root: string;
+	memory_templates: string[];
 	default_harness_id: string;
 	pr_plugin_id: string;
 	trust_project_pi: boolean;
@@ -34,6 +35,7 @@ const ALL_FIELDS: ProjectDraftField[] = [
 	'name',
 	'workflow_id',
 	'memory_root',
+	'memory_templates',
 	'default_harness_id',
 	'pr_plugin_id',
 	'trust_project_pi',
@@ -47,6 +49,7 @@ export function draftFromProject(p: Project): ProjectSettingsDraft {
 		name: p.name,
 		workflow_id: p.workflow_id,
 		memory_root: p.memory_root,
+		memory_templates: [...p.memory_templates],
 		default_harness_id: p.default_harness_id ?? '',
 		pr_plugin_id: p.pr_plugin_id ?? '',
 		trust_project_pi: p.trust_project_pi,
@@ -72,6 +75,11 @@ export function isFieldDirty(
 	draft: ProjectSettingsDraft,
 	field: ProjectDraftField
 ): boolean {
+	if (field === 'memory_templates') {
+		const before = baseline.memory_templates;
+		return before.length !== draft.memory_templates.length ||
+			before.some((slug, index) => slug !== draft.memory_templates[index]);
+	}
 	return normalizedValue(draft, field) !== normalizedValue(baseline, field);
 }
 
@@ -152,13 +160,13 @@ export function reconcileProjectSnapshotUpdate(
 
 	for (const field of ALL_FIELDS) {
 		const locallyOwned = isFieldDirty(baseline, draft, field) || locallyTouchedFields.has(field);
-		const remoteChanged = normalizedValue(remote, field) !== normalizedValue(baseline, field);
+		const remoteChanged = isFieldDirty(baseline, remote, field);
 		if (!locallyOwned) {
 			(nextBaseline as Record<ProjectDraftField, unknown>)[field] = remote[field];
 			(nextDraft as Record<ProjectDraftField, unknown>)[field] = remote[field];
 		} else if (remoteChanged) {
 			(nextBaseline as Record<ProjectDraftField, unknown>)[field] = remote[field];
-			if (normalizedValue(draft, field) !== normalizedValue(remote, field)) {
+			if (isFieldDirty(remote, draft, field)) {
 				conflictedFields.push(field);
 			}
 		}
@@ -194,6 +202,9 @@ export function buildDirtyProjectPatch(
 	}
 	if (isFieldDirty(baseline, draft, 'memory_root')) {
 		patch.memory_root = draft.memory_root.trim();
+	}
+	if (isFieldDirty(baseline, draft, 'memory_templates')) {
+		patch.memory_templates = [...draft.memory_templates];
 	}
 	if (isFieldDirty(baseline, draft, 'default_harness_id')) {
 		const trimmed = draft.default_harness_id.trim();

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ProjectTemplateChecklist from './ProjectTemplateChecklist.svelte';
 	import { untrack } from 'svelte';
 	import type { Project, RemoteRepoCandidate } from '$lib/generated';
 	import { isWorkflowExecutableHarness } from '$lib/harnesses';
@@ -30,6 +31,7 @@
 	let defaultHarnessDraft = $state('');
 	let prPluginIdDraft = $state('');
 	let memoryRootDraft = $state('');
+	let memoryTemplates = $state<string[]>([]);
 	let trustProjectPiDraft = $state(false);
 	let strictArchDraft = $state(false);
 	let repoRows = $state<CreateRepoRowDraft[]>([]);
@@ -99,6 +101,7 @@
 		defaultHarnessDraft = '';
 		prPluginIdDraft = '';
 		memoryRootDraft = '';
+		memoryTemplates = [];
 		trustProjectPiDraft = false;
 		strictArchDraft = false;
 		repoRows = [makeEmptyRepoRow(enabledPrPlugins.length > 0 ? 'git_url' : 'local')];
@@ -295,6 +298,7 @@
 			default_harness_id: defaultHarnessDraft,
 			pr_plugin_id: prPluginIdDraft,
 			memory_root: memoryRootDraft,
+			memory_templates: memoryTemplates,
 			trust_project_pi: trustProjectPiDraft,
 			strict_arch_blocking: strictArchDraft,
 			repositories: repoRows
@@ -731,6 +735,9 @@
 							{/each}
 						</div>
 					</div>
+
+					<ProjectTemplateChecklist docs={missionStore.snapshot.memory_docs}
+						selected={memoryTemplates} onchange={(next) => (memoryTemplates = next)} />
 
 					<!-- Optional Advanced Governance -->
 					<details class="rounded-lg border border-ctp-surface0 bg-ctp-base p-3 text-xs">

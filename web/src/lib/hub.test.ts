@@ -37,7 +37,7 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		snap.repositories.push({ ...snap.repositories[0], slug: 'api', id: 'other', project_id: 'proj-factory' });
 		const qualified = { ...legacy, rel_path: 'repos/atlas-commerce/api/note.md' };
 		const task = { ...atlas[1], scope_id: run.id };
-		const project = { ...docs[1], scope_id: 'atlas-commerce' };
+		const project = { ...docs.find((doc) => doc.layer === 'project')!, scope_id: 'atlas-commerce' };
 		const results = [legacy, qualified, task, project];
 		expect(filterMemoryDocsByScope(results, 'project:proj-atlas', snap)).toEqual([qualified, task, project]);
 		expect(filterMemoryDocsByScope(results, 'project:proj-factory', snap)).toEqual([]);
@@ -62,9 +62,10 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		const snap = createStaticDemoSnapshot();
 		const project = snap.projects[0];
 		project.memory_templates = ['ui'];
-		const ui = { ...snap.memory_docs[0], layer: 'project_template' as const, scope_id: 'ui' };
+		const global = snap.memory_docs.find((doc) => doc.layer === 'global')!;
+		const ui = { ...global, layer: 'project_template' as const, scope_id: 'ui' };
 		const packs = [ui, { ...ui, scope_id: 'api' }];
-		expect(filterMemoryDocsByScope([...packs, snap.memory_docs[0]], 'templates', snap)).toEqual(packs);
+		expect(filterMemoryDocsByScope([...packs, global], 'templates', snap)).toEqual(packs);
 		expect(filterMemoryDocsByScope(packs, `project:${project.id}`, snap)).toEqual([ui]);
 	});
 

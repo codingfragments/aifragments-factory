@@ -28,7 +28,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				default_harness_id: null,
 				pr_plugin_id: null,
 				workflow_param_defaults: {},
-				memory_templates: [],
+				memory_templates: ['ui-review'],
 				created_at_ms: BASE
 			},
 			{
@@ -1886,6 +1886,28 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 		],
 		harness_fallback_rules: [],
 		memory_docs: [
+			{
+				id: 'mem-ui-review-note',
+				layer: 'project_template',
+				source_kind: 'factory_repo',
+				scope_id: 'ui-review',
+				rel_path: 'templates/projects/ui-review/screenshots.md',
+				title: 'Screenshot policy',
+				body: 'Include screenshots for visible changes.\n',
+				content_sha256: '792d14657d7d36ca7bb55652f6519cfc21b207395a739deda30469015843d053',
+				updated_at_ms: BASE
+			},
+			{
+				id: 'mem-ui-review-skill',
+				layer: 'project_template',
+				source_kind: 'factory_repo',
+				scope_id: 'ui-review',
+				rel_path: 'templates/projects/ui-review/skills/visual-review/SKILL.md',
+				title: 'Visual review',
+				body: '---\nname: visual-review\nkind: skill\ndescription: Review layout changes.\n---\nCheck narrow and wide layouts.\n',
+				content_sha256: 'f396e3cc977d1760493eed3432b56148551aeeeb79380b6c84af715797804513',
+				updated_at_ms: BASE
+			},
 			{
 				id: 'mem-global-standards',
 				layer: 'global',
