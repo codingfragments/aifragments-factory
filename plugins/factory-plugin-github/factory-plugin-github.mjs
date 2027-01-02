@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 
 const ACCEPTABLE_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const FAILED_CONCLUSIONS = new Set([
@@ -82,7 +82,7 @@ function validateSafeArg(value, field) {
 
 function validateGhRepo(repo) {
 	const trimmed = validateSafeArg(repo, 'config.repo');
-	if (!GH_REPO_RE.test(trimmed) || trimmed.includes('..')) {
+	if (!GH_REPO_RE.test(trimmed) || trimmed.includes('..') || trimmed.split('/').includes('.')) {
 		throw new Error(`invalid GitHub repository slug '${trimmed}' (expected owner/repo)`);
 	}
 	return trimmed;
@@ -629,10 +629,38 @@ function handleTrackerCommentPrLink(params) {
 	};
 }
 
-function fetchInlineReviewComments(prNumber, cwd) {
+// Resolve both gh calls from the same metadata; never infer a repo from the
+// plugin's own working directory when a managed worktree has been pruned.
+function pollRepository({ pr_url, git_url, pr_number, config }) {
+	if (typeof pr_url === 'string') {
+		const match = /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\/(\d+)\/?$/.exec(pr_url);
+		if (match) {
+			validateSafeHttpsUrl(pr_url, 'pr_url');
+			if (match[3] !== String(pr_number)) throw new Error('pr_url does not match pr_number');
+			return { host: match[1].toLowerCase(), slug: validateGhRepo(match[2]) };
+		}
+	}
+	if (typeof git_url === 'string') {
+		// SSH clone ports are not API ports. Use only the DNS host for SSH remotes.
+		const match = /^(?:https?:\/\/|git:\/\/)([^/@]+)\/([^/]+\/[^/]+)\/?$/.exec(git_url)
+			?? /^ssh:\/\/(?:git@)?([^/:@]+)(?::\d+)?\/([^/]+\/[^/]+)\/?$/.exec(git_url)
+			?? /^git@([^/:@]+):([^/]+\/[^/]+)\/?$/.exec(git_url);
+		if (match) {
+			validateSafeHttpsUrl(`https://${match[1]}/`, 'git_url');
+			const slug = validateGhRepo(match[2].replace(/\.git$/, ''));
+			return { host: match[1].toLowerCase(), slug };
+		}
+	}
+	const repo = config?.repo || config?.repo_slug;
+	return repo ? { slug: validateGhRepo(repo) } : null;
+}
+
+function fetchInlineReviewComments(prNumber, cwd, repo) {
 	try {
+		const slug = repo?.slug ?? ':owner/:repo';
+		const hostArgs = repo?.host ? ['--hostname', repo.host] : [];
 		const raw = runGh(
-			['api', `repos/:owner/:repo/pulls/${prNumber}/comments`, '--paginate'],
+			['api', `repos/${slug}/pulls/${prNumber}/comments`, '--paginate', ...hostArgs],
 			cwd
 		);
 		const parsed = JSON.parse(raw);
@@ -651,11 +679,21 @@ function mergeableState(pr) {
 }
 
 function handlePoll(params) {
-	const { change_id, repo_id, repo_path, pr_number, config } = params;
+	const { change_id, repo_id, repo_path, fallback_repo_path, pr_number, config } = params;
+	if (!Number.isSafeInteger(pr_number) || pr_number <= 0) throw new Error('invalid pr_number');
+	const cwd = [repo_path, fallback_repo_path].find((path) =>
+		typeof path === 'string' && existsSync(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory()
+	);
+	const repo = pollRepository(params);
+	if (!cwd && !repo) {
+		throw new Error('pr.poll requires an existing repo_path or fallback_repo_path, or a repository from pr_url, git_url or config.repo');
+	}
+	const prefix = repo?.host && repo.host !== 'github.com' ? `${repo.host}/` : '';
+	const repoArgs = repo ? ['-R', `${prefix}${repo.slug}`] : [];
 	const ignoreAuthors = new Set((config && config.ignore_authors) || []);
 	const fields = 'title,state,baseRefName,headRefOid,mergeCommit,mergedBy,reviewDecision,reviews,comments,statusCheckRollup,mergeable,mergeStateStatus';
 	const view = (selection) =>
-		JSON.parse(runGh(['pr', 'view', String(pr_number), '--json', selection], repo_path));
+		JSON.parse(runGh(['pr', 'view', String(pr_number), ...repoArgs, '--json', selection], cwd));
 	let pr;
 	try {
 		// Read the base SHA in the same snapshot, without another request per poll.
@@ -748,7 +786,7 @@ function handlePoll(params) {
 	}
 
 	// Inline PR review comments (preserving exact `path`, `line`, and `comment_url`!)
-	for (const ic of fetchInlineReviewComments(pr_number, repo_path)) {
+	for (const ic of fetchInlineReviewComments(pr_number, cwd, repo)) {
 		const author = ic.user?.login || '';
 		if (!author || ignoreAuthors.has(author)) continue;
 		if (isFactoryBotComment(ic.body)) continue;

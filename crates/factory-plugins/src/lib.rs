@@ -69,10 +69,42 @@ pub struct PrPollRequest {
     pub change_id: String,
     pub repo_id: String,
     pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_repo_path: Option<String>,
     pub pr_number: u32,
     pub cursor_json: String,
     #[serde(default)]
     pub config: serde_json::Value,
+}
+
+impl PrPollRequest {
+    /// Keep the managed worktree as the primary path. Coordinator-local checkouts
+    /// are not valid fallback paths for remote nodes (RFC-006).
+    pub fn for_pr(
+        pr: &factory_domain::ChangeRepoPr,
+        repo: Option<&factory_domain::Repository>,
+        repo_path: String,
+        pr_number: u32,
+        is_local_node: bool,
+    ) -> Self {
+        Self {
+            change_id: pr.change_id.clone(),
+            repo_id: pr.repo_id.clone(),
+            repo_path,
+            pr_url: pr.pr_url.clone(),
+            git_url: repo.and_then(|r| r.git_url.clone()),
+            fallback_repo_path: repo
+                .filter(|r| is_local_node && !r.local_path.trim().is_empty())
+                .map(|r| r.local_path.clone()),
+            pr_number,
+            cursor_json: pr.cursor_json.clone(),
+            config: serde_json::json!({}),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -925,6 +957,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn legacy_pr_poll_request_round_trips_without_repository_hints() {
+        let legacy = serde_json::json!({
+            "change_id": "c", "repo_id": "r", "repo_path": "/worktree",
+            "pr_number": 42, "cursor_json": "{}", "config": {}
+        });
+        let request: PrPollRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), legacy);
+    }
+
     #[tokio::test]
     async fn json_rpc_stdio_plugin_validates_envelopes_timeouts_and_real_github_plugin_script() {
         // 1. Reject envelope containing BOTH result and error + reject `ok: false` retarget!
@@ -948,6 +990,9 @@ esac
                     change_id: "c".into(),
                     repo_id: "r".into(),
                     repo_path: "/tmp".into(),
+                    pr_url: None,
+                    git_url: None,
+                    fallback_repo_path: None,
                     pr_number: 1,
                     cursor_json: "{}".into(),
                     config: serde_json::json!({}),
@@ -1080,18 +1125,19 @@ esac
         );
         let gh_plugin = JsonRpcStdioPrPlugin::new("github-real", "sh", vec!["-c".into(), wrapper]);
 
+        let request = |pr_number| PrPollRequest {
+            change_id: format!("ch-{}", pr_number - 100),
+            repo_id: "r1".into(),
+            repo_path: tmp.to_string_lossy().into_owned(),
+            pr_url: None,
+            git_url: None,
+            fallback_repo_path: None,
+            pr_number,
+            cursor_json: "{}".into(),
+            config: serde_json::json!({}),
+        };
         // P0 #5: MERGED PR with approved + SUCCESS checks reports approved_and_green_for_head_and_base = true!
-        let p101 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-1".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 101,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p101 = gh_plugin.poll_pr(&request(101)).await.unwrap();
         assert!(p101.approved_and_green_for_head_and_base);
         assert!(
             p101.events
@@ -1101,119 +1147,49 @@ esac
         assert!(!p101.next_cursor_json.contains("\"prev\""));
 
         // Solo/personal repo MERGED PR with empty reviewDecision + SKIPPED/green checks -> eligible!
-        let p104 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-4".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 104,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p104 = gh_plugin.poll_pr(&request(104)).await.unwrap();
         assert!(
             p104.approved_and_green_for_head_and_base,
             "MERGED PR with empty reviewDecision and green/skipped checks must be eligible"
         );
 
         // MERGED PR with REVIEW_REQUIRED (admin bypass) -> STILL rejected!
-        let p105 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-5".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 105,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p105 = gh_plugin.poll_pr(&request(105)).await.unwrap();
         assert!(
             !p105.approved_and_green_for_head_and_base,
             "MERGED PR with REVIEW_REQUIRED must NOT be treated as approved"
         );
 
         // OPEN PR with empty reviewDecision -> STILL NOT approved!
-        let p106 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-6".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 106,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p106 = gh_plugin.poll_pr(&request(106)).await.unwrap();
         assert!(
             !p106.approved_and_green_for_head_and_base,
             "OPEN PR with empty reviewDecision must NOT emit approved_and_green"
         );
 
         // MERGED PR with explicit null reviewDecision + green checks -> eligible!
-        let p107 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-7".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 107,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p107 = gh_plugin.poll_pr(&request(107)).await.unwrap();
         assert!(
             p107.approved_and_green_for_head_and_base,
             "MERGED PR with explicit null reviewDecision and green checks must be eligible"
         );
 
         // MERGED PR with OMITTED reviewDecision (malformed response) -> REJECTED!
-        let p108 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-8".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 108,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p108 = gh_plugin.poll_pr(&request(108)).await.unwrap();
         assert!(
             !p108.approved_and_green_for_head_and_base,
             "MERGED PR with omitted reviewDecision field MUST NOT be treated as approved"
         );
 
         // MERGED PR with CHANGES_REQUESTED -> REJECTED!
-        let p109 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-9".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 109,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p109 = gh_plugin.poll_pr(&request(109)).await.unwrap();
         assert!(
             !p109.approved_and_green_for_head_and_base,
             "MERGED PR with CHANGES_REQUESTED MUST NOT be treated as approved"
         );
 
         // MERGED PR with FAILURE check -> REJECTED!
-        let p110 = gh_plugin
-            .poll_pr(&PrPollRequest {
-                change_id: "ch-10".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 110,
-                cursor_json: "{}".into(),
-                config: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
+        let p110 = gh_plugin.poll_pr(&request(110)).await.unwrap();
         assert!(
             !p110.approved_and_green_for_head_and_base,
             "MERGED PR with failing CI check MUST NOT be treated as approved"
@@ -1232,12 +1208,8 @@ esac
         // P1 #11: CANCELLED check is NOT green + inline review comment includes real `path` & `line`!
         let p102 = gh_plugin
             .poll_pr(&PrPollRequest {
-                change_id: "ch-2".into(),
-                repo_id: "r1".into(),
-                repo_path: tmp.to_string_lossy().into_owned(),
-                pr_number: 102,
                 cursor_json: p101.next_cursor_json.clone(),
-                config: serde_json::json!({}),
+                ..request(102)
             })
             .await
             .unwrap();
