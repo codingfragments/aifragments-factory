@@ -464,6 +464,22 @@ impl AppState {
         Ok(repo.scan_all_with_owners(owners)?)
     }
 
+    /// Project creation and full sync must index shared packs from the same root only.
+    pub(crate) fn scan_indexable_memory_root(
+        &self,
+        root: &Path,
+        owners: &[RepoOwnerHint],
+    ) -> ApiResult<Vec<MemoryDoc>> {
+        let mut docs = Self::validate_and_scan_memory_root_strict(root, owners)?;
+        let shared = self.work_root.join("memory");
+        if root != shared
+            && !matches!((root.canonicalize(), shared.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        {
+            docs.retain(|doc| doc.layer != MemoryLayer::ProjectTemplate);
+        }
+        Ok(docs)
+    }
+
     /// Scan one memory root if present and produce canonical owner-scoped `MemoryDoc`s.
     pub fn scan_memory_root_scoped(
         root: &Path,
@@ -641,18 +657,15 @@ impl AppState {
         let mut all_docs: BTreeMap<String, MemoryDoc> = BTreeMap::new();
         for root in roots {
             let owners = Self::collect_owner_hints_for_root(projects, repositories, &root);
-            for doc in Self::validate_and_scan_memory_root_strict(&root, &owners).map_err(|e| {
-                ApiError::BadRequest(format!(
-                    "memory root `{}` failed strict ownership/content validation: {e}",
-                    root.display()
-                ))
-            })? {
-                // A custom project root must not shadow the coordinator's shared packs.
-                if doc.layer == MemoryLayer::ProjectTemplate
-                    && root != self.work_root.join("memory")
-                {
-                    continue;
-                }
+            for doc in self
+                .scan_indexable_memory_root(&root, &owners)
+                .map_err(|e| {
+                    ApiError::BadRequest(format!(
+                        "memory root `{}` failed strict ownership/content validation: {e}",
+                        root.display()
+                    ))
+                })?
+            {
                 all_docs.insert(doc.id.clone(), doc);
             }
         }
@@ -1022,9 +1035,13 @@ impl AppState {
                 )
             }
             MemoryLayer::ProjectTemplate => {
-                return Err(ApiError::BadRequest(
-                    "Template authoring is not supported yet".into(),
-                ));
+                validate_safe_id(scope, "scope_id")?;
+                (
+                    self.work_root.join("memory").to_string_lossy().into_owned(),
+                    scope.to_owned(),
+                    scope.to_owned(),
+                    format!("templates/projects/{scope}/"),
+                )
             }
             MemoryLayer::WorkflowType => {
                 validate_safe_id(scope, "scope_id")?;
@@ -1047,8 +1064,14 @@ impl AppState {
             MemoryLayer::Task => unreachable!(),
         };
 
-        const KNOWN_LAYER_PREFIXES: &[&str] =
-            &["global/", "projects/", "repos/", "workflows/", "personas/"];
+        const KNOWN_LAYER_PREFIXES: &[&str] = &[
+            "global/",
+            "projects/",
+            "templates/",
+            "repos/",
+            "workflows/",
+            "personas/",
+        ];
         let canonical_rel_path = if raw_rel.starts_with(&expected_prefix) {
             raw_rel
         } else if KNOWN_LAYER_PREFIXES.iter().any(|p| raw_rel.starts_with(p)) {
@@ -1121,9 +1144,8 @@ impl AppState {
                 }
             }
             MemoryLayer::ProjectTemplate => {
-                return Err(ApiError::BadRequest(
-                    "Template authoring is not supported yet".into(),
-                ));
+                validate_safe_id(&doc.scope_id, "scope_id")?;
+                doc.scope_id.clone()
             }
             MemoryLayer::WorkflowType | MemoryLayer::Persona => doc.scope_id.clone(),
             MemoryLayer::Task => unreachable!(),
@@ -1135,7 +1157,9 @@ impl AppState {
         let default_root = self.work_root.join("memory").to_string_lossy().into_owned();
         candidate_roots.push(default_root.clone());
         for p in &projects {
-            if !candidate_roots.iter().any(|r| r == &p.memory_root) {
+            if doc.layer != MemoryLayer::ProjectTemplate
+                && !candidate_roots.contains(&p.memory_root)
+            {
                 candidate_roots.push(p.memory_root.clone());
             }
         }
