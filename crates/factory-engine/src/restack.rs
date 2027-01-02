@@ -393,6 +393,7 @@ pub async fn restack_change_repo_pr(
                 pr_row.id
             )));
         };
+        pr_row.mergeable_state = None;
         if pinned_branch != new_base_branch {
             pr_row.base_branch = pinned_branch.clone();
             pr_row.branch_point_sha = Some(pinned_base_oid.clone());
@@ -408,7 +409,9 @@ pub async fn restack_change_repo_pr(
             )?;
             return Ok(RestackOutcome::DeferredForTakeover);
         }
-        if let Some(pr_num) = pr_row.pr_number {
+        if pr_row.base_branch != new_base_branch
+            && let Some(pr_num) = pr_row.pr_number
+        {
             pr_plugin
                 .retarget_base(&PrRetargetBaseRequest {
                     repo_path: worktree_path.clone(),
@@ -439,13 +442,6 @@ pub async fn restack_change_repo_pr(
     }
 
     // --- Fresh Restack Path ---
-    let old_branch_point = pr_row.branch_point_sha.clone().ok_or_else(|| {
-        EngineError::InvalidState(format!(
-            "change_repo_pr `{}` missing immutable branch_point_sha for stacked restack",
-            pr_row.id
-        ))
-    })?;
-
     // P0 #6: Verify observed remote head strictly against our independently recorded
     // `expected_head_sha` (NEVER promote an observed `remote_head_sha` from polling into
     // authorization to overwrite an unexpected remote commit!).
@@ -487,12 +483,41 @@ pub async fn restack_change_repo_pr(
         });
     }
 
+    let branch_ref = format!("refs/heads/{}", pr_row.branch);
+    let original_branch_oid = git_rev_parse(transport, wt, &branch_ref).await?;
+    let old_branch_point = if pr_row.parent_change_id.is_none() {
+        // Standalone PRs have no immutable stack split. Never publish local-only edits.
+        if original_branch_oid != pre_push_remote {
+            escalate_change_and_run(store, run_id, change_id, now_ms)?;
+            return Err(EngineError::InvalidState(format!(
+                "local branch `{branch_ref}` differs from the expected PR head"
+            )));
+        }
+        let base = run_git_raw_bytes(
+            transport,
+            wt,
+            &["merge-base", &original_branch_oid, new_base_ref],
+        )
+        .await?;
+        String::from_utf8_lossy(&base).trim().to_owned()
+    } else {
+        pr_row.branch_point_sha.clone().ok_or_else(|| {
+            EngineError::InvalidState(format!(
+                "change_repo_pr `{}` missing immutable branch_point_sha for stacked restack",
+                pr_row.id
+            ))
+        })?
+    };
+
     // P1 #5 / P1 #13: Capture exact raw bytes STRICTLY through `NodeTransport::exec_raw`
     // (fail-closed on extraction errors, never bypassing transport with local `std::process::Command`)!
     let original_diff = run_git_raw_bytes(
         transport,
         wt,
-        &["diff", &format!("{old_branch_point}..HEAD")],
+        &[
+            "diff",
+            &format!("{old_branch_point}..{original_branch_oid}"),
+        ],
     )
     .await?;
     let parent_merge_diff = run_git_raw_bytes(
@@ -505,8 +530,6 @@ pub async fn restack_change_repo_pr(
     // Pass 4 P0: Capture the CHILD BRANCH's actual pre-rebase OID (independently of whatever
     // branch happens to be checked out!) AND any currently checked-out symbolic ref BEFORE
     // mutating `git rebase`, then recheck ownership immediately before rebase!
-    let branch_ref = format!("refs/heads/{}", pr_row.branch);
-    let original_branch_oid = git_rev_parse(transport, wt, &branch_ref).await?;
     let symref_out = transport
         .exec(
             &[
@@ -575,6 +598,7 @@ pub async fn restack_change_repo_pr(
                     "git".into(),
                     "diff".into(),
                     "--name-only".into(),
+                    "-z".into(),
                     "--diff-filter=U".into(),
                 ],
                 Some(wt),
@@ -599,8 +623,7 @@ pub async fn restack_change_repo_pr(
         }
         let conflicting_files: Vec<String> = conflicting_raw
             .stdout
-            .lines()
-            .map(str::trim)
+            .split('\0')
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect();
@@ -615,6 +638,12 @@ pub async fn restack_change_repo_pr(
             )
             .await;
         let conflict_markers = conflict_markers?;
+        if conflicting_files.is_empty() {
+            return Err(EngineError::GitFailed {
+                repo: worktree_path,
+                message: rebase_out.stderr,
+            });
+        }
 
         let mut report_bytes = format!(
             "# Rebase Conflict Report\n\n- Change: `{}` (`{}`)\n- Branch: `{}`\n- Old branch point: `{old_branch_point}`\n- Target base: `{new_base_ref}` (`{new_base_branch}`)\n- Conflicting files:\n{}\n\n```diff\n",
@@ -662,6 +691,7 @@ pub async fn restack_change_repo_pr(
             new_base_ref,
             conflict_stage_dir,
             &pinned_inputs.manifest_sha256,
+            &conflicting_files,
             transport.node_id(),
             now_ms,
         )?;
@@ -774,6 +804,7 @@ pub async fn restack_change_repo_pr(
 
     pr_row.remote_head_sha = Some(new_local_head.clone());
     pr_row.expected_head_sha = Some(new_local_head.clone());
+    pr_row.mergeable_state = None;
     pr_row.restack_state = RestackState::PushedPendingRetarget;
     pr_row.updated_at_ms = now_ms;
     persist_pr(store, &pr_row)?;
@@ -784,7 +815,9 @@ pub async fn restack_change_repo_pr(
     {
         return Ok(RestackOutcome::DeferredForTakeover);
     }
-    if let Some(pr_num) = pr_row.pr_number {
+    if pr_row.base_branch != new_base_branch
+        && let Some(pr_num) = pr_row.pr_number
+    {
         pr_plugin
             .retarget_base(&PrRetargetBaseRequest {
                 repo_path: worktree_path.clone(),
@@ -931,10 +964,12 @@ fn classify_child_worktree_ownership(
         return Ok(ChildWorktreeOwnership::Busy);
     }
     let run_attempts = s.list_stage_attempts(Some(run_id))?;
-    let any_attempt_takeover = run_attempts.iter().any(|a| {
-        a.status == StageAttemptStatus::PausedForTakeover
-            && (a.change_id.is_none() || a.change_id.as_deref() == Some(change_id))
-    });
+    let any_attempt_takeover = run_attempts
+        .iter()
+        .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+        || s.list_changes(Some(run_id), None)?
+            .iter()
+            .any(|c| c.status == ChangeStatus::PausedForTakeover);
     if any_attempt_takeover {
         return Ok(ChildWorktreeOwnership::Busy);
     }
@@ -1124,6 +1159,7 @@ fn commit_conflict_entry_atomic(
     new_base_ref: &str,
     conflict_stage_dir: Option<&Path>,
     manifest_sha256: &str,
+    conflicting_files: &[String],
     node_id: &NodeId,
     now_ms: i64,
 ) -> EngineResult<()> {
@@ -1233,9 +1269,37 @@ fn commit_conflict_entry_atomic(
         }
     }
 
+    // Keep simultaneous repo reports distinct under the workflow's single Change memory key.
+    let entries = s.list_task_memory_entries(&pr.run_id, Some(&pr.change_id))?;
+    let previous = entries.iter().find(|e| e.mem_key == "conflict_summary");
+    let mut reports: BTreeMap<String, serde_json::Value> = previous
+        .and_then(|e| serde_json::from_str(&e.content).ok())
+        .unwrap_or_default();
+    reports.retain(|rid, _| {
+        entries
+            .iter()
+            .any(|e| e.mem_key == format!("conflict/repo/{rid}"))
+    });
+    reports.insert(
+        pr.repo_id.clone(),
+        serde_json::json!({
+            "repo": pr.repo_slug, "branch": pr.branch, "target_base": new_base_ref,
+            "base_branch": new_base_branch, "conflicting_files": conflicting_files,
+        }),
+    );
+    let content = serde_json::to_string_pretty(&reports)?;
+    let summary = TaskMemoryEntry {
+        id: format!("tm-conflict-summary-{}", pr.change_id),
+        mem_key: "conflict_summary".into(),
+        revision: previous.map_or(1, |e| e.revision.saturating_add(1)),
+        content_sha256: sha256_hex(content.as_bytes()),
+        content,
+        ..ctx_entry.clone()
+    };
     s.commit_restack_conflict_atomic(
         pr,
         &ctx_entry,
+        &summary,
         next_attempt.as_ref(),
         next_human_gate.as_ref(),
         deferred_behind_active,
@@ -1328,6 +1392,9 @@ pub fn build_conflict_entry_attempt_and_gate(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
+                if cr_stage.max_retries.is_some_and(|cap| next_no > cap) {
+                    return (None, None);
+                }
                 let att = StageAttempt {
                     id: format!("att-{}", uuid::Uuid::new_v4().simple()),
                     run_id: run_id.to_string(),

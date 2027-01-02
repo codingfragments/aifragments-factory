@@ -2476,6 +2476,18 @@ impl FactoryEngine {
                                 .insert(k.clone(), WorkflowParamValue::String(s.to_string()));
                         }
                     }
+                    Some("auto_rebase_on_main_drift") => {
+                        resolved_workflow_params.insert(
+                            k.clone(),
+                            WorkflowParamValue::String(
+                                workflow
+                                    .delivery
+                                    .rebase_on_main
+                                    .auto_rebase_on_main_drift
+                                    .clone(),
+                            ),
+                        );
+                    }
                     Some("verify_after_restack") => {
                         resolved_workflow_params.insert(
                             k.clone(),
@@ -4984,6 +4996,18 @@ impl FactoryEngine {
                                         );
                                     }
                                 }
+                                Some("auto_rebase_on_main_drift") => {
+                                    synced_wf_params.insert(
+                                        k.clone(),
+                                        WorkflowParamValue::String(
+                                            workflow
+                                                .delivery
+                                                .rebase_on_main
+                                                .auto_rebase_on_main_drift
+                                                .clone(),
+                                        ),
+                                    );
+                                }
                                 Some("verify_after_restack") => {
                                     synced_wf_params.insert(
                                         k.clone(),
@@ -5764,6 +5788,14 @@ impl FactoryEngine {
             return Ok(false);
         }
 
+        // Do not partially merge a Change while another repository is known to need a rebase.
+        if change_prs.iter().any(|p| {
+            p.state != ChangePrState::Merged
+                && (p.restack_state != RestackState::Idle
+                    || p.mergeable_state == Some(PrMergeableState::Conflicting))
+        }) {
+            return Ok(false);
+        }
         for mut pr in change_prs {
             if pr.state == ChangePrState::Merged {
                 if pr.merge_commit_sha.is_none() {
@@ -5814,6 +5846,13 @@ impl FactoryEngine {
                     config: serde_json::json!({}),
                 })
                 .await?;
+            pr.mergeable_state = live.mergeable_state;
+            pr.last_polled_at_ms = Some(now_ms);
+            pr.last_poll_error = None;
+            with_store(store, |s| {
+                s.upsert_change_repo_pr(&pr)?;
+                Ok(())
+            })?;
             let Some(live_head) = live.live_head_sha.as_deref() else {
                 return Ok(false);
             };
@@ -5906,6 +5945,7 @@ impl FactoryEngine {
                 return Ok(false);
             };
             if let Some(ref vlive) = revalidated_poll {
+                pr.mergeable_state = vlive.mergeable_state;
                 pr.expected_head_sha = vlive.live_head_sha.clone();
                 pr.remote_head_sha = vlive.live_head_sha.clone();
                 if let Some(ref checks) = vlive.checks_summary {
@@ -6049,9 +6089,13 @@ impl FactoryEngine {
                         .reconcile_pending_v2_control_actions_for_run(store, run_id, now_ms)
                         .await;
                 }
+                Ok(SensorEvaluationOutcome::StillWaiting { .. }) => {
+                    metadata_updated = true;
+                    self.reconcile_wait_restacks(store, run_id, &w.id, now_ms)
+                        .await?;
+                }
                 Ok(
-                    SensorEvaluationOutcome::StillWaiting { .. }
-                    | SensorEvaluationOutcome::DeferredForTakeover { .. }
+                    SensorEvaluationOutcome::DeferredForTakeover { .. }
                     | SensorEvaluationOutcome::EscalatedIntervention { .. },
                 ) => {
                     metadata_updated = true;
@@ -6150,6 +6194,10 @@ impl FactoryEngine {
         )
         .await?;
 
+        if matches!(outcome, SensorEvaluationOutcome::StillWaiting { .. }) {
+            self.reconcile_wait_restacks(store, run_id, wait_id, now_ms)
+                .await?;
+        }
         if matches!(outcome, SensorEvaluationOutcome::TransitionTriggered { .. }) {
             if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
                 guard.remove(wait_id);
@@ -6198,6 +6246,13 @@ impl FactoryEngine {
         pr_number: u32,
         live: &factory_plugins::PrPollResponse,
     ) -> EngineResult<()> {
+        if live.live_state != Some(ChangePrState::Merged)
+            && live.mergeable_state == Some(PrMergeableState::Conflicting)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "PR #{pr_number} has a merge conflict"
+            )));
+        }
         if live.checks_green.is_none() && live.review_status.is_none() {
             if live.approved_and_green_for_head_and_base {
                 return Ok(());
@@ -6633,6 +6688,7 @@ impl FactoryEngine {
             if let Some(ref head) = resp.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());
             }
+            cur.mergeable_state = resp.mergeable_state;
             if let Some(ref base) = resp.live_base_branch {
                 cur.base_branch = base.clone();
             }
@@ -7017,6 +7073,7 @@ impl FactoryEngine {
             if let Some(ref head) = live.live_head_sha {
                 cur.remote_head_sha = Some(head.clone());
             }
+            cur.mergeable_state = live.mergeable_state;
             if let Some(ref base) = live.live_base_branch {
                 cur.base_branch = base.clone();
             }
@@ -7170,6 +7227,7 @@ impl FactoryEngine {
                 )
                 .await?;
             if let Some(ref vlive) = revalidated_poll {
+                refreshed_pr.mergeable_state = vlive.mergeable_state;
                 refreshed_pr.expected_head_sha = vlive.live_head_sha.clone();
                 refreshed_pr.remote_head_sha = vlive.live_head_sha.clone();
                 if let Some(ref checks) = vlive.checks_summary {
@@ -7692,6 +7750,43 @@ impl FactoryEngine {
         run_id: &str,
         now_ms: i64,
     ) -> EngineResult<usize> {
+        self.reconcile_restacks(store, run_id, None, now_ms).await
+    }
+
+    async fn reconcile_wait_restacks(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        wait_id: &str,
+        now_ms: i64,
+    ) -> EngineResult<()> {
+        let change = with_store(store, |s| {
+            let Some(wait) = s
+                .list_external_waits(Some(run_id), true)?
+                .into_iter()
+                .find(|w| w.id == wait_id)
+            else {
+                return Ok(None);
+            };
+            Ok(s.list_stage_attempts(Some(run_id))?
+                .into_iter()
+                .find(|a| a.id == wait.attempt_id)
+                .and_then(|a| a.change_id))
+        })?;
+        if let Some(cid) = change {
+            self.reconcile_restacks(store, run_id, Some(&cid), now_ms)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_restacks(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        scope: Option<&str>,
+        now_ms: i64,
+    ) -> EngineResult<usize> {
         if !self.has_any_pr_plugin() {
             return Ok(0);
         }
@@ -7721,6 +7816,11 @@ impl FactoryEngine {
             let mut out = Vec::new();
             for pr in &all_plan_prs {
                 if pr.run_id == run_id
+                    && scope.is_none_or(|cid| cid == pr.change_id)
+                    && !matches!(
+                        pr.state,
+                        ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+                    )
                     && pr.plan_id == active_plan.id
                     && matches!(
                         pr.restack_state,
@@ -7802,8 +7902,20 @@ impl FactoryEngine {
                         .await?;
                 }
                 Ok(RestackOutcome::ConflictDetected { .. }) => {
-                    // Conflict context + resolver/human-gate ALREADY committed atomically inside `restack_change_repo_pr`!
+                    // Dispatch only the resolver bound to this repo. The watcher recovers queued attempts.
                     recovered += 1;
+                    let resolver = with_store(store, |s| {
+                        Ok(s.list_queued_harness_attempts()?.into_iter().find(|a| {
+                            a.run_id == run_id
+                                && a.change_id.as_deref() == Some(&pr.change_id)
+                                && a.stage_id == "conflict_resolve"
+                                && a.transition_reason.as_ref()
+                                    == Some(&format!("restack_conflict:{}", pr.repo_id))
+                        }))
+                    })?;
+                    if let Some(att) = resolver {
+                        Box::pin(self.launch_queued_v2_attempt(store, run_id, &att.id)).await?;
+                    }
                 }
                 Ok(RestackOutcome::DeferredForTakeover)
                 | Ok(RestackOutcome::EscalatedRemoteDivergence { .. }) => {}
@@ -7811,6 +7923,15 @@ impl FactoryEngine {
                     // P0 #4: Preserve `Pending` / recovery checkpoint so next tick retries cleanly!
                 }
             }
+        }
+        if let Some(cid) = scope {
+            if recovered > 0
+                && Box::pin(self.maybe_enqueue_post_restack_verify(store, run_id, cid, now_ms))
+                    .await?
+            {
+                recovered += 1;
+            }
+            return Ok(recovered);
         }
         // Track 2C P0 #2: Always reconcile ALL durable `control/post_restack_verify` obligations
         // (both newly completed AND crash-interrupted across daemon restarts!) once sibling repos are Idle!
@@ -7872,12 +7993,47 @@ impl FactoryEngine {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+            // Only a Factory merge into this repository's default branch triggers proactive drift work.
+            let on_merge = s
+                .list_runs()?
+                .into_iter()
+                .find(|r| r.id == run_id)
+                .and_then(|r| parse_and_validate_workflow_v2(&r.workflow_yaml).ok())
+                .is_some_and(|wf| {
+                    wf.delivery.rebase_on_main.auto_rebase_on_main_drift == "on_merge"
+                });
+            let merged = s.list_change_repo_prs(Some(merged_change_id))?;
+            let changes = s.list_changes(Some(run_id), Some(&active_plan.id))?;
             let mut out = Vec::new();
             for mut pr in s.list_change_repo_prs(None)? {
+                let standalone = on_merge
+                    && pr.delivery_mode == DeliveryMode::RemotePr
+                    && pr.parent_change_id.is_none()
+                    && pr.change_id != merged_change_id
+                    && pr.pr_number.is_some()
+                    && pr.expected_head_sha.as_ref().is_some_and(|sha| {
+                        !sha.trim().is_empty()
+                            && pr.remote_head_sha.as_ref().is_none_or(|head| head == sha)
+                    })
+                    && changes.iter().any(|c| {
+                        c.id == pr.change_id && c.status == ChangeStatus::WaitingForExternal
+                    })
+                    && repos_map
+                        .get(&pr.repo_id)
+                        .is_some_and(|repo| repo.default_branch == pr.base_branch)
+                    && merged.iter().any(|m| {
+                        m.plan_id == active_plan.id
+                            && m.repo_id == pr.repo_id
+                            && m.base_branch == pr.base_branch
+                            && m.state == ChangePrState::Merged
+                    });
                 if pr.run_id == run_id
                     && pr.plan_id == active_plan.id
-                    && pr.parent_change_id.as_deref() == Some(merged_change_id)
-                    && pr.state != ChangePrState::Merged
+                    && (standalone || pr.parent_change_id.as_deref() == Some(merged_change_id))
+                    && !matches!(
+                        pr.state,
+                        ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+                    )
                     && pr.restack_state != RestackState::Conflict
                 {
                     // P0 #4 & P1 #1: Persist restack obligation BEFORE attempting Git/plugin I/O,
@@ -8355,7 +8511,11 @@ impl FactoryEngine {
                     return Ok(None);
                 }
                 if head_pr.pr_number.is_none()
-                    || head_pr.restack_state != RestackState::Idle
+                    || open_remote_prs.iter().any(|p| {
+                        p.change_id == head_ch.id
+                            && (p.restack_state != RestackState::Idle
+                                || p.mergeable_state == Some(PrMergeableState::Conflicting))
+                    })
                     || matches!(
                         head_pr.state,
                         ChangePrState::ChecksFailed
@@ -12428,6 +12588,12 @@ impl FactoryEngine {
                             self.transport.node_id(),
                             now_ms,
                         );
+                        if att.is_none() {
+                            return Err(EngineError::InvalidState(format!(
+                                "cannot dispatch remaining conflict in `{}`: conflict_resolve is absent or its retry cap is exhausted",
+                                next_pr.repo_slug
+                            )));
+                        }
                         next_c_att = att;
                         next_c_gate = gate;
                     }

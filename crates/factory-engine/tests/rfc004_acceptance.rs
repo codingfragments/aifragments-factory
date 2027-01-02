@@ -663,6 +663,374 @@ changes:
     (store, ch1, ch2)
 }
 
+#[test]
+fn drift_policy_validation_and_binding() {
+    let yaml = FEATURE_SDLC_V2_YAML.replacen("parameters:", "parameters:\n  drift: { type: enum, label: Drift, options: [on_merge, on_conflict, never], default: on_merge, binds: auto_rebase_on_main_drift }", 1);
+    let wf = parse_and_validate_workflow_v2(&yaml).unwrap();
+    for policy in ["on_merge", "on_conflict", "never"] {
+        let compiled = compile_workflow_with_params(
+            &wf,
+            &Default::default(),
+            &Default::default(),
+            None,
+            &[("drift".into(), WorkflowParamValue::String(policy.into()))].into(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled
+                .spec
+                .delivery
+                .rebase_on_main
+                .auto_rebase_on_main_drift,
+            policy
+        );
+    }
+    assert!(
+        parse_and_validate_workflow_v2(&yaml.replace("on_conflict, never", "on_conflict, always"))
+            .is_err()
+    );
+    assert!(
+        parse_and_validate_workflow_v2(&yaml.replace("drift: on_merge", "drift: always")).is_err()
+    );
+}
+
+fn pin_drift_workflow(s: &FactoryStore, yaml: &str) {
+    let mut run = s
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "run-atlas-checkout")
+        .unwrap();
+    run.workflow_yaml = yaml.into();
+    run.node_id = NodeId::local();
+    s.upsert_run(&run).unwrap();
+}
+
+#[test]
+fn drift_events_replay_after_takeover_and_only_schedule_expected_heads_once() {
+    for (policy, head, expected) in [
+        ("never", "sdk-sha-1", RestackState::Idle),
+        ("on_merge", "foreign", RestackState::Idle),
+        ("on_merge", "sdk-sha-1", RestackState::Pending),
+        ("on_conflict", "sdk-sha-1", RestackState::Pending),
+    ] {
+        let tmp = mk_tmp("drift-event");
+        let (store, _, ch) = seed_multi_repo_wait(&tmp);
+        let run = &ch.run_id;
+        let poll = |emit| {
+            let mut resp = PrPollResponse {
+                events: vec![],
+                next_cursor_json: "{}".into(),
+                live_state: Some(ChangePrState::Open),
+                live_head_sha: Some(head.into()),
+                live_base_branch: Some("main".into()),
+                mergeable_state: Some(PrMergeableState::Conflicting),
+                approved_and_green_for_head_and_base: true,
+                checks_green: Some(true),
+                review_status: Some(PrReviewStatus::Approved),
+                checks_summary: None,
+                pr_title: None,
+            };
+            if emit {
+                resp.events.push(ExternalEvent::PrMergeConflict {
+                    change_id: ch.id.clone(),
+                    repo_id: "repo-atlas-sdk".into(),
+                    pr_number: 201,
+                    external_event_id: "conflict:201:head:main".into(),
+                    head_sha: head.into(),
+                    base_branch: "main".into(),
+                    ts_ms: 140,
+                });
+            }
+            sensor::evaluate_poll_batch_in_store(
+                &store,
+                "provider",
+                run,
+                "wait-ch2-1",
+                "att-ch2-wait-1",
+                &ch.id,
+                &[("pr-ch2-sdk".into(), resp)],
+                None,
+                150,
+            )
+            .unwrap()
+        };
+        {
+            let s = store.lock().unwrap();
+            pin_drift_workflow(
+                &s,
+                &FEATURE_SDLC_V2_YAML.replace("drift: on_merge", &format!("drift: {policy}")),
+            );
+            s.update_run_status(run, RunStatus::PausedForTakeover, None, 130)
+                .unwrap();
+        }
+        assert!(matches!(
+            poll(true),
+            SensorEvaluationOutcome::DeferredForTakeover { .. }
+        ));
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(
+                s.get_change_repo_pr("pr-ch2-sdk")
+                    .unwrap()
+                    .unwrap()
+                    .restack_state,
+                RestackState::Idle
+            );
+            assert_eq!(
+                s.list_unconsumed_external_events_for_pr("provider", "repo-atlas-sdk", 201)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            s.update_run_status(run, RunStatus::WaitingForExternal, None, 151)
+                .unwrap();
+        }
+        assert!(matches!(
+            poll(false),
+            SensorEvaluationOutcome::StillWaiting { .. }
+        ));
+        {
+            let s = store.lock().unwrap();
+            let mut pr = s.get_change_repo_pr("pr-ch2-sdk").unwrap().unwrap();
+            assert_eq!(pr.mergeable_state, Some(PrMergeableState::Conflicting));
+            assert_eq!(pr.restack_state, expected);
+            pr.restack_state = RestackState::Idle;
+            s.upsert_change_repo_pr(&pr).unwrap();
+        }
+        assert!(matches!(
+            poll(true),
+            SensorEvaluationOutcome::StillWaiting { .. }
+        ));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_change_repo_pr("pr-ch2-sdk")
+                .unwrap()
+                .unwrap()
+                .restack_state,
+            RestackState::Idle
+        );
+        drop(store);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn proactive_drift_only_follows_factory_merges_in_the_same_repo() {
+    let tmp = mk_tmp("proactive-drift");
+    let (store, parent, sibling) = seed_multi_repo_wait(&tmp);
+    let engine = FactoryEngine::new(
+        Arc::new(LocalTransport::local()),
+        Arc::new(factory_mux::RexAdapter::local()),
+        Arc::new(factory_harness::PiHarnessAdapter::new()),
+        tmp.clone(),
+        None,
+    );
+    for (policy, base, expected) in [
+        ("never", "main", RestackState::Idle),
+        ("on_conflict", "main", RestackState::Idle),
+        ("on_merge", "other", RestackState::Idle),
+        ("on_merge", "main", RestackState::Pending),
+    ] {
+        {
+            let s = store.lock().unwrap();
+            pin_drift_workflow(
+                &s,
+                &FEATURE_SDLC_V2_YAML.replace("drift: on_merge", &format!("drift: {policy}")),
+            );
+            let mut merged = s.get_change_repo_pr("pr-ch2-sdk").unwrap().unwrap();
+            merged.id = "pr-merged".into();
+            merged.change_id = parent.id.clone();
+            merged.state = ChangePrState::Merged;
+            merged.pr_number = Some(199);
+            merged.base_branch = base.into();
+            s.upsert_change_repo_pr(&merged).unwrap();
+        }
+        engine
+            .restack_dependent_changes_after_parent_merge(&store, &sibling.run_id, &parent.id, 160)
+            .await
+            .unwrap();
+        let s = store.lock().unwrap();
+        assert_eq!(
+            s.get_change_repo_pr("pr-ch2-sdk")
+                .unwrap()
+                .unwrap()
+                .restack_state,
+            expected
+        );
+        assert_eq!(
+            s.get_change_repo_pr("pr-ch2-web")
+                .unwrap()
+                .unwrap()
+                .restack_state,
+            RestackState::Idle
+        );
+    }
+    drop(store);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[tokio::test]
+async fn standalone_drift_rebases_or_records_exact_conflict_and_routes_by_policy() {
+    for case in ["clean", "resolver", "human", "cap", "missing"] {
+        let tmp = mk_tmp("standalone");
+        let (store, _, mut change) = seed_multi_repo_wait(&tmp);
+        let wt = tmp.join("repos/sdk");
+        fs::create_dir_all(&wt).unwrap();
+        let git = |args: &[&str]| run_git(&wt, args);
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.org"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["init", "--bare", "../../origin.git"]);
+        git(&["remote", "add", "origin", "../../origin.git"]);
+        let commit = |name: &str, text: &str| {
+            fs::write(wt.join(name), text).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-m", text]);
+        };
+        commit("my file", "base");
+        git(&["branch", "feat/ch-02-sdk"]);
+        commit(
+            if case == "clean" { "other" } else { "my file" },
+            "upstream",
+        );
+        git(&["push", "origin", "main"]);
+        git(&["checkout", "feat/ch-02-sdk"]);
+        commit("my file", "mine");
+        git(&["push", "origin", "HEAD"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        {
+            let s = store.lock().unwrap();
+            for gate in s.list_gates(true).unwrap() {
+                s.cancel_gate(&gate.id, 123).unwrap();
+            }
+            let yaml = match case {
+                "human" => {
+                    FEATURE_SDLC_V2_YAML.replace("mode: harness_resolve", "mode: human_gate")
+                }
+                "missing" => BUGFIX_FAST_V2_YAML.into(),
+                _ => FEATURE_SDLC_V2_YAML.into(),
+            };
+            pin_drift_workflow(&s, &yaml);
+            if case == "cap" {
+                let mut previous = s
+                    .list_stage_attempts(Some(&change.run_id))
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.id == "att-ch2-wait-1")
+                    .unwrap();
+                previous.id = "previous-resolver".into();
+                previous.stage_id = "conflict_resolve".into();
+                previous.stage_kind = StageKind::Harness;
+                previous.node_id = Some(NodeId::local());
+                previous.persona_id = Some("careful-implementer".into());
+                previous.status = StageAttemptStatus::Succeeded;
+                previous.attempt_no = 6;
+                previous.started_at_ms = 100;
+                s.upsert_stage_attempt(&previous).unwrap();
+            }
+            change.workspace = RequirementWorkspace::new(
+                tmp.to_str().unwrap(),
+                change
+                    .workspace
+                    .repos
+                    .into_iter()
+                    .map(|mut r| {
+                        r.path = tmp.join("repos").join(&r.slug).display().to_string();
+                        r
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            s.upsert_change(&change).unwrap();
+            let mut pr = s.get_change_repo_pr("pr-ch2-sdk").unwrap().unwrap();
+            pr.expected_head_sha = Some(head.clone());
+            pr.remote_head_sha = Some(head.clone());
+            pr.mergeable_state = Some(PrMergeableState::Conflicting);
+            pr.restack_state = RestackState::Pending;
+            s.upsert_change_repo_pr(&pr).unwrap();
+        }
+        let plugin = MockPrPlugin::new();
+        let dir = tmp.join("conflict");
+        let outcome = restack_change_repo_pr(
+            &store,
+            &LocalTransport::local(),
+            &plugin,
+            &change.run_id,
+            &change.id,
+            "repo-atlas-sdk",
+            "main",
+            "origin/main",
+            Some(&dir),
+            200,
+        )
+        .await
+        .unwrap();
+        assert!(plugin.retarget_calls.lock().unwrap().is_empty());
+        let s = store.lock().unwrap();
+        let pr = s.get_change_repo_pr("pr-ch2-sdk").unwrap().unwrap();
+        if case == "clean" {
+            assert!(matches!(outcome, RestackOutcome::Completed { .. }));
+            assert_eq!(pr.restack_state, RestackState::Idle);
+            assert_eq!(pr.mergeable_state, None);
+            assert_ne!(pr.expected_head_sha, Some(head));
+            assert_eq!(
+                pr.expected_head_sha,
+                Some(git(&["rev-parse", "origin/feat/ch-02-sdk"]))
+            );
+            assert_eq!(
+                git(&["rev-parse", "HEAD^"]),
+                git(&["rev-parse", "origin/main"])
+            );
+            assert!(
+                s.list_external_waits(Some(&change.run_id), true)
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.id == "wait-ch2-1")
+            );
+        } else {
+            assert!(
+                matches!(outcome, RestackOutcome::ConflictDetected { .. }),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(pr.restack_state, RestackState::Conflict);
+            let summary = s
+                .list_task_memory_entries(&change.run_id, Some(&change.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.mem_key == "conflict_summary")
+                .unwrap();
+            let data: serde_json::Value = serde_json::from_str(&summary.content).unwrap();
+            assert_eq!(
+                data["repo-atlas-sdk"]["conflicting_files"],
+                serde_json::json!(["my file"])
+            );
+            assert_eq!(data["repo-atlas-sdk"]["target_base"], "origin/main");
+            assert!(dir.join("inputs/conflict-report.md").is_file());
+            let run = s
+                .list_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == change.run_id)
+                .unwrap();
+            match case {
+                "human" => {
+                    assert_eq!(run.status, RunStatus::WaitingForHuman);
+                    assert!(!s.list_gates(true).unwrap().is_empty());
+                }
+                "resolver" => assert_eq!(run.current_stage, "conflict_resolve"),
+                _ => assert_eq!(run.status, RunStatus::NeedsIntervention, "{case}"),
+            }
+        }
+        drop(s);
+        drop(store);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn external_update_branch_rejects_non_default_code_commits() {
     for integration in ["--no-ff", "--squash"] {
