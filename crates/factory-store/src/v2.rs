@@ -4368,12 +4368,14 @@ impl FactoryStore {
         &self,
         pr: &ChangeRepoPr,
         conflict_ctx_entry: &TaskMemoryEntry,
+        conflict_summary: &TaskMemoryEntry,
         next_attempt: Option<&StageAttempt>,
         next_human_gate: Option<&GateRecord>,
         deferred_behind_active_conflict: bool,
         now_ms: i64,
     ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
+            Self::assert_no_run_takeover_tx(tx, &pr.run_id)?;
             self.upsert_change_repo_pr(pr)?;
             // Invalidate any pending external waits for this Change in the same transaction
             let ch_att_ids: std::collections::BTreeSet<String> = self
@@ -4390,6 +4392,7 @@ impl FactoryStore {
                 }
             }
             self.upsert_task_memory_entry(conflict_ctx_entry)?;
+            self.upsert_task_memory_entry(conflict_summary)?;
             if deferred_behind_active_conflict {
                 // P0 #2: Another repository's conflict chain is already active on this Change;
                 // keep this repo's ConflictRepoContext durably queued without perturbing the active attempt!

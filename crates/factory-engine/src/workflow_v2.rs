@@ -2376,6 +2376,13 @@ pub fn validate_workflow_v2(spec: &WorkflowSpecV2) -> EngineResult<()> {
         });
     }
 
+    if !valid_drift_policy(&spec.delivery.rebase_on_main.auto_rebase_on_main_drift) {
+        return Err(EngineError::InvalidWorkflow {
+            workflow_id: spec.id.clone(),
+            reason: "delivery.rebase_on_main.auto_rebase_on_main_drift must be on_conflict, on_merge or never".into(),
+        });
+    }
+
     if let Some(ref restack_verifier) = spec.delivery.stacked.restack_verifier_persona
         && restack_verifier.trim().is_empty()
     {
@@ -2931,6 +2938,7 @@ const VALID_PARAM_BINDINGS: &[&str] = &[
     "auto_merge_when_green",
     "start_next_after",
     "restack_timing",
+    "auto_rebase_on_main_drift",
     "verify_after_restack",
 ];
 
@@ -3087,6 +3095,10 @@ fn validate_when_literal_for_param(
     Ok(())
 }
 
+fn valid_drift_policy(value: &str) -> bool {
+    matches!(value, "on_conflict" | "on_merge" | "never")
+}
+
 fn validate_param_binding_compatibility(
     workflow_id: &str,
     key: &str,
@@ -3105,25 +3117,26 @@ fn validate_param_binding_compatibility(
                 });
             }
         }
-        "restack_timing" => {
+        "restack_timing" | "auto_rebase_on_main_drift" => {
             if !matches!(
                 pspec.param_type,
                 WorkflowParamType::Enum | WorkflowParamType::String
             ) {
                 return Err(EngineError::InvalidWorkflow {
                     workflow_id: workflow_id.into(),
-                    reason: format!(
-                        "parameter `{key}` bound to `restack_timing` must be enum/string"
-                    ),
+                    reason: format!("parameter `{key}` bound to `{bind}` must be enum/string"),
                 });
             }
             for opt in &pspec.options {
-                if serde_json::from_str::<RestackTiming>(&format!("\"{opt}\"")).is_err() {
+                let valid = if bind == "auto_rebase_on_main_drift" {
+                    valid_drift_policy(opt)
+                } else {
+                    serde_json::from_value::<RestackTiming>(serde_json::json!(opt)).is_ok()
+                };
+                if !valid {
                     return Err(EngineError::InvalidWorkflow {
                         workflow_id: workflow_id.into(),
-                        reason: format!(
-                            "parameter `{key}` option `{opt}` is not a valid `restack_timing`"
-                        ),
+                        reason: format!("parameter `{key}` option `{opt}` is not a valid `{bind}`"),
                     });
                 }
             }
@@ -3549,6 +3562,9 @@ pub fn compile_workflow_with_params(
                 if let WorkflowParamValue::Bool(b) = val {
                     compiled.delivery.stacked.verify_after_restack = *b;
                 }
+            }
+            "auto_rebase_on_main_drift" => {
+                compiled.delivery.rebase_on_main.auto_rebase_on_main_drift = val.display_literal();
             }
             "restack_timing" => {
                 let lit = val.display_literal();

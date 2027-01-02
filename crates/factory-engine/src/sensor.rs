@@ -360,7 +360,10 @@ async fn poll_and_evaluate_external_wait_inner(
                 id: wait.attempt_id.clone(),
             })?;
         if attempt.stage_kind != StageKind::Wait
-            || attempt.status != StageAttemptStatus::WaitingForExternal
+            || !matches!(
+                attempt.status,
+                StageAttemptStatus::WaitingForExternal | StageAttemptStatus::PausedForTakeover
+            )
         {
             return Ok(SensorEvaluationOutcome::StaleWaitRejected {
                 reason: format!(
@@ -868,7 +871,10 @@ fn evaluate_verified_batch(
         })?;
     if attempt.change_id.as_deref() != Some(change_id)
         || attempt.stage_kind != StageKind::Wait
-        || attempt.status != StageAttemptStatus::WaitingForExternal
+        || !matches!(
+            attempt.status,
+            StageAttemptStatus::WaitingForExternal | StageAttemptStatus::PausedForTakeover
+        )
     {
         return Ok(SensorEvaluationOutcome::StaleWaitRejected {
             reason: format!(
@@ -967,6 +973,7 @@ fn evaluate_verified_batch(
             continue;
         };
         pr_row.cursor_json = resp.next_cursor_json.clone();
+        pr_row.mergeable_state = resp.mergeable_state;
         if let Some(ref title) = resp.pr_title {
             pr_row.pr_title = Some(title.clone());
         }
@@ -1081,8 +1088,12 @@ fn evaluate_verified_batch(
 
     // 4. Human Agency Always Wins: persist PR cursors + unconsumed ledger observations, defer ALL transitions!
     if run.status == RunStatus::PausedForTakeover
-        || change.status == ChangeStatus::PausedForTakeover
-        || attempt.status == StageAttemptStatus::PausedForTakeover
+        || s.list_changes(Some(run_id), None)?
+            .iter()
+            .any(|c| c.status == ChangeStatus::PausedForTakeover)
+        || s.list_stage_attempts(Some(run_id))?
+            .iter()
+            .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
     {
         let updated_prs: Vec<ChangeRepoPr> = change_prs
             .iter()
@@ -1250,6 +1261,7 @@ fn evaluate_verified_batch(
     // 6. Deterministic precedence + COMPLETE `change.target_repos` coverage check (P1 #8 & P2 #3)!
     let mut actionable: Vec<(&str, &ExternalEvent)> = Vec::new();
     let mut review_comments: Vec<&ExternalEvent> = Vec::new();
+    let mut conflicts = Vec::new();
 
     for (lid, ev) in &candidate_events {
         let pr_row = change_prs.iter().find(|p| p.repo_id == ev.repo_id());
@@ -1309,7 +1321,36 @@ fn evaluate_verified_batch(
                     }
                 }
             }
-            ExternalEvent::PrMerged { .. } | ExternalEvent::PrMergeConflict { .. } => {}
+            ExternalEvent::PrMergeConflict {
+                head_sha,
+                base_branch,
+                ..
+            } => {
+                if let Some(p) = pr_row
+                    && !matches!(
+                        p.state,
+                        ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+                    )
+                    && !head_sha.is_empty()
+                    && p.expected_head_sha.as_ref() == Some(head_sha)
+                    && live_head_by_pr_id.get(&p.id) == Some(head_sha)
+                    && live_base_by_pr_id.get(&p.id) == Some(base_branch)
+                    && (p.parent_change_id.is_some()
+                        || repos_by_id
+                            .get(&p.repo_id)
+                            .is_some_and(|r| r.default_branch == *base_branch))
+                    && matches!(
+                        p.mergeable_state,
+                        None | Some(PrMergeableState::Conflicting)
+                    )
+                    && !poll_results.iter().any(|(id, poll)| {
+                        id == &p.id && poll.live_state == Some(ChangePrState::Merged)
+                    })
+                {
+                    conflicts.push((lid, p.id.clone()));
+                }
+            }
+            ExternalEvent::PrMerged { .. } => {}
         }
     }
 
@@ -1366,6 +1407,21 @@ fn evaluate_verified_batch(
         && transition_declared("ci_failed")
     {
         Some("ci_failed")
+    } else if !conflicts.is_empty() {
+        // Consume the observation with the durable restack checkpoint, NOT the wait.
+        // Higher-priority review/CI work leaves it available for a fresh-head replay.
+        let enabled = parse_and_validate_workflow_v2(&run.workflow_yaml)
+            .is_ok_and(|wf| wf.delivery.rebase_on_main.auto_rebase_on_main_drift != "never");
+        for (lid, id) in conflicts {
+            if let Some(pr) = change_prs.iter_mut().find(|p| p.id == id) {
+                pr.mergeable_state = Some(PrMergeableState::Conflicting);
+                if enabled && pr.restack_state == RestackState::Idle {
+                    pr.restack_state = RestackState::Pending;
+                }
+                consumed_ledger_ids.push(lid.clone());
+            }
+        }
+        None
     } else if all_required_prs_present
         && transition_declared("approved_and_green")
         // Track 2C P1 #5 & Pass 2 P0 #1: Suppress ordinary `approved_and_green -> merge` whenever
