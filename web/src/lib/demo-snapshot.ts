@@ -165,6 +165,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 2_000
 			},
@@ -184,6 +185,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 12_000
 			},
@@ -203,6 +205,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 20_000
 			},
@@ -222,6 +225,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 22_000
 			},
@@ -241,6 +245,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 25_000
 			},
@@ -261,6 +266,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: 'refactor-stacked-v2',
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 30_000
 			},
@@ -280,6 +286,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 5_000
 			},
@@ -300,6 +307,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 35_000
 			},
@@ -324,6 +332,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: 'bugfix-fast-v2',
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 36_000
 			},
@@ -343,6 +352,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				preferred_workflow_id: null,
 				preferred_workflow_params: {},
 				preferred_harness_id: null,
+				ephemeral: false,
 				external_metadata_json: null,
 				created_at_ms: BASE + 37_000
 			}
@@ -352,6 +362,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-atlas-checkout',
 				requirement_id: 'req-atlas-checkout',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -425,6 +436,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-m2-ssh',
 				requirement_id: 'req-m2-ssh',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -456,6 +468,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-m2-herder',
 				requirement_id: 'req-m2-herder',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -487,6 +500,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-m2-plugins',
 				requirement_id: 'req-m2-plugins',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -518,6 +532,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-m1b-tui',
 				requirement_id: 'req-m1b-tui',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -550,6 +565,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				archived_at_ms: BASE + 55_000,
 				requirement_id: 'req-m0-domain',
 				workflow_id: 'default-sdlc-v1',
+				ephemeral: false,
 				workflow_yaml: 'id: default-sdlc-v1\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},
@@ -581,6 +597,7 @@ export function createStaticDemoSnapshot(): FactorySnapshot {
 				id: 'run-atlas-stacked-v2',
 				requirement_id: 'req-atlas-stacked-v2',
 				workflow_id: 'refactor-stacked-v2',
+				ephemeral: false,
 				workflow_yaml: 'id: refactor-stacked-v2\nversion: 2\nworkflow_family: refactor-stacked\n',
 				workflow_params: {},
 		pinned_delivery_modes: {},

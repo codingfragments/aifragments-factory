@@ -110,6 +110,235 @@ async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Respons
 }
 
 #[tokio::test]
+async fn ephemeral_archive_abort_and_operator_delete_are_isolated() {
+    let root = std::env::temp_dir().join(format!("factory-delete-{}", uuid::Uuid::new_v4()));
+    let origin = root.join("origin");
+    init_git_repo(&origin);
+    let store = FactoryStore::open_in_memory().unwrap();
+    factory_store::demo::seed_demo(&store).unwrap();
+    let snapshot = store.load_snapshot(true).unwrap();
+    let mut run = snapshot
+        .runs
+        .iter()
+        .find(|r| r.id == "run-atlas-checkout")
+        .unwrap()
+        .clone();
+    let mut req = store.get_requirement(&run.requirement_id).unwrap().unwrap();
+    req.id = "req-temp".into();
+    req.slug = "temp".into();
+    req.ephemeral = true;
+    store.upsert_requirement(&req).unwrap();
+    run.id = "run-temp".into();
+    run.requirement_id = req.id.clone();
+    run.ephemeral = true;
+    run.node_id = NodeId::local();
+    run.status = RunStatus::Running;
+    run.pinned_work_root = Some(root.to_string_lossy().into_owned());
+    let project = snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == req.project_id)
+        .unwrap();
+    let workspace = root.join("worktrees").join(&project.slug).join(&req.id);
+    let mut repo = run.workspace.repos[0].clone();
+    let wt = workspace.join("repos").join(&repo.slug);
+    assert!(
+        Command::new("git")
+            .current_dir(&origin)
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    repo.path = wt.to_string_lossy().into_owned();
+    run.workspace = RequirementWorkspace::new(workspace.to_string_lossy(), vec![repo]).unwrap();
+    run.workspace_materialized = true;
+    store.upsert_run(&run).unwrap();
+    let mut attempt = snapshot
+        .stage_attempts
+        .iter()
+        .find(|a| a.stage_kind == StageKind::Human)
+        .unwrap()
+        .clone();
+    attempt.id = "att-temp".into();
+    attempt.run_id = run.id.clone();
+    attempt.change_id = None;
+    attempt.parent_attempt_id = None;
+    attempt.status = StageAttemptStatus::WaitingForHuman;
+    store.upsert_stage_attempt(&attempt).unwrap();
+    let stage = root.join("stages/att-temp");
+    let sibling = root.join("stages/att-origin");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let state = AppState::new_with_pr_plugin(
+        store,
+        Arc::new(LocalTransport::new(NodeId::local())),
+        Arc::new(DummyMux),
+        Arc::new(PiHarnessAdapter::new()),
+        root.clone(),
+        false,
+        None,
+    );
+    let auth = AuthStore::open(root.join("auth.db")).unwrap();
+    let operator = auth
+        .create_token("operator", &[TokenScope::Operator], 1)
+        .unwrap();
+    let reader = auth
+        .create_token("reader", &[TokenScope::ReadOnly], 1)
+        .unwrap();
+    *state.auth_store.lock().unwrap() = Some(auth);
+    let app = build_app(state.clone());
+    let send = |builder: axum::http::request::Builder, body: &'static str| {
+        app.clone().oneshot(
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let delete = || Request::delete("/api/runs/run-temp");
+    for (builder, body) in [
+        (Request::post("/api/runs/run-temp/archive"), "{}"),
+        (Request::post("/api/requirements/req-temp/archive"), "{}"),
+        (
+            Request::patch("/api/requirements/req-temp"),
+            r#"{"archive":true}"#,
+        ),
+        (Request::delete("/api/runs/run-atlas-checkout"), ""),
+    ] {
+        assert_eq!(
+            send(builder, body).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        send(delete(), "").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    for (endpoint, body) in [("abort", "{}"), ("intervene", r#"{"action":"abort"}"#)] {
+        state.store.lock().unwrap().upsert_run(&run).unwrap();
+        let response = send(
+            Request::post(format!("/api/runs/run-temp/{endpoint}")),
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        if endpoint == "abort" {
+            assert_eq!(
+                json_body::<CloseRunResponse>(response)
+                    .await
+                    .requirement_status,
+                RequirementStatus::Completed
+            );
+        }
+        let s = state.store.lock().unwrap();
+        assert_eq!(
+            s.get_requirement(&req.id).unwrap().unwrap().status,
+            RequirementStatus::Completed
+        );
+        assert!(s.list_runs().unwrap().iter().any(|r| r.id == run.id
+            && r.status == RunStatus::Cancelled
+            && r.archived_at_ms.is_none()));
+    }
+    attempt.status = StageAttemptStatus::PausedForTakeover;
+    state
+        .store
+        .lock()
+        .unwrap()
+        .upsert_stage_attempt(&attempt)
+        .unwrap();
+    assert_eq!(
+        send(delete(), "").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    attempt.status = StageAttemptStatus::Aborted;
+    state
+        .store
+        .lock()
+        .unwrap()
+        .upsert_stage_attempt(&attempt)
+        .unwrap();
+    assert_eq!(
+        send(
+            delete().header(
+                "authorization",
+                format!("Bearer {}", reader.plaintext_token)
+            ),
+            ""
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(stage.exists() && wt.exists());
+    #[cfg(unix)]
+    {
+        // A redirected workspace must neither delete its target nor lose the
+        // database record needed to retry cleanup after the path is repaired.
+        let saved = root.join("saved");
+        std::fs::rename(&workspace, &saved).unwrap();
+        std::os::unix::fs::symlink(&origin, &workspace).unwrap();
+        assert_eq!(
+            send(delete(), "").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(origin.join("README.md").exists() && stage.exists());
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::rename(saved, &workspace).unwrap();
+    }
+    let res = send(
+        delete().header(
+            "authorization",
+            format!("Bearer {}", operator.plaintext_token),
+        ),
+        "",
+    )
+    .await
+    .unwrap();
+    let status = res.status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{:?}",
+        json_body::<serde_json::Value>(res).await
+    );
+    assert!(!stage.exists() && !workspace.exists());
+    assert!(sibling.exists() && origin.join("README.md").exists());
+    let listing = Command::new("git")
+        .current_dir(&origin)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&listing.stdout)
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    let s = state.store.lock().unwrap();
+    assert!(s.get_requirement(&req.id).unwrap().is_none());
+    assert_eq!(s.list_runs().unwrap(), snapshot.runs);
+    assert_eq!(
+        s.list_change_repo_prs(None).unwrap(),
+        snapshot.change_repo_prs
+    );
+    assert!(
+        s.list_operator_audit(Some(&run.id))
+            .unwrap()
+            .iter()
+            .filter(|e| e.action == "delete-run")
+            .count()
+            >= 4
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
     let tmp = std::env::temp_dir().join(format!(
         "factoryd-pr3-archive-{}",
@@ -730,6 +959,7 @@ async fn pr3_done_archive_unarchive_guards_and_resubmit_parent_run_lineage() {
     //    (d) Cross-project `parent_run_id` inside bundle MUST be rejected!
     let mut xproj_bundle = export_bundle.clone();
     let beta_req = Requirement {
+        ephemeral: false,
         id: "req-beta-1".into(),
         project_id: proj_b.project.id.clone(),
         slug: "beta-1".into(),

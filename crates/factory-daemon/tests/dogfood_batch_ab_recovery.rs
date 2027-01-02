@@ -217,6 +217,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: "req-ab".into(),
                 project_id: "proj-ab".into(),
                 slug: "batch-ab-story".into(),
@@ -238,6 +239,7 @@ async fn batch_ab_item8_reingest_repairs_poisoned_outcome_transition_and_item12_
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: "req-ab".into(),
                 workflow_id: "feature-sdlc-v2".into(),

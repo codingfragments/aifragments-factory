@@ -14,4 +14,4 @@ workflow_family: string, status: RequirementStatus, external_ref: ExternalRequir
 /**
  * Optional preferred Workflow v2 parameter overrides for this Requirement (Track 2B).
  */
-preferred_workflow_params: { [key in string]?: WorkflowParamValue }, preferred_harness_id: string | null, external_metadata_json: string | null, created_at_ms: number, };
+preferred_workflow_params: { [key in string]?: WorkflowParamValue }, preferred_harness_id: string | null, external_metadata_json: string | null, created_at_ms: number, ephemeral: boolean, };

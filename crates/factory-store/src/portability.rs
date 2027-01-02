@@ -993,6 +993,16 @@ impl FactoryStore {
                 .or(by_slug)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| req.id.clone());
+            // A merge import must never turn existing permanent history into
+            // something the operator can hard-delete (or vice versa).
+            if existing_reqs
+                .iter()
+                .any(|e| e.id == resolved_req_id && e.ephemeral != req.ephemeral)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot change ephemeral flag of requirement `{resolved_req_id}`"
+                )));
+            }
             if !seen_resolved_req_ids.insert(resolved_req_id.clone()) {
                 return Err(StoreError::TransitionConflict(format!(
                     "multiple incoming requirements resolve to the same destination requirement `{resolved_req_id}`"
@@ -1022,6 +1032,15 @@ impl FactoryStore {
         let mut referenced_run_ids: BTreeSet<String> = BTreeSet::new();
         let mut referenced_attempt_ids: BTreeSet<String> = BTreeSet::new();
         for r in &bundle.data.runs {
+            if existing_runs
+                .get(&r.id)
+                .is_some_and(|e| e.ephemeral != r.ephemeral)
+            {
+                return Err(StoreError::TransitionConflict(format!(
+                    "cannot change ephemeral flag of run `{}`",
+                    r.id
+                )));
+            }
             referenced_run_ids.insert(r.id.clone());
             if let Some(ref pid) = r.parent_run_id {
                 referenced_run_ids.insert(pid.clone());

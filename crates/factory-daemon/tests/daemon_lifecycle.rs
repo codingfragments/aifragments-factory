@@ -232,6 +232,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
         )
         .unwrap();
         let req = Requirement {
+            ephemeral: false,
             id: "req1".into(),
             project_id: "p1".into(),
             slug: "req1".into(),
@@ -251,6 +252,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             preferred_workflow_params: Default::default(),
         };
         let run = Run {
+            ephemeral: false,
             id: "run1".into(),
             requirement_id: "req1".into(),
             workflow_id: "default-sdlc-v1".into(),

@@ -886,6 +886,7 @@ export class FactoryMissionStore {
 			preferred_workflow_id: payload.preferred_workflow_id,
 			preferred_workflow_params: {},
 			preferred_harness_id: null,
+			ephemeral: false,
 			external_metadata_json: null,
 			external_ref: {
 				source_plugin: plugin_id,
@@ -961,6 +962,7 @@ export class FactoryMissionStore {
 			id: runId,
 			requirement_id: id,
 			workflow_id: workflow.id,
+			ephemeral: false,
 			workflow_yaml: payload?.workflow_yaml ?? JSON.stringify(workflow),
 			workflow_params: { ...req.preferred_workflow_params, ...payload?.workflow_params },
 			pinned_delivery_modes: {},

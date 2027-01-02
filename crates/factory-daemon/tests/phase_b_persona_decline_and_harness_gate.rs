@@ -836,6 +836,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
         )
         .unwrap();
         let req_dag = Requirement {
+            ephemeral: false,
             id: "req-dag-replenish".into(),
             project_id: project_id.clone(),
             slug: "req-dag-replenish".into(),
@@ -855,6 +856,7 @@ async fn phase_b_declined_persona_and_missing_models_inject_harness_selection_ga
             preferred_workflow_params: Default::default(),
         };
         let run_dag = Run {
+            ephemeral: false,
             id: "run-dag-replenish".into(),
             requirement_id: "req-dag-replenish".into(),
             workflow_id: dag_wf.id.clone(),

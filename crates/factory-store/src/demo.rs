@@ -545,6 +545,7 @@ fn ingest_demo_events(
 fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
     // 1) Multi-repo rich Task-History Graph run in Review/PR Gate (retry + auto failover + manual override + Cross-Arch advisory)
     store.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: "req-atlas-checkout".into(),
         project_id: "proj-atlas".into(),
         slug: "idempotent-checkout".into(),
@@ -597,6 +598,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
     .expect("valid demo multi-repo workspace");
 
     store.upsert_run(&Run {
+        ephemeral: false,
         id: "run-atlas-checkout".into(),
         requirement_id: "req-atlas-checkout".into(),
         workflow_id: "default-sdlc-v1".into(),
@@ -1185,6 +1187,7 @@ fn seed_requirements_and_runs(store: &FactoryStore) -> StoreResult<()> {
 
 fn seed_atlas_stacked_v2_run(store: &FactoryStore) -> StoreResult<()> {
     store.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: "req-atlas-stacked-v2".into(),
         project_id: "proj-atlas".into(),
         slug: "stacked-gateway-v2".into(),
@@ -1302,6 +1305,7 @@ stages:
 "#;
 
     store.upsert_run(&Run {
+        ephemeral: false,
         id: "run-atlas-stacked-v2".into(),
         requirement_id: "req-atlas-stacked-v2".into(),
         workflow_id: "refactor-stacked-v2".into(),
@@ -1926,6 +1930,7 @@ fn seed_simple_run(
     created_at_ms: i64,
 ) -> StoreResult<()> {
     store.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: req_id.into(),
         project_id: project_id.into(),
         slug: slug.into(),
@@ -1966,6 +1971,7 @@ fn seed_simple_run(
     .expect("valid single-repo demo workspace");
 
     store.upsert_run(&Run {
+        ephemeral: false,
         id: run_id.into(),
         requirement_id: req_id.into(),
         workflow_id: "default-sdlc-v1".into(),

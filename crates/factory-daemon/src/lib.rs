@@ -1254,6 +1254,7 @@ mod tests {
         )
         .unwrap();
         let req = Requirement {
+            ephemeral: false,
             id: "req-1".into(),
             project_id: "proj-custom".into(),
             slug: "deploy-step".into(),
@@ -1273,6 +1274,7 @@ mod tests {
             preferred_workflow_params: Default::default(),
         };
         let run = Run {
+            ephemeral: false,
             id: "run-1".into(),
             requirement_id: "req-1".into(),
             workflow_id: "strict-wf-v2".into(),
@@ -4449,6 +4451,7 @@ mod tests {
                 .unwrap();
             store
                 .upsert_requirement(&Requirement {
+                    ephemeral: false,
                     id: "req-solo-todo".into(),
                     project_id: solo_proj_id.clone(),
                     slug: "req-solo-todo".into(),
@@ -4460,6 +4463,7 @@ mod tests {
                 .unwrap();
             store
                 .upsert_run(&Run {
+                    ephemeral: false,
                     id: solo_run_id.clone(),
                     requirement_id: "req-solo-todo".into(),
                     workspace: RequirementWorkspace::new(
@@ -11781,6 +11785,7 @@ if (req.method === 'pr.poll') {{
             )
             .unwrap();
             let race_req = Requirement {
+                ephemeral: false,
                 id: "req-race".into(),
                 project_id: "proj-race".into(),
                 slug: "race".into(),
@@ -11800,6 +11805,7 @@ if (req.method === 'pr.poll') {{
                 preferred_workflow_params: Default::default(),
             };
             let race_run = Run {
+                ephemeral: false,
                 id: "run-race".into(),
                 requirement_id: "req-race".into(),
                 workflow_id: "default-sdlc-v1".into(),
@@ -13548,6 +13554,7 @@ if (req.method === 'pr.poll') {{
 
         // 4. Archiving a completed Requirement keeps the completed Run terminal.
         let completed_req = Requirement {
+            ephemeral: false,
             id: "req-completed-archive".into(),
             project_id: created.project.id.clone(),
             slug: "completed-archive".into(),
@@ -14011,6 +14018,7 @@ stages:
             let store = state.store.lock().unwrap();
             store
                 .upsert_requirement(&Requirement {
+                    ephemeral: false,
                     id: req_m_id.into(),
                     project_id: created.project.id.clone(),
                     slug: "partial-merge-p0".into(),
@@ -14032,6 +14040,7 @@ stages:
                 .unwrap();
             store
                 .upsert_run(&Run {
+                    ephemeral: false,
                     id: run_m_id.into(),
                     requirement_id: req_m_id.into(),
                     workflow_id: "two-repo-merge-v2".into(),

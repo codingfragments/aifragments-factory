@@ -166,6 +166,7 @@ pub fn api_router(state: Arc<AppState>) -> Router {
             "/api/runs/{run_id}/comments",
             get(get_run_comments).post(post_run_comment),
         )
+        .route("/api/runs/{run_id}", delete(delete_run))
         .route("/api/runs/{run_id}/abort", post(post_abort_run))
         .route("/api/runs/{run_id}/archive", post(post_archive_run))
         .route("/api/runs/{run_id}/diagnostics", get(get_run_diagnostics))
@@ -1292,6 +1293,7 @@ async fn post_launch_stage(
         pr_plugin_id: None,
     };
     let req_record = Requirement {
+        ephemeral: false,
         id: req_id.clone(),
         project_id: project_id.clone(),
         slug: req_slug,
@@ -1311,6 +1313,7 @@ async fn post_launch_stage(
         preferred_workflow_params: Default::default(),
     };
     let run_record = Run {
+        ephemeral: false,
         id: run_id.clone(),
         requirement_id: req_id,
         workflow_id: "default-sdlc-v1".into(),
@@ -3268,6 +3271,7 @@ fn build_queued_requirement_from_request(
 
     Ok((
         Requirement {
+            ephemeral: false,
             id: req_id,
             project_id: project.id,
             slug: req_slug,
@@ -4291,17 +4295,19 @@ async fn post_archive_requirement(
             .store
             .lock()
             .map_err(|_| ApiError::Internal("store mutex poisoned".into()))?;
-        if store.get_requirement(&requirement_id)?.is_none() {
-            return Err(ApiError::NotFound(format!(
-                "requirement `{requirement_id}`"
-            )));
-        }
-        store
+        let requirement = store
+            .get_requirement(&requirement_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("requirement `{requirement_id}`")))?;
+        let latest = store
             .list_runs()?
             .into_iter()
             .filter(|r| r.requirement_id == requirement_id)
-            .max_by_key(|r| (r.updated_at_ms, r.created_at_ms, r.id.clone()))
-            .map(|r| r.id)
+            .max_by_key(|r| (r.updated_at_ms, r.created_at_ms, r.id.clone()));
+        // Reject before dispatching any live harness aborts.
+        if requirement.ephemeral || latest.as_ref().is_some_and(|r| r.ephemeral) {
+            return Err(factory_store::StoreError::EphemeralArchive.into());
+        }
+        latest.map(|r| r.id)
     };
     let _run_guard_owned;
     let _run_guard = match target_run_id.as_deref() {
@@ -4453,6 +4459,54 @@ async fn put_run_auto_merge(
     }))
 }
 
+async fn delete_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> ApiResult<Json<DeleteRunResponse>> {
+    validate_safe_id(&run_id, "run_id")?;
+    // Same lock order as requirement archive/start. Keep the rows for retry if
+    // the worker is unavailable or mux teardown cannot be proven safe.
+    let req_id = db(&state)?
+        .list_runs()?
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?
+        .requirement_id;
+    let _req_guard = state.requirement_lock(&req_id)?.lock_owned().await;
+    let _run_guard = state.run_lock(&run_id)?.lock_owned().await;
+    let run = ensure_run_not_paused_for_takeover(&state, &run_id)?;
+    if !run.ephemeral {
+        return Err(ApiError::BadRequest(
+            "only ephemeral runs can be deleted".into(),
+        ));
+    }
+    if !matches!(
+        run.status,
+        RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed
+    ) {
+        return Err(ApiError::Conflict(
+            "finish or abort the run before deleting it".into(),
+        ));
+    }
+    if state.demo_mode {
+        return Err(ApiError::Conflict(
+            "cannot delete worker resources in demo mode".into(),
+        ));
+    }
+    state
+        .engine
+        .cleanup_ephemeral_run_resources(&state.store, &run)
+        .await
+        .map_err(|e| ApiError::Conflict(format!("run cleanup blocked: {e}")))?;
+    ensure_run_not_paused_for_takeover(&state, &run_id)?;
+    db(&state)?.delete_ephemeral_run_atomic(&run_id)?;
+    state.broadcast(DaemonSseEvent::StateUpdated {
+        reason: "run_deleted".into(),
+        ts_ms: chrono::Utc::now().timestamp_millis(),
+    });
+    Ok(Json(DeleteRunResponse { ok: true, run_id }))
+}
+
 /// Archive or restore a finished (terminal) Run in the Board DONE column (`POST /api/runs/{run_id}/archive`, PR 3 / #28).
 /// Requires loopback or operator privileges.
 async fn post_archive_run(
@@ -4506,7 +4560,7 @@ async fn post_archive_run(
 
 /// Shared per-run-locked abort helper used by BOTH `POST /api/runs/{id}/abort` and
 /// `POST /api/runs/{id}/intervene` (`InterveneAction::Abort`) so both paths guarantee identical
-/// cleanup (cancelling gates, retiring attempts, cancelling Changes/waits, archiving Requirement,
+/// cleanup (cancelling gates, retiring attempts, cancelling Changes/waits, closing the Requirement,
 /// and running the post-commit late-spawn sweep — PR 0 P0 #7).
 async fn abort_run_holding_lock(
     state: &Arc<AppState>,
@@ -4524,7 +4578,7 @@ async fn abort_run_holding_lock(
             .into_iter()
             .find(|r| r.id == run_id)
             .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}`")))?;
-        if reject_if_takeover {
+        if reject_if_takeover || run.ephemeral {
             let att_paused = store
                 .list_stage_attempts(Some(run_id))?
                 .iter()
@@ -4575,7 +4629,11 @@ async fn abort_run_holding_lock(
         ok: true,
         run_id: Some(run_id.to_string()),
         requirement_id,
-        requirement_status: RequirementStatus::Archived,
+        requirement_status: if outcome.ephemeral {
+            RequirementStatus::Completed
+        } else {
+            RequirementStatus::Archived
+        },
         cancelled_gates: outcome.cancelled_gates,
         aborted_attempts: outcome.aborted_attempts,
         run_cancelled: outcome.run_cancelled,
@@ -4658,11 +4716,16 @@ async fn intervene_locked(
         let abort_reason = validate_close_reason(note, "aborted")?
             .unwrap_or_else(|| "operator_intervention_abort".to_string());
         let closed = abort_run_holding_lock(state, &run_id, &abort_reason, true).await?;
+        let result = if closed.requirement_status == RequirementStatus::Completed {
+            "Ephemeral run aborted"
+        } else {
+            "Run aborted and archived"
+        };
         let message = if closed.dispatch_failures.is_empty() {
-            "Run aborted and archived cleanly by operator intervention".into()
+            format!("{result} cleanly by operator intervention")
         } else {
             format!(
-                "Run aborted and archived, with harness stop warning(s): {}",
+                "{result}, with harness stop warning(s): {}",
                 closed.dispatch_failures.join("; ")
             )
         };
@@ -10482,6 +10545,7 @@ mod unarchive_requirement_tests {
         backed.status = RequirementStatus::Archived;
         store.upsert_requirement(&backed).unwrap();
         let mut standalone = Requirement {
+            ephemeral: false,
             id: "req-standalone".into(),
             slug: "standalone".into(),
             external_ref: None,

@@ -29,6 +29,7 @@ pub(super) async fn dispatch(
         (&Method::POST, "/api/runs/{run_id}/intervene") => "intervene",
         (&Method::POST, "/api/runs/{run_id}/poll-pr") => "poll-pr",
         (&Method::POST, "/api/runs/{run_id}/abort") => "abort",
+        (&Method::DELETE, "/api/runs/{run_id}") => "delete-run",
         (&Method::POST, "/api/gates/{gate_id}/resolve") => "resolve-gate",
         (&Method::POST, "/api/stages/{attempt_id}/steer") => "steer",
         (&Method::POST, "/api/stages/{attempt_id}/handback") => "handback",

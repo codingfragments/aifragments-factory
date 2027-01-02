@@ -71,7 +71,8 @@ impl IntoResponse for ApiError {
                 | StoreError::TransitionConflict(_),
             ) => (StatusCode::CONFLICT, "conflict"),
             Self::Store(
-                StoreError::WorkspaceInvalid(_)
+                StoreError::EphemeralArchive
+                | StoreError::WorkspaceInvalid(_)
                 | StoreError::GateInvalid(_)
                 | StoreError::OffsetOutOfRange { .. }
                 | StoreError::ZeroByteEventBatch { .. }

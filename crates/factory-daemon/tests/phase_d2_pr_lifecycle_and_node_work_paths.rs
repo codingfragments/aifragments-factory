@@ -568,6 +568,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: proj_id.clone(),
                 slug: "d2-story".into(),
@@ -589,6 +590,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc-v2".into(),
@@ -721,6 +723,7 @@ async fn phase_d2_pr_comment_url_auto_replies_run_poll_stale_sync_hide_and_merge
         // Seed cancelled run + stale open PR #43 (#10)
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: cancelled_run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc-v2".into(),

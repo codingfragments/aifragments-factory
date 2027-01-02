@@ -390,6 +390,7 @@ fn seed_stacked_fixture(
         .unwrap();
     store
         .upsert_requirement(&Requirement {
+            ephemeral: false,
             id: req_id.clone(),
             project_id: project_id.clone(),
             slug: "stacked-change-feature".into(),
@@ -411,6 +412,7 @@ fn seed_stacked_fixture(
         .unwrap();
     store
         .upsert_run(&Run {
+            ephemeral: false,
             id: run_id.clone(),
             requirement_id: req_id.clone(),
             workflow_id: "feature-sdlc-v2".into(),

@@ -538,6 +538,14 @@ pub struct ArchiveRunResponse {
     pub run: Run,
 }
 
+/// Response for `DELETE /api/runs/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteRunResponse {
+    pub ok: bool,
+    pub run_id: String,
+}
+
 /// Response for `POST /api/requirements/{id}/unarchive`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
