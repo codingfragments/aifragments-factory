@@ -187,7 +187,8 @@ Hub → Memory → **Apply to Projects…** separates shared ownership (Link syn
 | **Project** | Logical product spanning 1..N `Repository` entries, shared memory root, and trust/architecture policies. |
 | **Requirement** | Top-level unit of engineering work tagged with a `workflow_family` and target repositories. |
 | **Run** | Concrete execution of a `Requirement` pinned to an immutable `workflow_yaml` snapshot. |
-| **Archived Task** | Requirement archived on any human step or after a stable final. Its Run is cancelled (never resurrecting a terminal Run) and it leaves the Swimlane Board unless *Show archived* is enabled. |
+| **Intake Queue** | `/intake` lists queued Requirements without a Run. Syncing issues changes the queue count, not the Board height. The Board's `INTAKE` column is for started Runs at an `enqueue` or `intake` stage. |
+| **Archive** | `/archive` separates archived Runs (including Runs whose Requirement is archived) from archived Requirements with no Run. Neither appears on the Board. Restoring a finished Run returns it to `DONE` without restarting execution. The loopback-only `POST /api/requirements/{id}/unarchive` returns a standalone archived Requirement to the Intake Queue. |
 | **Semantic Board Column** | One of 7 canonical Kanban columns (`intake`, `discover`, `plan`, `implement`, `verify`, `pr_and_merge`, `done`) unifying mixed workflows on one Swimlane Board. |
 | **StageAttempt** | Single execution or retry of an outer or Change-scoped Stage — one node in the branching Task-History DAG. |
 | **Workflow** | Reusable, versioned YAML playbook (`WorkflowSpecV2`) defining `summary`, longer `description`, `best_use` guidance, stages, executor kinds, semantic columns, transitions, delivery strategy, conflict policy, and memory defaults. See [Workflow v2 Catalog](workflows/README.md). |

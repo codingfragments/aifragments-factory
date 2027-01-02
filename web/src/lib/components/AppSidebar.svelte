@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
+	import { partitionArchive } from '$lib/archive';
+	import { queuedRequirements } from '$lib/intake';
 	import { buildAttentionInbox, buildSidebarActiveRuns } from '$lib/attention';
 	import { resolveHubTab } from '$lib/hub';
 	import { countOpenActivePlanPrs } from '$lib/prs';
@@ -36,6 +38,8 @@
 
 	const attentionItems = $derived(buildAttentionInbox(missionStore.snapshot));
 	const activeRuns = $derived(buildSidebarActiveRuns(missionStore.snapshot));
+	const intakeCount = $derived(queuedRequirements(missionStore.snapshot).length);
+	const archiveCount = $derived(partitionArchive(missionStore.snapshot).total);
 	const openPrCount = $derived(countOpenActivePlanPrs(missionStore.snapshot));
 	const openFeedbackCount = $derived(
 		missionStore.snapshot.feedback_items.filter(
@@ -132,9 +136,26 @@
 	}
 </script>
 
+{#snippet collectionLink(href: string, label: string, icon: string, count: number, rail: boolean, mobile = false)}
+	<a
+		{href}
+		aria-label={`${label} (${count})`}
+		aria-current={currentPath === href ? 'page' : undefined}
+		title={rail ? `${label} (${count})` : undefined}
+		onclick={() => mobile && closeMobile()}
+		class="flex items-center rounded-md border py-2 transition {rail ? 'w-full flex-col justify-center gap-0.5' : 'gap-2.5 px-2.5'} {currentPath === href
+			? 'bg-ctp-lavender/18 text-ctp-lavender font-semibold border-ctp-lavender/35'
+			: 'text-ctp-subtext1 hover:bg-ctp-base hover:text-ctp-text border-transparent'}"
+	>
+		<span class="shrink-0 w-4 text-center font-mono text-sm" aria-hidden="true">{icon}</span>
+		{#if !rail}<span class="truncate">{label}</span>{/if}
+		<span class="rounded bg-ctp-lavender/15 px-1.5 font-mono text-[10px] text-ctp-lavender {rail ? '' : 'ml-auto'}">{count}</span>
+	</a>
+{/snippet}
+
 {#snippet expandedNavTree(isMobile: boolean)}
 	<nav aria-label={isMobile ? 'Mobile Factory Navigation' : 'Primary Factory Navigation'} class="flex-1 overflow-y-auto px-2 py-3 space-y-3 text-xs">
-		<!-- Level 1: Swimlane Board + All Runs -->
+		<!-- Work and history -->
 		<div class="space-y-0.5">
 			<a
 				href="/"
@@ -147,6 +168,7 @@
 				<span class="shrink-0 w-4 text-center font-mono text-sm" aria-hidden="true">▦</span>
 				<span class="truncate">Board</span>
 			</a>
+			{@render collectionLink('/intake', 'Intake', '⇥', intakeCount, false, isMobile)}
 			<a
 				href="/runs"
 				aria-current={currentPath === '/runs' ? 'page' : undefined}
@@ -179,6 +201,7 @@
 					</span>
 				{/if}
 			</a>
+			{@render collectionLink('/archive', 'Archive', '▤', archiveCount, false, isMobile)}
 		</div>
 
 		<!-- Level 1 + Level 2: Active Runs -->
@@ -452,6 +475,7 @@
 			>
 				<span class="font-mono text-sm" aria-hidden="true">▦</span>
 			</a>
+			{@render collectionLink('/intake', 'Intake', '⇥', intakeCount, true)}
 			<a
 				href="/runs"
 				aria-label={`All Runs (${missionStore.snapshot.runs.length})`}
@@ -479,6 +503,7 @@
 					</span>
 				{/if}
 			</a>
+			{@render collectionLink('/archive', 'Archive', '▤', archiveCount, true)}
 			<button
 				type="button"
 				onclick={() => (activeRunsDialogOpen = true)}
