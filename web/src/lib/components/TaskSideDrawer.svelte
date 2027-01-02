@@ -17,7 +17,7 @@
 	import { isLiveAttemptStatus, isRunWaitingWithoutPrSensor } from '$lib/dag';
 	import { formatFullBriefMarkdown, isStageAuditCommentBody } from '$lib/decisions';
 	import { reconcileCommentDraftAfterSave } from '$lib/requirement-edit';
-	import { canAcceptExternalMergeIntervention, canPromoteRunToStacked } from '$lib/prs';
+	import { findExternalMergeInterventionTarget, canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { getWorkKindMeta } from '$lib/workflow-dag';
 	import CopyPill from './CopyPill.svelte';
@@ -454,14 +454,16 @@
 		}
 	}
 
-	async function triggerIntervention(action: InterveneAction) {
+	const mergeTarget = $derived(run && findExternalMergeInterventionTarget(missionStore.snapshot, run.id));
+
+	async function triggerIntervention(action: InterveneAction, changeId?: string) {
 		if (!run || intervening) return;
 		const submittedRunId = run.id;
 		const submittedNote = interveneNote;
 		intervening = action;
 		interveneError = null;
 		try {
-			const res = await missionStore.interveneRun(submittedRunId, action, submittedNote);
+			const res = await missionStore.interveneRun(submittedRunId, action, submittedNote, changeId);
 			if (run?.id !== submittedRunId) return;
 			if (!res.ok) {
 				interveneError = res.error ?? 'Intervention action failed.';
@@ -939,12 +941,12 @@
 						></textarea>
 					</label>
 					<div class="flex flex-wrap gap-1.5">
-						{#if canAcceptExternalMergeIntervention(missionStore.snapshot, run.id)}
-							<p class="w-full">Only accept if you’ve reviewed the changes at the new PR head.</p>
+						{#if mergeTarget}
+							<p class="w-full">Review <strong>{mergeTarget.repo_slug} #{mergeTarget.pr_number}</strong> at <code>{mergeTarget.remote_head_sha?.slice(0, 8)}</code> before accepting.</p>
 							<button
 								type="button"
 								disabled={!missionStore.canMutate || intervening !== null}
-								onclick={() => void triggerIntervention('accept_external_merge')}
+								onclick={() => void triggerIntervention('accept_external_merge', mergeTarget.change_id)}
 								class="rounded bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
 							>
 								{intervening === 'accept_external_merge' ? 'Accepting…' : 'Accept External Merge & Continue'}
