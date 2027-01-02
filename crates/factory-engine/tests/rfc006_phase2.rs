@@ -214,6 +214,7 @@ fn rfc006_phase2_validates_credential_free_git_urls_without_secret_disclosure_an
         pr_plugin_id: None,
         created_at_ms: 1,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     };
     let repo = Repository {
@@ -366,6 +367,7 @@ async fn rfc006_phase2_production_bare_mirror_clone_refresh_and_origin_mismatch_
         pr_plugin_id: None,
         created_at_ms: 1,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     };
     let repo = Repository {
@@ -546,6 +548,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             pr_plugin_id: None,
             created_at_ms: 100,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: Default::default(),
         },
         &[Repository {
@@ -1101,6 +1104,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
             pr_plugin_id: None,
             created_at_ms: 705,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: Default::default(),
         },
         &[Repository {
@@ -1508,6 +1512,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             },
             &[Repository {

@@ -7,10 +7,9 @@ export type SyncTrackerRequest = {
  */
 project_id: string, 
 /**
- * Configured tracker plugin ID (e.g., `github`, `linear`; defaults to `github` only when
- * explicitly chosen by the caller — core remains strictly vendor-neutral!).
+ * Omit to use the project's saved tracker link.
  */
-plugin_id: string, 
+plugin_id?: string, 
 /**
  * Plugin-specific opaque filter/config JSON (e.g., `repo`, `labels`, `milestone`, `assignee`, `state`).
  */

@@ -242,6 +242,8 @@ pub struct Project {
     #[serde(default)]
     pub memory_templates: Vec<String>,
     #[serde(default)]
+    pub tracker_link: Option<crate::ProjectTrackerLink>,
+    #[serde(default)]
     pub trust_project_pi: bool,
     #[serde(default)]
     pub trust_project_workflows: bool,

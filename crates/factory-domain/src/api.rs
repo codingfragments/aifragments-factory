@@ -756,14 +756,32 @@ pub struct DeletePersonaResponse {
 
 // ---- RFC-006 Phase 4/5 Vendor-Neutral External Tracker Sync Contracts ----
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct PreviewProjectTrackerRequest {
+    pub tracker_link: Option<crate::ProjectTrackerLink>,
+    pub reset_cursor: bool,
+}
+
+impl Default for PreviewProjectTrackerRequest {
+    fn default() -> Self {
+        Self {
+            tracker_link: None,
+            reset_cursor: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SyncTrackerRequest {
     /// Target Project ID or slug.
     pub project_id: String,
-    /// Configured tracker plugin ID (e.g., `github`, `linear`; defaults to `github` only when
-    /// explicitly chosen by the caller — core remains strictly vendor-neutral!).
-    pub plugin_id: String,
+    /// Omit to use the project's saved tracker link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plugin_id: Option<String>,
     /// Plugin-specific opaque filter/config JSON (e.g., `repo`, `labels`, `milestone`, `assignee`, `state`).
     #[serde(default)]
     pub config: serde_json::Value,
@@ -1104,6 +1122,14 @@ pub struct UpdateProjectRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub memory_templates: Option<Vec<String>>,
+    /// Omit to preserve the current link; null clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[ts(optional)]
+    pub tracker_link: Option<Option<crate::ProjectTrackerLink>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub trust_project_pi: Option<bool>,

@@ -369,6 +369,7 @@ fn seed_stacked_fixture(
             pr_plugin_id: None,
             created_at_ms: now,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: BTreeMap::new(),
         })
         .unwrap();

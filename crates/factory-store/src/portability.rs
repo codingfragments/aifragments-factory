@@ -92,6 +92,20 @@ fn redact_path_or_flag_value(raw: &str) -> Option<String> {
     None
 }
 
+fn redact_tracker_paths(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            if let Some(redacted) = redact_path_or_flag_value(s) {
+                *s = redacted;
+            }
+        }
+        Value::Object(map) => map.values_mut().for_each(redact_tracker_paths),
+        Value::Array(items) => items.iter_mut().for_each(redact_tracker_paths),
+        _ => {}
+    }
+}
+
 fn redact_workspace(
     ws: &RequirementWorkspace,
     scope_tag: &str,
@@ -558,9 +572,19 @@ impl FactoryStore {
                 .collect();
         }
 
+        for project in &data.projects {
+            if let Some(link) = &project.tracker_link {
+                validate_project_tracker_link(link).map_err(StoreError::CorruptRecord)?;
+            }
+        }
+
         // Comprehensive `--redact-paths` redaction (RFC-006 §4.3, P1 #12).
         if opts.redact_paths {
             for p in &mut data.projects {
+                if let Some(link) = &mut p.tracker_link {
+                    redact_tracker_paths(&mut link.config);
+                    validate_project_tracker_link(link).map_err(StoreError::CorruptRecord)?;
+                }
                 if looks_like_local_machine_path(&p.memory_root) {
                     p.memory_root = String::new();
                 }
@@ -622,6 +646,9 @@ impl FactoryStore {
         let mut seen_proj_ids = BTreeSet::new();
         let mut seen_proj_slugs = BTreeSet::new();
         for p in &bundle.data.projects {
+            if let Some(link) = &p.tracker_link {
+                validate_project_tracker_link(link).map_err(StoreError::CorruptRecord)?;
+            }
             if !seen_proj_ids.insert(p.id.as_str()) {
                 return Err(StoreError::CorruptRecord(format!(
                     "export bundle contains duplicate project id `{}`",

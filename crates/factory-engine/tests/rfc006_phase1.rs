@@ -215,6 +215,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             },
             &[

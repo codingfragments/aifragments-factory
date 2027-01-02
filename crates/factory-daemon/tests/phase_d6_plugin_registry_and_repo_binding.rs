@@ -553,6 +553,7 @@ enabled: true
         default_harness_id: None,
         pr_plugin_id: None,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: BTreeMap::new(),
         created_at_ms: now,
     };
@@ -1197,6 +1198,7 @@ env:
                 default_harness_id: None,
                 pr_plugin_id: None,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -1802,6 +1804,7 @@ async fn phase_d6_plugin_profile_crud_keep_existing_secrets_tracker_health_and_d
                 default_harness_id: None,
                 pr_plugin_id: Some("gh-ui-1".into()),
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })

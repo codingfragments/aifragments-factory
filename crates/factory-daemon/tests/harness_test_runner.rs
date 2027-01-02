@@ -614,6 +614,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             })
             .unwrap();
@@ -649,6 +650,7 @@ async fn harness_test_enforces_persisted_project_trust_policy() {
                 pr_plugin_id: None,
                 created_at_ms: 2,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             })
             .unwrap();

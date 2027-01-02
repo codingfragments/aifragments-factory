@@ -437,6 +437,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         pr_plugin_id: None,
         created_at_ms: BASE_TS,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     })?;
 
@@ -454,6 +455,7 @@ fn seed_projects_and_repos(store: &FactoryStore) -> StoreResult<()> {
         pr_plugin_id: None,
         created_at_ms: BASE_TS + 1_000,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     })?;
 

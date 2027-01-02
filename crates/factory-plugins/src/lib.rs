@@ -14,8 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use factory_domain::{
     ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrMergeableState,
-    PrReviewStatus, RemoteRepoCandidate, RequirementPriority, classify_plugin_env_value,
-    is_sensitive_env_key, validate_credential_free_git_url,
+    PrReviewStatus, RemoteRepoCandidate, RequirementPriority, TrackerDiscoverRequest,
+    TrackerDiscoverResponse, classify_plugin_env_value, is_sensitive_env_key,
+    is_tracker_secret_key, validate_credential_free_git_url, validate_tracker_config,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -839,11 +840,82 @@ pub struct TrackerCommentPrLinkResponse {
     pub comment_url: Option<String>,
 }
 
+fn unsupported_discovery() -> TrackerDiscoverResponse {
+    TrackerDiscoverResponse {
+        supported: false,
+        fields: vec![],
+        message: Some("This tracker does not support discovery. Use raw JSON filters.".into()),
+    }
+}
+
+fn sanitize_discovery(mut response: TrackerDiscoverResponse) -> TrackerDiscoverResponse {
+    fn text(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+    fn safe_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !matches!(key, "__proto__" | "prototype" | "constructor")
+            && !is_tracker_secret_key(key)
+    }
+    response.message = response.message.as_deref().map(text);
+    if !response.supported {
+        response.fields.clear();
+        return response;
+    }
+    response.fields.truncate(32);
+    let mut keys = std::collections::BTreeSet::new();
+    response.fields.retain_mut(|field| {
+        field.label = text(&field.label);
+        if field.label.is_empty()
+            || !safe_key(&field.key)
+            || field.depends_on.len() > 32
+            || field
+                .depends_on
+                .iter()
+                .any(|key| !safe_key(key) || key == &field.key)
+            || !keys.insert(field.key.clone())
+        {
+            return false;
+        }
+        field.placeholder = field.placeholder.as_deref().map(text);
+        field.options.truncate(500);
+        let mut values = std::collections::BTreeSet::new();
+        field.options.retain_mut(|option| {
+            // Never silently rewrite a filter value into a different upstream identifier.
+            option.label = text(&option.label);
+            option.description = option.description.as_deref().map(text);
+            !option.label.is_empty()
+                && !option.value.trim().is_empty()
+                && option.value.len() <= 1024
+                && !option.value.chars().any(char::is_control)
+                && values.insert(option.value.clone())
+        });
+        true
+    });
+    response
+}
+
 /// Vendor-neutral external issue tracker plugin contract (RFC-006 §2.5 & §6).
 /// Implemented out-of-process over JSON-RPC 2.0 stdio by tracker plugins (e.g. GitHub Issues, Linear).
 #[async_trait]
 pub trait TrackerPlugin: Send + Sync {
     fn plugin_id(&self) -> &str;
+
+    async fn discover(
+        &self,
+        _req: &TrackerDiscoverRequest,
+    ) -> PluginResult<TrackerDiscoverResponse> {
+        Ok(unsupported_discovery())
+    }
 
     async fn poll_issues(
         &self,
@@ -909,6 +981,21 @@ impl JsonRpcStdioTrackerPlugin {
 impl TrackerPlugin for JsonRpcStdioTrackerPlugin {
     fn plugin_id(&self) -> &str {
         self.inner.plugin_id()
+    }
+
+    async fn discover(
+        &self,
+        req: &TrackerDiscoverRequest,
+    ) -> PluginResult<TrackerDiscoverResponse> {
+        validate_tracker_config(&req.config).map_err(|reason| PluginError::Protocol {
+            plugin_id: self.plugin_id().to_owned(),
+            reason,
+        })?;
+        match self.inner.call("tracker.discover", req).await {
+            Ok(response) => Ok(sanitize_discovery(response)),
+            Err(PluginError::RpcError { code: -32601, .. }) => Ok(unsupported_discovery()),
+            Err(err) => Err(err),
+        }
     }
 
     async fn poll_issues(
@@ -1284,7 +1371,13 @@ esac
         let script = format!(
             r#"import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
 const req = JSON.parse(readFileSync(0, 'utf8').trim());
-if (req.method === 'tracker.poll_issues') {{
+if (req.method === 'tracker.discover' && req.params.config.scope) {{
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result: {{ supported: true, fields: [
+    {{key:'api_key', label:'Unsafe', kind:'text'}},
+    {{key:'states', label:' Sta\ntes ', kind:'multi_select', depends_on:['scope'],
+      options:Array.from({{length:510}}, (_,i) => ({{value:String(i), label:req.params.config.scope}}))}}
+  ]}} }}));
+}} else if (req.method === 'tracker.poll_issues') {{
   if (req.params?.config?.emit_missing_issues) {{
     process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: req.id, result: {{ next_cursor_json: '{{"seq":9}}' }} }}) + '\n');
     process.exit(0);
@@ -1336,6 +1429,30 @@ if (req.method === 'tracker.poll_issues') {{
             "node",
             vec![mock_plugin.to_string_lossy().into_owned()],
         );
+
+        let discover = |config| TrackerDiscoverRequest { config };
+        let legacy = tracker
+            .discover(&discover(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(!legacy.supported && legacy.fields.is_empty());
+        assert!(
+            tracker
+                .discover(&discover(serde_json::json!({"secret":"x"})))
+                .await
+                .is_err()
+        );
+        let schema = tracker
+            .discover(&discover(serde_json::json!({"scope":"PROJ"})))
+            .await
+            .unwrap();
+        assert!(schema.supported);
+        assert_eq!(schema.fields.len(), 1);
+        let field = &schema.fields[0];
+        assert_eq!(field.label, "States");
+        assert_eq!(field.depends_on, ["scope"]);
+        assert_eq!(field.options.len(), 500);
+        assert_eq!(field.options[0].label, "PROJ");
 
         let poll = tracker
             .poll_issues(&TrackerPollIssuesRequest {
