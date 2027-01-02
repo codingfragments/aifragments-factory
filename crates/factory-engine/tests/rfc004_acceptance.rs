@@ -25,6 +25,7 @@ use factory_transport::LocalTransport;
 use uuid::Uuid;
 
 struct MockPrPlugin {
+    sdk_poll: Option<PrPollResponse>,
     retarget_calls: Mutex<Vec<(u32, String)>>,
     fail_retarget_once: std::sync::atomic::AtomicBool,
 }
@@ -32,6 +33,7 @@ struct MockPrPlugin {
 impl MockPrPlugin {
     fn new() -> Self {
         Self {
+            sdk_poll: None,
             retarget_calls: Mutex::new(Vec::new()),
             fail_retarget_once: std::sync::atomic::AtomicBool::new(false),
         }
@@ -44,7 +46,12 @@ impl PrSensorPlugin for MockPrPlugin {
         "mock-pr-sensor"
     }
 
-    async fn poll_pr(&self, _req: &PrPollRequest) -> PluginResult<PrPollResponse> {
+    async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
+        if req.pr_number == 201
+            && let Some(resp) = &self.sdk_poll
+        {
+            return Ok(resp.clone());
+        }
         Ok(PrPollResponse {
             events: vec![],
             next_cursor_json: "{}".into(),
@@ -426,9 +433,7 @@ stages:
     assert!(parse_and_validate_workflow_v2(&bad_outer_edit).is_err());
 }
 
-#[test]
-fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_replan() {
-    let tmp = mk_tmp("acc346");
+fn seed_multi_repo_wait(tmp: &Path) -> (Mutex<FactoryStore>, Change, Change) {
     let db_path = tmp.join("factory.db");
 
     // Seed real file-backed SQLite so we test real reopen persistence!
@@ -651,6 +656,245 @@ changes:
         .unwrap();
     }
 
+    (store, ch1, ch2)
+}
+
+#[tokio::test]
+async fn external_update_branch_rejects_non_default_code_commits() {
+    for integration in ["--no-ff", "--squash"] {
+        let tmp = mk_tmp("update-branch");
+        let (seed, _, change) = seed_multi_repo_wait(&tmp);
+        drop(seed);
+        let origin = tmp.join("origin");
+        fs::create_dir_all(&origin).unwrap();
+        let git = |args: &[&str]| run_git(&origin, args);
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.org"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let commit = |name: &str| {
+            fs::write(origin.join(name), name).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-m", name]);
+        };
+        commit("initial");
+        git(&["checkout", "-b", "old-feature"]);
+        commit("old-review");
+        let diverged = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-b", "feature", "main"]);
+        commit("reviewed");
+        let original = git(&["rev-parse", "HEAD"]);
+        commit("additional");
+        let reviewed = git(&["rev-parse", "HEAD"]);
+        run_git(&tmp, &["clone", "origin", "repos/sdk"]);
+        for name in ["update1", "update2"] {
+            git(&["checkout", "main"]);
+            commit(name);
+            git(&["checkout", "feature"]);
+            git(&["merge", "--no-edit", "main"]);
+        }
+        let integrate = || {
+            let live = git(&["rev-parse", "feature"]);
+            git(&["checkout", "main"]);
+            git(&["merge", integration, "--no-edit", "feature"]);
+            if integration == "--squash" {
+                git(&["commit", "-m", "squash"]);
+            }
+            (live, git(&["rev-parse", "HEAD"]))
+        };
+        let clean = integrate();
+        commit("later");
+        let queued = git(&["rev-parse", "feature^1"]);
+        // Protocol v0 refuses raw wants for unadvertised objects. On squash the
+        // first poll must fetch feature to recover its no-longer-advertised tip.
+        git(&["checkout", "feature"]);
+        commit("later-feature");
+        git(&["branch", "-m", "feat/ch-02-sdk"]);
+        let sdk = tmp.join("repos/sdk");
+        run_git(&sdk, &["config", "protocol.version", "0"]);
+        for case in [
+            "clean", "active", "single", "replay", "queue", "extra", "diverged", "missing",
+            "invalid",
+        ] {
+            let expected = match case {
+                "extra" => original.clone(), // additional commit wasn't reviewed
+                "diverged" => diverged.clone(),
+                "missing" => "a".repeat(40),
+                "invalid" => "HEAD".into(),
+                _ => reviewed.clone(),
+            };
+            let (live, merged) = &clean;
+            let live = if case == "queue" { &queued } else { live };
+            let db = tmp.join(format!("{case}.db"));
+            fs::copy(tmp.join("factory.db"), &db).unwrap();
+            let store = Mutex::new(FactoryStore::open(&db).unwrap());
+            let mut change = change.clone();
+            {
+                let s = store.lock().unwrap();
+                for gate in s.list_gates(true).unwrap() {
+                    s.cancel_gate(&gate.id, 123).unwrap();
+                }
+                change.workspace = RequirementWorkspace::new(
+                    tmp.to_str().unwrap(),
+                    change
+                        .workspace
+                        .repos
+                        .into_iter()
+                        .map(|mut r| {
+                            r.path = tmp.join("repos").join(&r.slug).display().to_string();
+                            r
+                        })
+                        .collect(),
+                )
+                .unwrap();
+                s.upsert_change(&change).unwrap();
+                let mut pr = s.get_change_repo_pr("pr-ch2-sdk").unwrap().unwrap();
+                pr.expected_head_sha = Some(expected.clone());
+                pr.remote_head_sha = Some(expected.clone());
+                s.upsert_change_repo_pr(&pr).unwrap();
+                if case == "single" {
+                    let mut wait = s
+                        .list_external_waits(Some(&change.run_id), true)
+                        .unwrap()
+                        .into_iter()
+                        .find(|w| w.id == "wait-ch2-1")
+                        .unwrap();
+                    wait.status = ExternalWaitStatus::Cancelled;
+                    s.upsert_external_wait(&wait).unwrap();
+                }
+            }
+            let mut poll = PrPollResponse {
+                events: vec![ExternalEvent::PrMerged {
+                    change_id: change.id.clone(),
+                    repo_id: "repo-atlas-sdk".into(),
+                    pr_number: 201,
+                    external_event_id: "merge".into(),
+                    merged_into_branch: "main".into(),
+                    merge_commit_sha: merged.clone(),
+                    merged_by: None,
+                    ts_ms: 130,
+                }],
+                live_state: Some(ChangePrState::Merged),
+                live_head_sha: Some(live.clone()),
+                live_base_branch: Some("main".into()),
+                approved_and_green_for_head_and_base: true,
+                next_cursor_json: "{}".into(),
+                pr_title: None,
+                checks_summary: None,
+                checks_green: Some(true),
+                review_status: Some(PrReviewStatus::Approved),
+            };
+            let engine = |response| {
+                FactoryEngine::new(
+                    Arc::new(LocalTransport::local()),
+                    Arc::new(factory_mux::RexAdapter::local()),
+                    Arc::new(factory_harness::PiHarnessAdapter::new()),
+                    tmp.clone(),
+                    None,
+                )
+                .with_pr_plugin(Arc::new(MockPrPlugin {
+                    sdk_poll: Some(response),
+                    ..MockPrPlugin::new()
+                }))
+            };
+            if case == "replay" {
+                let event = poll.events.pop().unwrap();
+                store
+                    .lock()
+                    .unwrap()
+                    .record_external_event_if_new(&ExternalEventLedgerEntry {
+                        id: "deferred".into(),
+                        provider: "mock-pr-sensor".into(),
+                        repo_id: event.repo_id().into(),
+                        pr_number: event.pr_number(),
+                        external_event_id: event.external_event_id().into(),
+                        event_type: event.transition_key().into(),
+                        head_sha: None,
+                        payload_json: serde_json::to_string(&event).unwrap(),
+                        observed_at_ms: 125,
+                        consumed_by_wait_id: None,
+                    })
+                    .unwrap();
+            }
+            let merged_engine = engine(poll.clone());
+            if case == "single" {
+                let (pr, _) = merged_engine
+                    .poll_single_pr_now(&store, "pr-ch2-sdk", 130)
+                    .await
+                    .unwrap();
+                assert_eq!(pr.expected_head_sha.as_ref(), Some(live));
+            } else if case == "active" {
+                let open = engine(PrPollResponse {
+                    live_state: Some(ChangePrState::Open),
+                    events: vec![],
+                    ..poll
+                });
+                let err = open
+                    .active_merge_pr(&store, "pr-ch2-sdk", &expected, None, 125)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("remote head SHA drifted"), "{err}");
+                merged_engine
+                    .active_merge_pr(&store, "pr-ch2-sdk", &expected, None, 130)
+                    .await
+                    .unwrap();
+            } else {
+                let outcome = sensor::poll_and_evaluate_external_wait_with_registry(
+                    &store,
+                    &LocalTransport::local(),
+                    &merged_engine.pr_plugin_registry_snapshot(),
+                    &change.run_id,
+                    "wait-ch2-1",
+                    None,
+                    &NodeId::local(),
+                    130,
+                )
+                .await
+                .unwrap();
+                if matches!(case, "clean" | "queue" | "replay") {
+                    assert!(
+                        matches!(
+                            outcome,
+                            SensorEvaluationOutcome::StillWaiting {
+                                merged_repo_count: 1,
+                                ..
+                            }
+                        ),
+                        "{integration} {case}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            SensorEvaluationOutcome::EscalatedIntervention { .. }
+                        ),
+                        "{case}: {outcome:?}"
+                    );
+                }
+            }
+            let pr = store
+                .lock()
+                .unwrap()
+                .get_change_repo_pr("pr-ch2-sdk")
+                .unwrap()
+                .unwrap();
+            let accepted = matches!(case, "active" | "clean" | "queue" | "single" | "replay");
+            assert_eq!(pr.state == ChangePrState::Merged, accepted);
+            assert_eq!(
+                pr.expected_head_sha,
+                Some(if accepted { live.clone() } else { expected })
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
+#[test]
+fn acceptance_check_3_4_and_6_dedup_named_transition_multirepo_aggregation_and_replan() {
+    let tmp = mk_tmp("acc346");
+    let db_path = tmp.join("factory.db");
+    let (store, ch1, ch2) = seed_multi_repo_wait(&tmp);
+    let run_id = "run-atlas-checkout";
     // --- Acceptance Check #4 (Part A): Merging 1 of 2 required PRs keeps Change waiting! ---
     let partial_merge = vec![(
         "pr-ch2-sdk".to_string(),
