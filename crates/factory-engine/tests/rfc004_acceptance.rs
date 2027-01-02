@@ -787,6 +787,7 @@ async fn external_update_branch_rejects_non_default_code_commits() {
                 checks_summary: None,
                 checks_green: Some(true),
                 review_status: Some(PrReviewStatus::Approved),
+                mergeable_state: None,
             };
             let engine = |response| {
                 FactoryEngine::new(
