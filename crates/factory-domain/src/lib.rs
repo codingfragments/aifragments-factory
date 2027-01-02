@@ -674,6 +674,7 @@ mod tests {
         UnarchiveRequirementResponse::export_all_to(&out_dir)
             .expect("export UnarchiveRequirementResponse");
         DeleteProjectResponse::export_all_to(&out_dir).expect("export DeleteProjectResponse");
+        DeleteRunResponse::export_all_to(&out_dir).expect("export DeleteRunResponse");
         StageSendInputRequest::export_all_to(&out_dir).expect("export StageSendInputRequest");
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
         RepoApprovalPolicy::export_all_to(&out_dir).expect("export RepoApprovalPolicy");
@@ -767,6 +768,7 @@ mod tests {
             "DeleteHarnessProfileResponse",
             "DeletePluginProfileResponse",
             "DeleteProjectResponse",
+            "DeleteRunResponse",
             "CreateProjectRequest",
             "BranchStrategy",
             "Change",

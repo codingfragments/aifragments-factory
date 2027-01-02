@@ -300,6 +300,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: project_id.clone(),
                 slug: "d1-story".into(),
@@ -321,6 +322,7 @@ async fn phase_d1_v2_ingests_memory_proposals_runs_checks_injects_steering_and_c
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "d1-test-v2".into(),
@@ -647,6 +649,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: project_id.clone(),
                 slug: "h-story".into(),
@@ -668,6 +671,7 @@ async fn phase_d1_memory_reader_enforces_digest_size_containment_and_rolls_back_
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "d1-test-v2".into(),
@@ -1118,6 +1122,7 @@ stages:
                 .unwrap();
             store
                 .upsert_requirement(&Requirement {
+                    ephemeral: false,
                     id: req_id.clone(),
                     project_id: project_id.clone(),
                     slug: "arch-story".into(),
@@ -1139,6 +1144,7 @@ stages:
                 .unwrap();
             store
                 .upsert_run(&Run {
+                    ephemeral: false,
                     id: run_id.clone(),
                     requirement_id: req_id.clone(),
                     workflow_id: "d1-arch-v2".into(),
@@ -1321,6 +1327,7 @@ fn phase_d1_change_transitions_sync_runs_current_stage_and_increment_review_cycl
         .unwrap();
     store
         .upsert_requirement(&Requirement {
+            ephemeral: false,
             id: req_id.clone(),
             project_id: project_id.clone(),
             slug: "c-story".into(),
@@ -1342,6 +1349,7 @@ fn phase_d1_change_transitions_sync_runs_current_stage_and_increment_review_cycl
         .unwrap();
     store
         .upsert_run(&Run {
+            ephemeral: false,
             id: run_id.clone(),
             requirement_id: req_id.clone(),
             workflow_id: "feature-sdlc-v2".into(),

@@ -861,6 +861,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
         )
         .unwrap();
         let req_g = Requirement {
+            ephemeral: false,
             id: "req-deleted-ng".into(),
             project_id: project_id.clone(),
             slug: "req-deleted-ng".into(),
@@ -880,6 +881,7 @@ async fn phase_c_node_groups_fallback_rules_and_memory_injected_skills() {
             preferred_workflow_params: Default::default(),
         };
         let run_g = Run {
+            ephemeral: false,
             id: "run-deleted-ng".into(),
             requirement_id: "req-deleted-ng".into(),
             workflow_id: "bugfix-fast-v2".into(),

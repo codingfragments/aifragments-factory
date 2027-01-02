@@ -329,6 +329,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         pr_plugin_id: None,
     };
     let req = Requirement {
+        ephemeral: false,
         id: "req-1".into(),
         project_id: project.id.clone(),
         slug: "ship-pr-registry".into(),
@@ -376,6 +377,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
     .unwrap();
 
     let run = Run {
+        ephemeral: false,
         id: "run-1".into(),
         requirement_id: req.id.clone(),
         workflow_id: "test-track2a-v2".into(),

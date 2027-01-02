@@ -853,6 +853,9 @@ pub struct Requirement {
     pub external_metadata_json: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
+    // Synthetic requirement removed with its last ephemeral run.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// Operator-authored note attached to a Run (feedback `fb-37dc8f1d`).

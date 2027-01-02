@@ -973,6 +973,7 @@ mod tests {
         let client = DemoTuiClient::new().unwrap();
         let mut snap = client.fetch_state().await.unwrap();
         snap.requirements.push(Requirement {
+            ephemeral: false,
             id: "req-q-proj1".into(),
             project_id: "proj-atlas".into(),
             slug: "q-proj1".into(),
@@ -992,6 +993,7 @@ mod tests {
             preferred_workflow_params: Default::default(),
         });
         snap.requirements.push(Requirement {
+            ephemeral: false,
             id: "req-q-proj2".into(),
             project_id: "proj-factory".into(),
             slug: "q-proj2".into(),
@@ -1036,6 +1038,7 @@ mod tests {
         let mut overflow_snap = client.fetch_state().await.unwrap();
         for i in 1..=12 {
             overflow_snap.requirements.push(Requirement {
+                ephemeral: false,
                 id: format!("req-ov-{i}"),
                 project_id: "proj-atlas".into(),
                 slug: format!("ov-{i}"),

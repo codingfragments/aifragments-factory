@@ -2308,6 +2308,7 @@ mod tests {
         ] {
             store
                 .upsert_requirement(&Requirement {
+                    ephemeral: false,
                     id: req_id.into(),
                     project_id: "proj-1".into(),
                     slug: req_id.into(),
@@ -2329,6 +2330,7 @@ mod tests {
                 .unwrap();
             store
                 .upsert_run(&Run {
+                    ephemeral: false,
                     id: run_id.into(),
                     requirement_id: req_id.into(),
                     workflow_id: "default-sdlc-v1".into(),

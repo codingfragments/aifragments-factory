@@ -9,6 +9,9 @@ pub enum StoreError {
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("ephemeral tasks cannot be archived; delete the finished run instead")]
+    EphemeralArchive,
+
     #[error("invalid workspace: {0}")]
     WorkspaceInvalid(#[from] WorkspaceError),
 

@@ -933,6 +933,7 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
             .find(|r| r.id == started.run_id)
             .unwrap();
         let sibling = Run {
+            ephemeral: false,
             id: sibling_run_id.clone(),
             status: RunStatus::Running,
             ..run.clone()
@@ -1281,11 +1282,13 @@ async fn finished_run_kills_enclosing_rex_session_with_takeover_shared_session_a
             .find(|a| a.id == started2.attempt_id)
             .unwrap();
         let zero_run = Run {
+            ephemeral: false,
             id: zero_handle_run_id.clone(),
             status: RunStatus::Cancelled,
             ..base_run.clone()
         };
         let mut ambig_sib = Run {
+            ephemeral: false,
             id: ambig_sib_run_id.clone(),
             status: RunStatus::Running,
             ..base_run

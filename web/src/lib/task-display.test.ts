@@ -8,6 +8,7 @@ import {
 
 function makeRun(overrides: Partial<Run> = {}): Run {
 	return {
+		ephemeral: false,
 		id: 'run-1',
 		requirement_id: 'req-1',
 		workflow_id: 'feature-sdlc-v2',

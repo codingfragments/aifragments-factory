@@ -688,6 +688,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
     {
         let store = state.store.lock().unwrap();
         let req_ghost = Requirement {
+            ephemeral: false,
             id: "req-ghost".into(),
             project_id: project_id.clone(),
             slug: "req-ghost".into(),
@@ -718,6 +719,7 @@ async fn phase_a_global_default_config_writethrough_precedence_and_delete_protec
         )
         .unwrap();
         let run_ghost = Run {
+            ephemeral: false,
             id: "run-ghost".into(),
             requirement_id: "req-ghost".into(),
             workflow_id: "bugfix-fast-v2".into(),

@@ -801,6 +801,7 @@ enabled: true
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: "req-leak".into(),
                 project_id: "proj-auto".into(),
                 slug: "leak-story".into(),
@@ -822,6 +823,7 @@ enabled: true
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: "run-leak".into(),
                 requirement_id: "req-leak".into(),
                 workflow_id: "feature-sdlc-v2".into(),
@@ -1233,6 +1235,7 @@ env:
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: "req-multi".into(),
                 project_id: "proj-multi".into(),
                 slug: "multi-req".into(),
@@ -1254,6 +1257,7 @@ env:
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: "run-multi".into(),
                 requirement_id: "req-multi".into(),
                 workflow_id: "feature-sdlc-v2".into(),

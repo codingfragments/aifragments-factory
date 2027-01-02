@@ -577,6 +577,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     )
     .unwrap();
     src.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: "req-1".into(),
         project_id: "proj-atlas".into(),
         slug: "req-1".into(),
@@ -597,6 +598,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     })
     .unwrap();
     src.upsert_run(&Run {
+        ephemeral: false,
         id: "run-1".into(),
         requirement_id: "req-1".into(),
         workflow_id: "feature-sdlc-v2".into(),
@@ -1118,6 +1120,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     )
     .unwrap();
     dest.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: "req-beta-owned".into(),
         project_id: "proj-beta".into(),
         slug: "beta-req".into(),
@@ -1138,6 +1141,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     })
     .unwrap();
     dest.upsert_run(&Run {
+        ephemeral: false,
         id: "run-beta-owned".into(),
         requirement_id: "req-beta-owned".into(),
         workflow_id: "feature-sdlc-v2".into(),
@@ -1179,6 +1183,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     });
     let mut foreign_req_bundle = cfg_only_bundle.clone();
     foreign_req_bundle.data.requirements.push(Requirement {
+        ephemeral: false,
         id: "req-beta-owned".into(),
         project_id: "proj-atlas".into(),
         slug: "hijacked-req".into(),
@@ -1199,6 +1204,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     });
     let mut foreign_run_bundle = cfg_only_bundle.clone();
     foreign_run_bundle.data.runs.push(Run {
+        ephemeral: false,
         id: "run-sneaky-beta".into(),
         requirement_id: "req-beta-owned".into(),
         workflow_id: "feature-sdlc-v2".into(),
@@ -1232,6 +1238,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
         });
     let mut masked_run_id_bundle = cfg_only_bundle.clone();
     masked_run_id_bundle.data.runs.push(Run {
+        ephemeral: false,
         id: "run-beta-owned".into(),
         requirement_id: "req-1".into(), // Atlas requirement ID trying to mask Beta's existing `run-beta-owned`!
         workflow_id: "feature-sdlc-v2".into(),
@@ -1289,6 +1296,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     // P1 (Pass 5): Unknown requirement on colliding Run in `Merge` mode -> rejected with TransitionConflict!
     let mut unknown_req_run_bundle = cfg_only_bundle.clone();
     unknown_req_run_bundle.data.runs.push(Run {
+        ephemeral: false,
         id: "run-beta-owned".into(),
         requirement_id: "req-does-not-exist".into(),
         workflow_id: "feature-sdlc-v2".into(),
@@ -1349,6 +1357,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
 
     // P1 (Pass 7): Requirement split ID/slug conflict (`req-1` with slug of sibling `req-atlas-2`) -> TransitionConflict!
     dest.upsert_requirement(&Requirement {
+        ephemeral: false,
         id: "req-atlas-2".into(),
         project_id: "proj-atlas".into(),
         slug: "atlas-second".into(),
@@ -1370,6 +1379,7 @@ fn rfc006_phase2_portability_history_inertness_replace_project_skip_existing_sta
     .unwrap();
     let mut split_req_bundle = cfg_only_bundle.clone();
     split_req_bundle.data.requirements.push(Requirement {
+        ephemeral: false,
         id: "req-1".into(),
         project_id: "proj-atlas".into(),
         slug: "atlas-second".into(),

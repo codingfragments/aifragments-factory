@@ -262,6 +262,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
 
     // 1. Enqueue a pure `Queued` Requirement with empty `target_repo_ids` (0 runs, 0 worktrees).
     let req_cancel = Requirement {
+        ephemeral: false,
         id: "req-cancel-1".into(),
         project_id: "proj-1".into(),
         slug: "cancel-at-enqueue".into(),
@@ -367,6 +368,7 @@ async fn rfc006_phase1_lazy_outer_worktree_editable_enqueue_and_safe_cancel() {
     // 2. Enqueue a second Requirement, park at `enqueue`, edit `target_repo_ids` -> ONLY `api`
     //    and override `delivery.branch_strategy: stacked`, then transition `start` -> `discover`!
     let req_edit = Requirement {
+        ephemeral: false,
         id: "req-edit-2".into(),
         project_id: "proj-1".into(),
         slug: "edit-at-enqueue".into(),
@@ -499,6 +501,7 @@ stages:
 "#;
 
     let req_wait = Requirement {
+        ephemeral: false,
         id: "req-wait-3".into(),
         project_id: "proj-1".into(),
         slug: "wait-singleton-edit".into(),
@@ -671,6 +674,7 @@ stages:
     {
         let s = store.lock().unwrap();
         let cas_req = Requirement {
+            ephemeral: false,
             id: "req-cas-5".into(),
             project_id: "proj-1".into(),
             slug: "cas-check".into(),
@@ -691,6 +695,7 @@ stages:
         };
         s.upsert_requirement(&cas_req).unwrap();
         let cas_run = Run {
+            ephemeral: false,
             id: "run-cas-5".into(),
             requirement_id: "req-cas-5".into(),
             workflow_id: "enqueue-test-v2".into(),

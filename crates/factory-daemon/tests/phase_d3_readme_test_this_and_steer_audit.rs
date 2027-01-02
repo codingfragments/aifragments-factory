@@ -220,6 +220,7 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: proj_id.clone(),
                 slug: "d3-story".into(),
@@ -241,6 +242,7 @@ async fn phase_d3_readme_reader_test_this_scratch_worktree_and_steer_handback_au
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc-v2".into(),

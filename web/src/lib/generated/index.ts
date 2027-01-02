@@ -50,6 +50,7 @@ export type * from './DeleteNodeGroupResponse';
 export type * from './DeletePersonaResponse';
 export type * from './DeletePluginProfileResponse';
 export type * from './DeleteProjectResponse';
+export type * from './DeleteRunResponse';
 export type * from './DeliveryConfig';
 export type * from './DeliveryMode';
 export type * from './EffectiveNodePaths';

@@ -339,6 +339,7 @@ stages:
 
         // Run 1 with 3 Changes (ch-1 & ch-2 actively Running, ch-3 resuming from WaitingForExternal!)
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-1".into(),
             project_id: "proj-1".into(),
             slug: "req-1".into(),
@@ -359,6 +360,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-1".into(),
             requirement_id: "req-1".into(),
             workflow_id: "bmad-cap-test-v2".into(),
@@ -540,6 +542,7 @@ changes:
         s.upsert_node(&node).unwrap();
 
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-2".into(),
             project_id: "proj-1".into(),
             slug: "req-2".into(),
@@ -560,6 +563,7 @@ changes:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-2".into(),
             requirement_id: "req-2".into(),
             workflow_id: "bmad-cap-test-v2".into(),
@@ -1332,6 +1336,7 @@ stages:
         )
         .unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-fifo".into(),
             project_id: "proj-fifo".into(),
             slug: "req-fifo".into(),
@@ -1352,6 +1357,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-fifo".into(),
             requirement_id: "req-fifo".into(),
             workflow_id: "cap1-fifo-v2".into(),
@@ -1460,6 +1466,7 @@ stages:
         .unwrap();
         // Seed a manual M0 launch intent (`transition_reason = "manual_m0_launch"`)
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-manual".into(),
             project_id: "proj-fifo".into(),
             slug: "req-manual".into(),
@@ -1480,6 +1487,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-manual".into(),
             requirement_id: "req-manual".into(),
             workflow_id: "default-sdlc-v1".into(),
@@ -1744,6 +1752,7 @@ stages:
             ),
         ] {
             s.upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.into(),
                 project_id: "proj-fifo".into(),
                 slug: req_id.into(),
@@ -1764,6 +1773,7 @@ stages:
             })
             .unwrap();
             s.upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.into(),
                 requirement_id: req_id.into(),
                 workflow_id: "cap1-fifo-v2".into(),
@@ -2191,6 +2201,7 @@ stages:
             ),
         ] {
             s.upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.into(),
                 project_id: "proj-p5".into(),
                 slug: req_id.into(),
@@ -2211,6 +2222,7 @@ stages:
             })
             .unwrap();
             s.upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.into(),
                 requirement_id: req_id.into(),
                 workflow_id: wf_id.into(),
@@ -2421,6 +2433,7 @@ stages:
         {
             let s = store.lock().unwrap();
             s.upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: "proj-p5".into(),
                 slug: req_id.clone(),
@@ -2441,6 +2454,7 @@ stages:
             })
             .unwrap();
             s.upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id,
                 workflow_id: format!("{wf_id}-humwait"),
@@ -2788,6 +2802,7 @@ stages:
         )
         .unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-p6".into(),
             project_id: "proj-p6".into(),
             slug: "req-p6".into(),
@@ -2808,6 +2823,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-p6".into(),
             requirement_id: "req-p6".into(),
             workflow_id: "p6-fault-v2".into(),
@@ -3142,6 +3158,7 @@ stages:
             ("req-ex-2", "run-ex-2", "att-ex-2", 20i64),
         ] {
             s.upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.into(),
                 project_id: "proj-exit".into(),
                 slug: req_id.into(),
@@ -3162,6 +3179,7 @@ stages:
             })
             .unwrap();
             s.upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.into(),
                 requirement_id: req_id.into(),
                 workflow_id: "p6-fault-v2".into(),
@@ -3432,6 +3450,7 @@ stages:
         )
         .unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-drop".into(),
             project_id: "proj-drop".into(),
             slug: "req-drop".into(),
@@ -3452,6 +3471,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-drop".into(),
             requirement_id: "req-drop".into(),
             workflow_id: "p6-fault-v2".into(),
@@ -4060,6 +4080,7 @@ stages:
     {
         let s = store3.lock().unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-direct-blk".into(),
             project_id: "proj-drop".into(),
             slug: "req-direct-blk".into(),
@@ -4080,6 +4101,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-direct-blk".into(),
             requirement_id: "req-direct-blk".into(),
             workflow_id: "direct-block-v2".into(),
@@ -4234,6 +4256,7 @@ changes:
     {
         let s = store3.lock().unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-replan-blk".into(),
             project_id: "proj-drop".into(),
             slug: "req-replan-blk".into(),
@@ -4254,6 +4277,7 @@ changes:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-replan-blk".into(),
             requirement_id: "req-replan-blk".into(),
             workflow_id: "auto-replan-blk-v2".into(),
@@ -4481,6 +4505,7 @@ stages:
     {
         let s = store3.lock().unwrap();
         s.upsert_requirement(&Requirement {
+            ephemeral: false,
             id: "req-dup-scope".into(),
             project_id: "proj-drop".into(),
             slug: "req-dup-scope".into(),
@@ -4501,6 +4526,7 @@ stages:
         })
         .unwrap();
         s.upsert_run(&Run {
+            ephemeral: false,
             id: "run-dup-scope".into(),
             requirement_id: "req-dup-scope".into(),
             workflow_id: "dup-scope-v2".into(),

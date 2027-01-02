@@ -65,7 +65,9 @@ pub struct RunClosureOutcome {
     pub aborted_attempts: i64,
     /// True when the Run was transitioned to `cancelled` by this call.
     pub run_cancelled: bool,
-    /// True when this call archived a not-yet-archived Requirement (idempotent retries are `false`).
+    /// An ephemeral closure completes rather than archives the requirement.
+    pub ephemeral: bool,
+    /// True on the first closure only.
     pub first_closure: bool,
 }
 
@@ -240,6 +242,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 24,
         sql: include_str!("../migrations/0024_pr_mergeable_state.sql"),
+        requires_fk_rebuild: false,
+    },
+    MigrationSpec {
+        version: 25,
+        sql: include_str!("../migrations/0025_ephemeral_runs.sql"),
         requires_fk_rebuild: false,
     },
 ];
@@ -3408,9 +3415,9 @@ impl FactoryStore {
                 id, project_id, slug, title, description, target_repos_json, workflow_family,
                 status, source_plugin, external_id, external_key, external_url,
                 work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
-                preferred_harness_id, external_metadata_json, created_at_ms
+                preferred_harness_id, external_metadata_json, created_at_ms, ephemeral
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                project_id = excluded.project_id,
                slug = excluded.slug,
@@ -3429,6 +3436,7 @@ impl FactoryStore {
                preferred_workflow_id = excluded.preferred_workflow_id,
                preferred_workflow_params_json = excluded.preferred_workflow_params_json,
                preferred_harness_id = excluded.preferred_harness_id,
+               ephemeral = excluded.ephemeral,
                external_metadata_json = excluded.external_metadata_json",
             params![
                 req.id,
@@ -3451,6 +3459,7 @@ impl FactoryStore {
                 req.preferred_harness_id,
                 req.external_metadata_json,
                 req.created_at_ms,
+                req.ephemeral,
             ],
         )?;
         Ok(())
@@ -3481,6 +3490,7 @@ impl FactoryStore {
             _ => None,
         };
         Ok(Requirement {
+            ephemeral: row.get(20)?,
             id: row.get(0)?,
             project_id: row.get(1)?,
             slug: row.get(2)?,
@@ -3506,7 +3516,7 @@ impl FactoryStore {
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
                     work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
-                    preferred_harness_id, external_metadata_json, created_at_ms
+                    preferred_harness_id, external_metadata_json, created_at_ms, ephemeral
              FROM requirements WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -3522,7 +3532,7 @@ impl FactoryStore {
             "SELECT id, project_id, slug, title, description, target_repos_json, workflow_family,
                     status, source_plugin, external_id, external_key, external_url,
                     work_kind, priority, labels_json, preferred_workflow_id, preferred_workflow_params_json,
-                    preferred_harness_id, external_metadata_json, created_at_ms
+                    preferred_harness_id, external_metadata_json, created_at_ms, ephemeral
              FROM requirements ORDER BY created_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -3623,6 +3633,9 @@ impl FactoryStore {
                 entity: "requirement",
                 id: id.to_string(),
             })?;
+            if patch.archive == Some(true) && req.ephemeral {
+                return Err(StoreError::EphemeralArchive);
+            }
             if req.status != RequirementStatus::Queued {
                 return Err(StoreError::TransitionConflict(format!(
                     "requirement `{id}` cannot be edited in status `{:?}` (only `queued` requirements may be patched)",
@@ -3718,9 +3731,9 @@ impl FactoryStore {
                 id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
                 auto_merge_when_green, harness_id, node_id, node_group_id, pinned_work_root, status, current_stage,
                 intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
-                created_at_ms, updated_at_ms
+                created_at_ms, updated_at_ms, ephemeral
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                workflow_id = excluded.workflow_id,
                workflow_yaml = excluded.workflow_yaml,
@@ -3737,6 +3750,7 @@ impl FactoryStore {
                workspace_json = excluded.workspace_json,
                workspace_materialized = excluded.workspace_materialized,
                pr_set_json = excluded.pr_set_json,
+               ephemeral = excluded.ephemeral,
                archived_at_ms = excluded.archived_at_ms,
                parent_run_id = COALESCE(runs.parent_run_id, excluded.parent_run_id),
                updated_at_ms = excluded.updated_at_ms",
@@ -3762,6 +3776,7 @@ impl FactoryStore {
                 run.parent_run_id,
                 run.created_at_ms,
                 run.updated_at_ms,
+                run.ephemeral,
             ],
         )?;
         Ok(())
@@ -3810,16 +3825,19 @@ impl FactoryStore {
         updated_at_ms: i64,
     ) -> StoreResult<RunArchiveOutcome> {
         self.with_write_tx(|tx| {
-            let row_opt: Option<(String, String)> = tx
+            let row_opt: Option<(String, String, bool)> = tx
                 .query_row(
-                    "SELECT status, requirement_id FROM runs WHERE id = ?1",
+                    "SELECT status, requirement_id, ephemeral FROM runs WHERE id = ?1",
                     params![run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((status_s, requirement_id)) = row_opt else {
+            let Some((status_s, requirement_id, ephemeral)) = row_opt else {
                 return Ok(RunArchiveOutcome::NotFound);
             };
+            if ephemeral {
+                return Err(StoreError::EphemeralArchive);
+            }
             let status: RunStatus = decode_enum("runs.status", &status_s)?;
             if !matches!(
                 status,
@@ -3889,6 +3907,7 @@ impl FactoryStore {
             )?;
             let (p1, p2) = run;
             Ok(RunArchiveOutcome::Updated(Box::new(Run {
+                ephemeral,
                 id: p1.0,
                 requirement_id: p1.1,
                 workflow_id: p1.2,
@@ -5222,7 +5241,7 @@ impl FactoryStore {
             "SELECT id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json,
                     auto_merge_when_green, harness_id, node_id, node_group_id, pinned_work_root, status, current_stage,
                     intervention_reason, workspace_json, workspace_materialized, pr_set_json, archived_at_ms, parent_run_id,
-                    created_at_ms, updated_at_ms
+                    created_at_ms, updated_at_ms, ephemeral
              FROM runs ORDER BY updated_at_ms DESC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -5242,6 +5261,7 @@ impl FactoryStore {
             let archived_at_ms: Option<i64> = row.get(17)?;
             let parent_run_id: Option<String> = row.get(18)?;
             out.push(Run {
+                ephemeral: row.get(21)?,
                 id: row.get(0)?,
                 requirement_id: row.get(1)?,
                 workflow_id: row.get(2)?,
@@ -6278,8 +6298,8 @@ impl FactoryStore {
             let run_wf_params = serde_json::to_string(&run.workflow_params)?;
             let run_pinned_del = serde_json::to_string(&run.pinned_delivery_modes)?;
             tx.execute(
-                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_workflow_params_json, preferred_harness_id, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO requirements (id, project_id, slug, title, description, target_repos_json, status, preferred_workflow_params_json, preferred_harness_id, created_at_ms, ephemeral)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     requirement.id,
                     requirement.project_id,
@@ -6291,11 +6311,12 @@ impl FactoryStore {
                     req_pref_params,
                     requirement.preferred_harness_id,
                     requirement.created_at_ms,
+                    requirement.ephemeral,
                 ],
             )?;
             tx.execute(
-                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, auto_merge_when_green, harness_id, node_id, node_group_id, pinned_work_root, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                "INSERT INTO runs (id, requirement_id, workflow_id, workflow_yaml, workflow_params_json, pinned_delivery_modes_json, auto_merge_when_green, harness_id, node_id, node_group_id, pinned_work_root, status, current_stage, workspace_json, pr_set_json, archived_at_ms, parent_run_id, created_at_ms, updated_at_ms, ephemeral)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     run.id,
                     run.requirement_id,
@@ -6316,6 +6337,7 @@ impl FactoryStore {
                     run.parent_run_id,
                     run.created_at_ms,
                     run.updated_at_ms,
+                    run.ephemeral,
                 ],
             )?;
             self.verify_persona_exists_for_new_attempt(
@@ -8217,7 +8239,6 @@ impl FactoryStore {
         reason: Option<(&str, &str)>,
         now_ms: i64,
     ) -> StoreResult<RunClosureOutcome> {
-        let req_status_s = encode_enum(&RequirementStatus::Archived)?;
         self.with_write_tx(|tx| {
             let previous_req_status_s: Option<String> = tx
                 .query_row(
@@ -8269,7 +8290,21 @@ impl FactoryStore {
                     .optional()?,
             };
 
+            let ephemeral: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM requirements WHERE id=?1 AND ephemeral)
+                     OR EXISTS(SELECT 1 FROM runs WHERE id=?2 AND ephemeral)",
+                params![requirement_id, target_run], |r| r.get(0))?;
+            let final_status = if ephemeral {
+                if !matches!(reason, Some(("aborted", _))) {
+                    return Err(StoreError::EphemeralArchive);
+                }
+                RequirementStatus::Completed
+            } else {
+                RequirementStatus::Archived
+            };
+            let req_status_s = encode_enum(&final_status)?;
             let mut outcome = RunClosureOutcome {
+                ephemeral,
                 run_id: target_run.clone(),
                 ..Default::default()
             };
@@ -8338,7 +8373,7 @@ impl FactoryStore {
             )?;
             // True only for the first closure: the operator reason comment is persisted once,
             // transactionally, so retries never duplicate it and a crash cannot lose it.
-            outcome.first_closure = previous_req_status != RequirementStatus::Archived;
+            outcome.first_closure = previous_req_status != final_status;
             if outcome.first_closure
                 && let Some((label, reason)) = reason
                 && let Some(ref run) = outcome.run_id
@@ -8833,6 +8868,7 @@ mod tests {
         demo::seed_demo(&store).unwrap();
         let project_id = store.list_projects().unwrap()[0].id.clone();
         let requirement = Requirement {
+            ephemeral: false,
             id: "req-close-1".into(),
             project_id,
             slug: "close-1".into(),
@@ -8853,6 +8889,7 @@ mod tests {
         };
         store.upsert_requirement(&requirement).unwrap();
         let run = Run {
+            ephemeral: false,
             id: "run-close-1".into(),
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
@@ -9277,6 +9314,102 @@ mod tests {
     }
 
     #[test]
+    fn ephemeral_bundle_roundtrip_preserves_delete_policy_and_shared_requirement() {
+        let source = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&source).unwrap();
+        let mut run = source
+            .list_runs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "run-atlas-checkout")
+            .unwrap();
+        let mut req = source
+            .get_requirement(&run.requirement_id)
+            .unwrap()
+            .unwrap();
+        run.ephemeral = true;
+        req.ephemeral = true;
+        source.upsert_requirement(&req).unwrap();
+        source.upsert_run(&run).unwrap();
+        let mut bundle = source
+            .export_bundle(&portability::ExportBundleOptions {
+                include_runs: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let dest = FactoryStore::open_in_memory().unwrap();
+        dest.import_bundle(&bundle, &Default::default()).unwrap();
+        assert!(dest.get_requirement(&req.id).unwrap().unwrap().ephemeral);
+        assert!(
+            dest.list_runs()
+                .unwrap()
+                .iter()
+                .any(|r| r.id == run.id && r.ephemeral)
+        );
+        bundle
+            .data
+            .runs
+            .iter_mut()
+            .find(|r| r.id == run.id)
+            .unwrap()
+            .ephemeral = false;
+        assert!(dest.import_bundle(&bundle, &Default::default()).is_err());
+        run.id = "sibling".into();
+        run.status = RunStatus::Completed;
+        dest.upsert_run(&run).unwrap();
+        dest.delete_ephemeral_run_atomic(&run.id).unwrap();
+        assert!(dest.get_requirement(&req.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn ephemeral_delete_detaches_events_and_cascades_stacked_plan_only() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let before = store.load_snapshot(true).unwrap();
+        let id = "run-atlas-stacked-v2";
+        let mut run = before.runs.iter().find(|r| r.id == id).unwrap().clone();
+        assert!(!run.ephemeral);
+        assert!(store.delete_ephemeral_run_atomic(id).is_err());
+        run.ephemeral = true;
+        store.upsert_run(&run).unwrap();
+        assert!(store.delete_ephemeral_run_atomic(id).is_err());
+        store.conn.execute("INSERT INTO external_event_ledger
+            (id,provider,repo_id,pr_number,external_event_id,event_type,payload_json,observed_at_ms,consumed_by_wait_id)
+            SELECT 'ev','git',?1,1,'external','merge','{}',1,id FROM external_waits WHERE run_id=?2",
+            params![before.repositories[0].id,id]).unwrap();
+        store
+            .close_run_and_archive_requirement_with_reason(
+                &run.requirement_id,
+                Some(id),
+                Some(("aborted", "test")),
+                100,
+            )
+            .unwrap();
+        store.delete_ephemeral_run_atomic(id).unwrap();
+        let after = store.load_snapshot(true).unwrap();
+        assert_eq!(after.requirements.len(), before.requirements.len());
+        assert_eq!(after.runs.len() + 1, before.runs.len());
+        assert!(after.stage_attempts.iter().all(|a| a.run_id != id));
+        assert_eq!(
+            after.change_repo_prs,
+            before
+                .change_repo_prs
+                .into_iter()
+                .filter(|p| p.run_id != id)
+                .collect::<Vec<_>>()
+        );
+        let detached: bool = store
+            .conn
+            .query_row(
+                "SELECT consumed_by_wait_id IS NULL FROM external_event_ledger WHERE id='ev'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(detached);
+    }
+
+    #[test]
     fn demo_seed_is_repeatable_and_populates_canonical_workflows_and_all_pending_gates() {
         let store = FactoryStore::open_in_memory().expect("open in-memory store");
         demo::seed_demo(&store).expect("seed demo data first time");
@@ -9619,6 +9752,7 @@ mod tests {
 
         // Invalid workspace passed directly to upsert_run rejected at store boundary (P1-1)
         let bad_run = Run {
+            ephemeral: false,
             id: "run-bad-ws".into(),
             requirement_id: "req-m2-ssh".into(),
             workflow_id: "default-sdlc-v1".into(),
@@ -10449,6 +10583,7 @@ mod tests {
             })
             .unwrap();
         let req = Requirement {
+            ephemeral: false,
             id: "req-wk-1".into(),
             project_id: "proj-wk".into(),
             slug: "wk-1".into(),
@@ -10529,6 +10664,7 @@ mod tests {
         demo::seed_demo(&store).unwrap();
         let project_id = store.list_projects().unwrap()[0].id.clone();
         let requirement = Requirement {
+            ephemeral: false,
             id: "req-ambig-1".into(),
             project_id,
             slug: "ambig-1".into(),
@@ -10549,6 +10685,7 @@ mod tests {
         };
         store.upsert_requirement(&requirement).unwrap();
         let run = Run {
+            ephemeral: false,
             id: "run-ambig-1".into(),
             requirement_id: requirement.id.clone(),
             workflow_id: "feature-sdlc-v2".into(),
@@ -10858,6 +10995,15 @@ mod tests {
             .unwrap();
         assert_eq!(run.harness_id, "pi-gw");
         assert_eq!(run.node_id, NodeId("ssh-worker-1".into()));
+        // Migration 0025 must preserve populated legacy rows as permanent history.
+        assert!(!run.ephemeral);
+        assert!(
+            !store
+                .get_requirement(&run.requirement_id)
+                .unwrap()
+                .unwrap()
+                .ephemeral
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

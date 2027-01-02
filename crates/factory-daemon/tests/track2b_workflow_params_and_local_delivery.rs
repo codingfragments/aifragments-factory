@@ -1011,6 +1011,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     };
     let e2e_ws = RequirementWorkspace::new(e2e_wt.path.clone(), vec![e2e_wt.clone()]).unwrap();
     let e2e_req = Requirement {
+        ephemeral: false,
         id: "req-e2e-local".into(),
         project_id: project.id.clone(),
         slug: "e2e-local-flow".into(),
@@ -1030,6 +1031,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         created_at_ms: now_ms,
     };
     let e2e_run = Run {
+        ephemeral: false,
         id: "run-e2e-local".into(),
         requirement_id: e2e_req.id.clone(),
         workflow_id: "feature-sdlc-v2".into(),
@@ -1238,6 +1240,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
     };
     let mix_ws = RequirementWorkspace::new(mix_wt.path.clone(), vec![mix_wt]).unwrap();
     let mix_req = Requirement {
+        ephemeral: false,
         id: "req-mix".into(),
         project_id: project.id.clone(),
         slug: "mix-parents".into(),
@@ -1257,6 +1260,7 @@ async fn track2b_workflow_parameters_pinning_and_local_repo_delivery_dirty_tree_
         created_at_ms: now_ms,
     };
     let mix_run = Run {
+        ephemeral: false,
         id: "run-mix".into(),
         requirement_id: mix_req.id.clone(),
         workflow_id: "feature-sdlc-v2".into(),

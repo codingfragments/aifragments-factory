@@ -30,6 +30,36 @@ pub(crate) fn is_remediation_implement_attempt(att: &StageAttempt) -> bool {
 }
 
 impl FactoryStore {
+    /// Caller holds the run lock through resource teardown. Recheck eligibility in the
+    /// transaction; never follow a target PR pointer into another run's plan.
+    pub fn delete_ephemeral_run_atomic(&self, id: &str) -> StoreResult<()> {
+        self.with_write_tx(|tx| {
+            let req_id: Option<String> = tx.query_row(
+                "SELECT requirement_id FROM runs WHERE id=?1 AND ephemeral=1
+                 AND status IN ('completed','failed','cancelled')
+                 AND NOT EXISTS (SELECT 1 FROM changes WHERE run_id=?1 AND status='paused_for_takeover')
+                 AND NOT EXISTS (SELECT 1 FROM stage_attempts WHERE run_id=?1 AND status='paused_for_takeover')",
+                [id], |r| r.get(0)).optional()?;
+            let req_id = req_id.ok_or_else(|| StoreError::TransitionConflict(
+                format!("run `{id}` is not a deletable terminal ephemeral run")))?;
+            // Break RESTRICT edges before cascading the owned plan and attempt trees.
+            for sql in [
+                "UPDATE stage_attempts SET parent_attempt_id=NULL WHERE run_id=?1",
+                "UPDATE change_repo_prs SET parent_change_id=NULL WHERE run_id=?1",
+                "UPDATE external_event_ledger SET consumed_by_wait_id=NULL WHERE consumed_by_wait_id IN
+                    (SELECT id FROM external_waits WHERE run_id=?1)",
+                "UPDATE feedback_items SET run_id=NULL, stage_id=NULL WHERE run_id=?1",
+                "DELETE FROM run_comments WHERE run_id=?1",
+                "DELETE FROM runs WHERE id=?1",
+            ] {
+                tx.execute(sql, [id])?;
+            }
+            tx.execute("DELETE FROM requirements WHERE id=?1 AND ephemeral=1
+                        AND NOT EXISTS (SELECT 1 FROM runs WHERE requirement_id=?1)", [req_id])?;
+            Ok(())
+        })
+    }
+
     // ---- Plans ----
 
     pub fn upsert_plan(&self, plan: &Plan) -> StoreResult<()> {

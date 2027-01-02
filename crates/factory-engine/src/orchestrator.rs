@@ -697,6 +697,7 @@ impl FactoryEngine {
             .await?;
 
         let requirement = Requirement {
+            ephemeral: false,
             id: req_id.clone(),
             project_id: project.id.clone(),
             slug: req_slug.clone(),
@@ -717,6 +718,7 @@ impl FactoryEngine {
         };
         let run_id = format!("run-{run_uuid}");
         let run = Run {
+            ephemeral: false,
             id: run_id.clone(),
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
@@ -2642,6 +2644,7 @@ impl FactoryEngine {
             let req_slug = format!("{}-{}", slugify_short(&input.title), &req_uuid[..8]);
             validate_safe_slug("req_slug", &req_slug)?;
             let req = Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: project.id.clone(),
                 slug: req_slug.clone(),
@@ -2771,6 +2774,7 @@ impl FactoryEngine {
             _ => RunStatus::Queued,
         };
         let run = Run {
+            ephemeral: false,
             id: run_id.clone(),
             requirement_id: req_id.clone(),
             workflow_id: workflow.id.clone(),
@@ -13776,6 +13780,158 @@ impl FactoryEngine {
             Ok(())
         })?;
         Ok(killed_any)
+    }
+
+    /// Called under the run and requirement locks. Derive every removal target from
+    /// managed IDs, never from a PR, artifact path or an imported workspace path.
+    pub async fn cleanup_ephemeral_run_resources(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run: &Run,
+    ) -> EngineResult<()> {
+        self.assert_run_pinned_to_transport(run)?;
+        let root = self.run_work_root(run);
+        let trusted_root = if root == self.work_root {
+            self.work_root.clone()
+        } else {
+            let (node, _, _) = self.resolve_executing_node_and_mappings(
+                store,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            PathBuf::from(node.work_root)
+        };
+        if !root.is_absolute() || root != trusted_root {
+            return Err(EngineError::InvalidState(
+                "unrecognized pinned work root".into(),
+            ));
+        }
+        let (attempts, workspaces) = with_store(store, |s| {
+            let runs = s.list_runs()?;
+            let changes = s.list_changes(None, None)?;
+            let attempts = s.list_stage_attempts(Some(&run.id))?;
+            if !run.ephemeral
+                || !runs.contains(run)
+                || !matches!(
+                    run.status,
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                )
+                || attempts
+                    .iter()
+                    .any(|a| a.status == StageAttemptStatus::PausedForTakeover)
+                || changes
+                    .iter()
+                    .any(|c| c.run_id == run.id && c.status == ChangeStatus::PausedForTakeover)
+            {
+                return Err(EngineError::InvalidState(
+                    "run is not safe to tear down".into(),
+                ));
+            }
+            let req = s
+                .get_requirement(&run.requirement_id)?
+                .ok_or_else(|| EngineError::InvalidState("missing requirement".into()))?;
+            let project = s
+                .list_projects()?
+                .into_iter()
+                .find(|p| p.id == req.project_id)
+                .ok_or_else(|| EngineError::InvalidState("missing project".into()))?;
+            validate_safe_slug("project", &project.slug)?;
+            let base = root.join("worktrees").join(&project.slug);
+            let mut owned = Vec::new();
+            let mut consider = |id: &str, ws: &RequirementWorkspace| -> EngineResult<()> {
+                validate_safe_slug("workspace", id)?;
+                let path = base.join(id);
+                if Path::new(&ws.root) != path {
+                    return Ok(());
+                }
+                // Also protect case-insensitive filesystems and single-repo
+                // workspaces whose active checkout can be outside their root.
+                let overlaps = |other: &RequirementWorkspace| {
+                    let target = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+                    std::iter::once(&other.root)
+                        .chain(other.repos.iter().map(|repo| &repo.path))
+                        .any(|p| Path::new(&p.to_ascii_lowercase()).starts_with(&target))
+                };
+                if runs
+                    .iter()
+                    .any(|r| r.id != run.id && overlaps(&r.workspace))
+                    || changes
+                        .iter()
+                        .any(|c| c.run_id != run.id && overlaps(&c.workspace))
+                {
+                    return Ok(());
+                }
+                owned.push(path);
+                Ok(())
+            };
+            if !runs
+                .iter()
+                .any(|r| r.id != run.id && r.requirement_id == req.id)
+            {
+                consider(&req.id, &run.workspace)?;
+            }
+            for change in changes.iter().filter(|c| c.run_id == run.id) {
+                consider(&change.id, &change.workspace)?;
+            }
+            Ok((attempts, owned))
+        })?;
+        for attempt in &attempts {
+            validate_safe_slug("attempt", &attempt.id)?;
+            self.assert_bridge_cursor_not_takeover(store, &attempt.id)
+                .await?;
+        }
+        self.cleanup_finished_run_mux_sessions(store, &run.id)
+            .await?;
+        if !with_store(store, |s| Ok(s.is_run_mux_session_closed(&run.id)?))? {
+            return Err(EngineError::InvalidState("mux session still in use".into()));
+        }
+
+        // Pass paths as argv, not shell source. Reject symlinked ancestors and
+        // unregister linked checkouts without ever pruning or deleting branches.
+        const REMOVE: &str = r#"set -eu
+path=$1
+[ ! -L "$path" ] && [ ! -L "${path%/*}" ] || exit 1
+if [ "$2" = workspace ]; then
+    parent=${path%/*}
+    [ ! -L "${parent%/*}" ] && [ ! -L "$path/repos" ] || exit 1
+    for wt in "$path"/repos/*; do
+        [ ! -L "$wt" ] && [ ! -L "$wt/.git" ] && [ ! -d "$wt/.git" ] || exit 1
+        if [ -f "$wt/.git" ]; then
+            git -C "$wt" worktree remove --force -- "$wt"
+        fi
+    done
+fi
+rm -rf -- "$path""#;
+        let stages = attempts
+            .iter()
+            .map(|a| (root.join("stages").join(&a.id), "stage"));
+        for (path, kind) in workspaces
+            .into_iter()
+            .map(|p| (p, "workspace"))
+            .chain(stages)
+        {
+            let result = self
+                .transport
+                .exec(
+                    &[
+                        "sh".into(),
+                        "-c".into(),
+                        REMOVE.into(),
+                        "cleanup".into(),
+                        path.to_string_lossy().into_owned(),
+                        kind.into(),
+                    ],
+                    None,
+                    std::time::Duration::from_secs(60),
+                )
+                .await?;
+            if result.exit_code != 0 {
+                return Err(EngineError::InvalidState(format!(
+                    "could not safely remove {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn teardown_stuck_attempt_pane_safe(

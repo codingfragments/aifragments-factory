@@ -413,6 +413,7 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: proj_id.clone(),
                 slug: "d4-story".into(),
@@ -434,6 +435,7 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc-v2".into(),
@@ -843,6 +845,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
             .unwrap();
         store
             .upsert_requirement(&Requirement {
+                ephemeral: false,
                 id: req_id.clone(),
                 project_id: proj_id.clone(),
                 slug: "reg-matrix".into(),
@@ -864,6 +867,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
             .unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc-v2".into(),
@@ -1578,6 +1582,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
         let store = state.store.lock().unwrap();
         store
             .upsert_run(&Run {
+                ephemeral: false,
                 id: v1_run_id.clone(),
                 requirement_id: req_id.clone(),
                 workflow_id: "feature-sdlc".into(),
