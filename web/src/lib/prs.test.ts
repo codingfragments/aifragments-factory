@@ -3,6 +3,7 @@ import { createStaticDemoSnapshot } from './demo-snapshot';
 import {
 	buildPrRegistryRows,
 	buildStackMergeQueues,
+	canAcceptExternalMergeIntervention,
 	canPromoteRunToStacked,
 	countOpenActivePlanPrs,
 	countPrBuckets,
@@ -10,6 +11,74 @@ import {
 	groupPrRowsByProject,
 	isConfirmingMergeStillValid
 } from './prs';
+
+describe('canAcceptExternalMergeIntervention', () => {
+	function drift() {
+		const snap = createStaticDemoSnapshot();
+		const pr = snap.change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		const run = snap.runs.find((r) => r.id === pr.run_id)!;
+		const change = snap.changes.find((c) => c.id === pr.change_id)!;
+		const wait = snap.stage_attempts.find(
+			(a) => a.change_id === change.id && a.stage_kind === 'wait'
+		)!;
+		run.status = change.status = wait.status = 'needs_intervention';
+		pr.remote_head_sha = 'a'.repeat(40);
+		wait.intervention_reason = `PR #102 for repo \`sdk\` merged into \`main\` (expected \`main\`, parent_state=None, restack=Idle, live_head=\`${pr.remote_head_sha}\`, approved_green=true)`;
+		return { snap, run, change, wait, pr, visible: () => canAcceptExternalMergeIntervention(snap, run.id) };
+	}
+
+	it('offers acceptance for the stuck wait even though local PR state is still open', () => {
+		const { visible, pr } = drift();
+		expect(visible()).toBe(true);
+		pr.expected_head_sha = pr.remote_head_sha;
+		expect(visible()).toBe(false);
+	});
+
+	it.each([
+		['#102', '#103'], ['`sdk`', '`other`'], ['into `main`', 'into `feature`'],
+		['approved_green=true', 'approved_green=false'], ['live_head=`a', 'live_head=`b']
+	])('rejects mismatched sensor evidence: %s', (from, to) => {
+		const { wait, visible } = drift();
+		wait.intervention_reason = wait.intervention_reason!.replace(from, to);
+		expect(visible()).toBe(false);
+	});
+
+	it.each([
+		['succeeded', true, true],
+		['needs_intervention', true, true],
+		['needs_intervention', false, false],
+		['running', false, false],
+		['failed', true, false]
+	] as const)('handles offside controller %s (exited: %s)', (status, exited, expected) => {
+		const { snap, wait, visible } = drift();
+		snap.stage_attempts.push({
+			...wait,
+			id: 'controller',
+			stage_id: 'factory-controller-recover',
+			parent_attempt_id: wait.id,
+			intervention_reason: undefined,
+			started_at_ms: wait.started_at_ms + 1,
+			ended_at_ms: exited ? wait.started_at_ms + 2 : null,
+			status
+		});
+		expect(visible()).toBe(expected);
+	});
+
+	it('hides stale waits, unrelated failures and takeover', () => {
+		const { snap, run, wait, change, visible } = drift();
+		run.status = 'running';
+		expect(visible()).toBe(false);
+		run.status = 'needs_intervention';
+		change.status = 'paused_for_takeover';
+		expect(visible()).toBe(false);
+		change.status = 'needs_intervention';
+		wait.stage_kind = 'human';
+		expect(visible()).toBe(false);
+		wait.stage_kind = 'wait';
+		snap.stage_attempts.push({ ...wait, id: 'retry', status: 'running', started_at_ms: wait.started_at_ms + 1 });
+		expect(visible()).toBe(false);
+	});
+});
 
 describe('PR Registry helpers (#32 / Track 2A)', () => {
 	it('groups PRs by project, preserves stacked parent->child ordering, and explains Active Merge blockers', () => {

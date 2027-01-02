@@ -1,3 +1,4 @@
+import { CONTROLLER_RECOVER_STAGE_ID, isLiveAttemptStatus } from './dag';
 import type {
 	ChangePrState,
 	ChangeRepoPr,
@@ -7,6 +8,77 @@ import type {
 	Repository,
 	RunStatus
 } from './generated';
+
+/** The sensor records a remote merge in the wait reason, but deliberately leaves
+ * the PR locally unmerged until validation succeeds. The daemon rechecks live state. */
+export function canAcceptExternalMergeIntervention(snapshot: FactorySnapshot, runId: string): boolean {
+	const run = snapshot.runs.find((r) => r.id === runId);
+	if (run?.status !== 'needs_intervention') return false;
+	const changes = snapshot.changes.filter((c) => c.run_id === runId);
+	const attempts = snapshot.stage_attempts.filter((a) => a.run_id === runId);
+	if (
+		changes.some((c) => c.status === 'paused_for_takeover') ||
+		attempts.some((a) => a.status === 'paused_for_takeover')
+	) return false;
+
+	// Intervention targets the most recent stuck scope, not any historical failure.
+	const latest = new Map<string | null, (typeof attempts)[number]>();
+	for (const attempt of attempts) {
+		if (attempt.stage_id === CONTROLLER_RECOVER_STAGE_ID) continue;
+		const previous = latest.get(attempt.change_id);
+		if (!previous || previous.started_at_ms <= attempt.started_at_ms) {
+			latest.set(attempt.change_id, attempt);
+		}
+	}
+	// Offside diagnoses never replace the wait. Only block their own scope while
+	// live or when the current failure still has an unresolved controller.
+	const blocked = new Set<string | null>();
+	for (const controller of attempts) {
+		if (controller.stage_id !== CONTROLLER_RECOVER_STAGE_ID) continue;
+		const current = latest.get(controller.change_id);
+		if (
+			isLiveAttemptStatus(controller.status) ||
+			(controller.parent_attempt_id === current?.id &&
+				(controller.status === 'failed' ||
+					(controller.status === 'needs_intervention' && controller.ended_at_ms === null)))
+		) blocked.add(controller.change_id);
+	}
+	const stuck = [...latest.values()]
+		.filter((a) => a.status === 'needs_intervention' && !blocked.has(a.change_id))
+		.sort((a, b) => b.started_at_ms - a.started_at_ms)[0];
+	if (stuck?.stage_kind !== 'wait' || !stuck.intervention_reason) return false;
+	const reason = stuck.intervention_reason;
+	const change = changes.find((c) => c.id === stuck.change_id);
+	if (change?.status !== 'needs_intervention') return false;
+	const active = snapshot.plans.some(
+		(p) => p.run_id === runId && p.id === change.plan_id && p.status === 'active'
+	);
+	if (!active) return false;
+
+	return snapshot.change_repo_prs.some((pr) => {
+		if (
+			pr.run_id !== runId ||
+			pr.change_id !== change.id ||
+			pr.plan_id !== change.plan_id ||
+			!change.target_repos.includes(pr.repo_id) ||
+			pr.pr_number === null ||
+			pr.state === 'merged' ||
+			pr.restack_state !== 'idle' ||
+			!pr.expected_head_sha?.trim() ||
+			!pr.remote_head_sha?.trim() ||
+			pr.expected_head_sha === pr.remote_head_sha
+		) return false;
+		const branch = snapshot.repositories.find((r) => r.id === pr.repo_id)?.default_branch;
+		const parent = pr.parent_change_id ? 'Some(Merged)' : 'None';
+		if (!branch) return false;
+		// Match the sensor diagnostic exactly so unrelated policy failures stay hidden.
+		const driftReason =
+			`PR #${pr.pr_number} for repo \`${pr.repo_slug}\` merged into \`${branch}\` ` +
+			`(expected \`${branch}\`, parent_state=${parent}, restack=Idle, ` +
+			`live_head=\`${pr.remote_head_sha}\`, approved_green=true)`;
+		return reason === driftReason;
+	});
+}
 
 export type PrStatusBucket = 'all' | 'open' | 'attention' | 'merged' | 'closed';
 

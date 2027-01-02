@@ -30,7 +30,7 @@
 		formatFullBriefMarkdown,
 		isStageAuditCommentBody
 	} from '$lib/decisions';
-	import { canPromoteRunToStacked } from '$lib/prs';
+	import { canAcceptExternalMergeIntervention, canPromoteRunToStacked } from '$lib/prs';
 	import { extractRunQuickCopyTargets } from '$lib/runs-list';
 	import { parseStructuredData, type ParsedStructuredData } from '$lib/structured-data';
 	import { formatFriendlyStageName, getAttemptTerminalState } from '$lib/task-display';
@@ -1044,6 +1044,17 @@
 						class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-3 py-2 text-xs text-ctp-text placeholder:text-ctp-overlay0 resize-y"
 					></textarea>
 					<div class="flex flex-wrap items-center gap-2 text-xs">
+						{#if canAcceptExternalMergeIntervention(missionStore.snapshot, run.id)}
+							<p class="w-full">Only accept if you’ve reviewed the changes at the new PR head.</p>
+							<button
+								type="button"
+								disabled={!missionStore.canMutate || intervening !== null}
+								onclick={() => void triggerIntervention('accept_external_merge')}
+								class="rounded-md bg-ctp-action-primary hover:bg-ctp-action-primary-hover px-3 py-1.5 font-semibold text-ctp-action-primary-text cursor-pointer disabled:opacity-45"
+							>
+								{intervening === 'accept_external_merge' ? 'Accepting…' : 'Accept External Merge & Continue'}
+							</button>
+						{/if}
 						<button
 							type="button"
 							disabled={!missionStore.canMutate || intervening !== null}
