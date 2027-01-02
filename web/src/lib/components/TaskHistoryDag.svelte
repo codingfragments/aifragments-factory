@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { formatRunStatus, formatStageKind, stageKindBadgeClasses } from '$lib/board';
+	import { formatRunStatus, formatStageKind, isPrConflicting, stageKindBadgeClasses } from '$lib/board';
 	import DagViewport from '$lib/components/DagViewport.svelte';
 	import MarkdownView from '$lib/components/MarkdownView.svelte';
 	import {
@@ -1031,7 +1031,9 @@
 												<span class="rounded bg-ctp-surface0 px-1.5 py-0.5 text-[10px] text-ctp-subtext1">
 													{pr.state}
 												</span>
-												{#if pr.restack_state !== 'idle'}
+												{#if !selectedNode.superseded && isPrConflicting(pr)}
+													<span class="rounded bg-ctp-red/15 px-1.5 py-0.5 text-[10px] font-semibold text-ctp-status-red">Merge Conflict</span>
+												{:else if pr.restack_state !== 'idle' && pr.restack_state !== 'conflict'}
 													<span class="rounded bg-ctp-peach/20 px-1.5 py-0.5 text-[10px] text-ctp-peach">
 														restack: {pr.restack_state}
 													</span>

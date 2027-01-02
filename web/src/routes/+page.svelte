@@ -430,8 +430,11 @@
 										</div>
 									</div>
 
-									{#if summary.attentionBadge || card.run.parent_run_id}
+									{#if card.hasConflict || summary.attentionBadge || card.run.parent_run_id}
 										<div class="flex flex-wrap items-center gap-1">
+											{#if card.hasConflict && summary.attentionBadge?.label !== 'Merge Conflict'}
+												<span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold {attentionBadgeClasses('red')}">Merge Conflict</span>
+											{/if}
 											{#if summary.attentionBadge}
 												<span
 													class="inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold {attentionBadgeClasses(
@@ -612,9 +615,10 @@
 											<span class="rounded border border-ctp-surface2 bg-ctp-surface0 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-subtext0">
 												queued
 											</span>
-										{:else if sub.hasConflict}
+										{/if}
+										{#if sub.hasConflict}
 											<span class="rounded border border-ctp-red/50 bg-ctp-red/15 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-status-red">
-												conflict
+												Merge Conflict
 											</span>
 										{:else if sub.change.status === 'merged'}
 											<span class="rounded border border-ctp-green/50 bg-ctp-green/15 px-1 py-0.2 font-mono text-[9px] uppercase text-ctp-status-green">

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isPrConflicting } from '$lib/board';
 	import { classifyList } from '$lib/empty-states';
 	import { page } from '$app/state';
 	import CopyPill from '$lib/components/CopyPill.svelte';
@@ -215,6 +216,12 @@
 		}
 	}
 </script>
+
+{#snippet conflictBadge()}
+	<span class="rounded border border-ctp-red/50 bg-ctp-red/15 px-1.5 py-0.5 text-[10px] font-semibold text-ctp-status-red">
+		Merge Conflict
+	</span>
+{/snippet}
 
 <div class="space-y-4 w-full">
 	<header class="flex flex-wrap items-end justify-between gap-3">
@@ -487,7 +494,9 @@
 										>
 											{formatPrState(row.pr.state)}
 										</span>
-										{#if row.pr.restack_state !== 'idle'}
+										{#if row.isActivePlan && isPrConflicting(row.pr)}
+											{@render conflictBadge()}
+										{:else if row.pr.restack_state !== 'idle' && row.pr.restack_state !== 'conflict'}
 											<span class="rounded border border-ctp-yellow/50 bg-ctp-yellow/15 px-1.5 py-0.2 font-mono text-[10px] text-ctp-status-yellow">
 												restack: {row.pr.restack_state}
 											</span>
@@ -655,7 +664,9 @@
 													Superseded Plan v{row.planVersion}
 												</span>
 											{/if}
-											{#if row.pr.restack_state !== 'idle'}
+											{#if row.isActivePlan && isPrConflicting(row.pr)}
+												{@render conflictBadge()}
+											{:else if row.pr.restack_state !== 'idle' && row.pr.restack_state !== 'conflict'}
 												<span class="rounded border border-ctp-yellow/50 bg-ctp-yellow/15 px-1.5 py-0.2 font-mono text-ctp-status-yellow">
 													restack: {row.pr.restack_state}
 												</span>

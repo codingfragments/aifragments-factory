@@ -162,7 +162,7 @@ export function buildTaskDisplaySummary(params: {
 				: 'Needs your intervention — review reason & recover',
 			stageDisplay,
 			activePersonaName,
-			attentionBadge: { label: hasConflict ? 'Conflict' : 'Needs Intervention', tone: 'red' },
+			attentionBadge: { label: hasConflict ? 'Merge Conflict' : 'Needs Intervention', tone: 'red' },
 			progress
 		};
 	}
@@ -260,6 +260,16 @@ export function buildTaskDisplaySummary(params: {
 			stageDisplay,
 			activePersonaName,
 			attentionBadge: { label: 'Waiting on You', tone: 'yellow' },
+			progress
+		};
+	}
+
+	if (hasConflict) {
+		return {
+			headline: `Merge conflict detected · ${stageDisplay}`,
+			stageDisplay,
+			activePersonaName,
+			attentionBadge: { label: 'Merge Conflict', tone: 'red' },
 			progress
 		};
 	}

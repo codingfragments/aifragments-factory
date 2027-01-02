@@ -7,6 +7,14 @@ import {
 } from './workflow-params';
 
 describe('workflow-params & local delivery helpers (Track 2B)', () => {
+	it.each(['never', 'on_conflict', 'on_merge'])('previews the %s drift binding without changing the source', (mode) => {
+		const wf = structuredClone(STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!);
+		wf.parameters!.drift = { ...wf.parameters!.branch_strategy!, binds: 'auto_rebase_on_main_drift' };
+		const preview = previewCompiledWorkflow(wf, { drift: mode });
+		expect(preview.spec.delivery.rebase_on_main.auto_rebase_on_main_drift).toBe(mode);
+		expect(wf.delivery.rebase_on_main.auto_rebase_on_main_drift).toBe('on_merge');
+	});
+
 	it('merges 3 layers + presets and prunes false when: stages cleanly for live WorkflowStepsDag preview', () => {
 		const featureWf = STATIC_DEMO_WORKFLOWS.find((w) => w.id === 'feature-sdlc-v2')!;
 		expect(featureWf.parameters).toBeDefined();

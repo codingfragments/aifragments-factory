@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { formatRunStatus, statusBadgeClasses } from '$lib/board';
+	import { currentPlanPrs, formatRunStatus, isPrConflicting, statusBadgeClasses } from '$lib/board';
 	import {
 		buildAskGateResponse,
 		buildBriefGateResponse,
@@ -126,14 +126,10 @@
 			: []
 	);
 	const changePrs = $derived(
-		run
-			? (missionStore.snapshot.change_repo_prs ?? []).filter(
-					(p) => p.run_id === run.id && (!activePlan || p.plan_id === activePlan.id)
-				)
-			: []
+		run ? currentPlanPrs(missionStore.snapshot, run.id, activePlan) : []
 	);
 	// Match `web/src/lib/board.ts` active-Plan conflict signal 1:1 (never consulting superseded Plans!).
-	const hasConflict = $derived(changePrs.some((p) => p.restack_state === 'conflict'));
+	const hasConflict = $derived(changePrs.some(isPrConflicting));
 	const drawerInspectWorktrees = $derived.by(() => {
 		if (!run) return [];
 		const activeWts = changes
@@ -647,6 +643,9 @@
 						{requirement?.title ?? run.id}
 					</h2>
 					<p class="text-xs text-ctp-subtext1">{display.headline}</p>
+					{#if hasConflict}
+						<span class="rounded bg-ctp-red/15 px-1.5 py-0.5 text-xs font-semibold text-ctp-status-red">Merge Conflict</span>
+					{/if}
 				</div>
 				<button
 					type="button"

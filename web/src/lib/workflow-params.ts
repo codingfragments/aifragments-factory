@@ -209,6 +209,11 @@ export function previewCompiledWorkflow(
 		const lit = displayLiteral(val);
 		if (pspec.binds === 'branch_strategy' && (lit === 'rebase_on_main' || lit === 'stacked')) {
 			delivery.branch_strategy = lit;
+		} else if (
+			pspec.binds === 'auto_rebase_on_main_drift' &&
+			(lit === 'on_conflict' || lit === 'on_merge' || lit === 'never')
+		) {
+			delivery.rebase_on_main.auto_rebase_on_main_drift = lit;
 		} else if (pspec.binds === 'merge_mode' && (lit === 'squash' || lit === 'merge' || lit === 'rebase')) {
 			delivery.merge_mode = lit;
 		} else if (

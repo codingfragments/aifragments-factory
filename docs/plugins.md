@@ -161,6 +161,14 @@ For every repository PR operation (`pr.poll`, `pr.merge`, `pr.retarget_base`, `p
 
 ---
 
+### Mergeability in `pr.poll`
+
+Return the optional `mergeable_state` separately from review and CI state. Use `clean` for a mergeable head, `conflicting` for a known Git conflict, `behind` for base drift without a known conflict, and `unknown` while computing. Older plugins can omit the field. Neither `behind` nor `unknown` signals a conflict.
+
+For an open conflicting PR, emit an event with `type: pr_merge_conflict`, `change_id`, `repo_id`, `pr_number`, `head_sha`, `base_branch`, `external_event_id` and `ts_ms`. Do not also emit `pr_approved_and_green`. The coordinator maps the event to `restack_conflict`. Use `conflict:<pr_number>:<head_sha>:<base_branch>[:<base_sha>]` as the event ID: identical polls deduplicate, but a new head or known base tip can trigger a fresh attempt. If the base SHA lookup fails, omit the suffix rather than failing the poll.
+
+The GitHub plugin requests `mergeable,mergeStateStatus` from `gh pr view`. In priority order: `mergeable=UNKNOWN` means `unknown` even with stale `DIRTY`; `CONFLICTING` or `mergeStateStatus=DIRTY` means `conflicting`; `BEHIND` means `behind`; `MERGEABLE` means `clean`. Other combinations are `unknown`. Only `OPEN` PRs produce conflict events.
+
 ## 5. Managing Profiles in the Web UI & CLI
 
 ### Web Hub (**Hub → Nodes & Plugins**)
