@@ -33,6 +33,9 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
 ### 1.2 Seven-Column Semantic Swimlane Kanban (`/`)
 - **Project Swimlanes:** One horizontal swimlane per registered Project, grouped into the 7 canonical RFC-004 columns:
   `INTAKE` · `DISCOVER` · `PLAN` · `IMPLEMENT` · `VERIFY` · `PR & MERGE` · `DONE`.
+  - **INTAKE** shows started Runs parked at an `enqueue`/`intake` stage. Tracker sync adds no cards. Open **Intake Queue (N)** for all queued work, or **Intake (N)** beside a project name for `/intake?project=<id>`.
+  - **Intake** (`/intake`): use **Sync Now** to import tracker issues. Search or filter by project, priority, work kind, label and source. Preview or edit a row, then choose **Start Run** to use valid defaults or **Configure** to review workflow and repository choices. Select multiple rows to set priority, assign a preferred workflow or archive them.
+  - **Archive** (`/archive`): search by project, text and time range. **Archived Runs** links to Run details and PRs; **Archived Requirements** contains only standalone items. **Unarchive** returns a standalone item to Intake via loopback-only `POST /api/requirements/{id}/unarchive` (409 if not archived or already associated with a Run). **Resubmit** creates new work instead, linked to the parent only when resubmitting a Run.
 - **Human-First Card Anatomy & Right-Hand Task Side Drawer (`#29`):**
   - Cards show Requirement title + Work Type pill, a plain-English status headline (e.g., *"Staff Architect is working on Multi-Change Planning"*, *"Waiting for your sign-off on Plan Sign-Off"*), a compact stage/Change progress bar, and a clear attention badge when blocked.
   - Clicking any card opens the actionable right-hand **Task Side Drawer** (`?run=<id>`, `Esc` to close) without leaving the Board — providing inline gate resolution (`Ask`, `Brief`, `Grill`, `HumanStageDecision`, `HarnessSelection`, `StageApproval`), Human Takeover handback, Needs Intervention recovery, Plan/Change PR checklist, quick agent steering, collapsible Technical Details & Telemetry, **`Focus in Rex`**, and **`Open full view ↗`** (new browser tab to `/runs/[id]`).
@@ -97,7 +100,7 @@ Available across every page (`/`, `/runs/[id]`, `/hub`):
 - **Requirement Details, Operator Comments & Task Lifecycle:**
   - The Run header renders the full Requirement contract — description, Work Type, priority, labels, project, target repositories (with their default branches), workflow/family, creation time and external tracker reference.
   - **Operator Comments** (`GET/POST /api/runs/{run_id}/comments`) can be added from any human step or from the Run view at any time. Every later harness stage of that Run receives them as an authoritative `## Operator Comments` section in its stage prompt, so mid-Run human guidance reaches the agents without editing the Requirement.
-  - **`Abort Run`** (`POST /api/runs/{run_id}/abort`) stops a Run from ANY step — including a human gate where no live Pi pane exists — cancelling pending gates, aborting non-terminal attempts and archiving the task. **`Archive Task`** (`POST /api/requirements/{id}/archive`) archives a task at any human step or once it reached a stable final state; archived tasks leave the board and stay reachable through the **Show archived** toggle.
+  - **`Abort Run`** (`POST /api/runs/{run_id}/abort`) stops a Run from ANY step — including a human gate where no live Pi pane exists — cancelling pending gates, aborting non-terminal attempts and archiving the task. **`Archive Task`** (`POST /api/requirements/{id}/archive`) archives a task at any human step or once it reached a stable final state; archived tasks leave the board and stay reachable through **Archive**.
 
 ### 1.4 The Factory Hub (`/hub`)
 Deep-link directly to any pillar via `/hub?tab=projects|personas|harnesses|workflows|skills|memory|nodes|telemetry` (`?tab=models` aliases to `harnesses`):
@@ -383,7 +386,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 ### 3.6 Finished Tasks: DONE-Column Archive, Resubmit & Run Lineage (`#28`)
 - **Archive & Restore (`POST /api/runs/{run_id}/archive`, loopback-only):**
   - Finished (`completed`, `failed`, or `cancelled`) Runs can be archived off the Swimlane Board's `DONE` column without deleting audit history (`runs.archived_at_ms`). Active Runs return `409 Conflict`.
-  - Toggle **Show archived (N)** on the Board header to inspect archived Runs and click **Restore** (`unarchive: true`) to bring any Run back to `DONE`.
+  - Open **Archive (N)** on the Board header to inspect history and click **Unarchive** (`unarchive: true`) to bring a finished Run back to `DONE`.
   - CLI: `factory run archive <run_id>` and `factory run archive <run_id> --unarchive`.
 - **Immutable Resubmit & Lineage (`StartRequirementRequest.parent_run_id`):**
   - Clicking **Resubmit** on a finished `DONE` card, in the **Task Side Drawer**, or on `/runs/{id}` opens a prefilled form with the original title, description, work type, target repos, workflow, and harness, plus an optional **Follow-up Notes** field.
@@ -403,7 +406,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 ### 3.8 Two-Level Left Sidebar Navigation & Effective Project Config Explorer (`#30`, `#33`)
 - **Two-Level Collapsible Left Sidebar (`#30`):**
   - Replaces the top navigation bar with a full-height collapsible left sidebar (`236px` expanded ↔ `60px` icon rail, persisted in `localStorage`; native modal drawer on mobile viewports).
-  - Level 1 sections (**Board**, **Active Runs**, **Factory Hub**) expand to Level 2 active runs and all 8 Hub pillars (`/hub?tab=...`), with a persistent footer housing the **Attention Inbox** jump-list modal, Live/Demo switcher, theme toggle, and Feedback drawer trigger.
+  - The sidebar starts with **Board**, **Intake**, **All Runs**, **PRs**, **Archive**. Intake and Archive show live counts, including in the collapsed rail and mobile drawer. **Active Runs** and **Factory Hub** expand to Level 2 active runs and all 8 Hub pillars (`/hub?tab=...`), with a persistent footer housing the **Attention Inbox** jump-list modal, Live/Demo switcher, theme toggle, and Feedback drawer trigger.
 - **Read-Only Effective Project Config Explorer (`#33`):**
   - Available under **Factory Hub → Projects → Effective Config Explorer** for any selected Project.
   - Displays the resolved effective workflow (including stage-level harness overrides), effective harness & online/offline worker node eligibility, applicable fallback rules, per-persona resolved model chains, merged 3-layer MCP allowlist (`harness_type − declined + profile + persona`), project-applicable memory counts & `in_repo_memory_paths`, and Coordinator plugin statuses, with a 1-click **Copy JSON** export.
@@ -416,7 +419,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
   - Promotes **Needs Your Intervention** directly below a compact Run Summary Header containing workflow/harness/node pills and 1-click **Copy Run ID**, **Copy Branch**, and **Copy Worktree** pills (`CopyPill.svelte`), while folding **Requirement Goal & Metadata** and **Operator Comments** into `<details>` progressive-disclosure cards so SSE updates preserve open state and drafts.
 - **Quick Board & Drawer Actions:**
   - **Task Side Drawer:** Inline **Operator Comments** composer, inline-confirmed **Abort Run** for active runs, and 1-click Copy pills (Run ID, Branch, Worktree).
-  - **Intake Column:** **Edit** modal on queued Requirement cards backed by `PATCH /api/requirements/{id}` (edit title, Markdown description, work kind, priority, labels, target repositories, preferred workflow/harness, or archive the queued requirement).
+  - **Intake Queue** (`/intake`): **Edit** modal on queued Requirement rows backed by `PATCH /api/requirements/{id}` (edit title, Markdown description, work kind, priority, labels, target repositories, preferred workflow/harness, or archive the queued requirement).
 
 ### 3.10 PR Registry, On-Demand Poll Now & Head-SHA-Pinned Active Merge (`#32` / Track 2A)
 - **Dedicated `/prs` PR Registry:**
@@ -437,7 +440,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 - **Typed Workflow Parameters & Named Presets (`fb-0960371b`):**
   - Core workflows (`feature-sdlc-v2`, `bugfix-fast-v2`) declare typed `parameters:` (`enum`, `bool`, `int`, `string`) and named `presets:` (`wait-per-pr`, `autopush-stacked`, `local-merge`, `local-branch`) while preserving all 10 built-in workflow IDs.
   - Resolved across 3 layers (**Workflow defaults → Project defaults → Requirement / Preset / Run overrides**), compiled into `DeliveryConfig` bindings, stage `when:` guards (cleanly bypassing skipped gates like `pr_signoff` or `plan_signoff`), and `{{param.<key>}}` prompt interpolation, then pinned immutably onto `Run.workflow_params` and `Run.workflow_yaml`.
-  - Selecting a Preset or toggling any Parameter in the Board **Start Task** or **Start Queued Requirement** modal updates the live `WorkflowStepsDag` preview immediately.
+  - Selecting a Preset or toggling any Parameter in the Board **Start Task** or Intake **Start Queued Requirement** modal updates the live `WorkflowStepsDag` preview immediately.
 - **First-Class Local & Non-GitHub Repositories (`fb-1bbd62e1`):**
   - Configure per-repository **Delivery Mode** (`auto` | `remote_pr` | `local_merge` | `local_branch`) under **Factory Hub → Projects → Edit Repo…**, previewed live via `GET /api/projects/{id}/effective-delivery`.
   - Pure local Changes complete at zero LLM token cost after `test_review`, and mixed-repo Changes (GitHub + local-only sibling repos) resolve `DeliveryMode` independently per repository.
@@ -465,7 +468,7 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
 
 ### 3.14 Multi-Change Story Anchoring & Board Subtask Cards (`fb-59f4c4b2` / Phase C2)
 - **Least-Advanced Parent Story Anchoring:**
-  - When a Story executes a multi-Change active Plan, the parent Story card stays anchored in the **earliest current unfinished Kanban column** across all non-superseded Changes (`queued` Changes count as **Implement** so **Intake** stays reserved for unstarted Requirements). Faster sibling Changes never pull the Story ahead prematurely, genuine workflow backtracking (such as `backtrack_implement` or PR review fixes) moves the Story accurately back to **Implement**, and once all live Changes are merged any remaining post-Change workflow stages (such as `doc`) govern placement until the Run completes and enters **Done**.
+  - When a Story executes a multi-Change active Plan, the parent Story card stays anchored in the **earliest current unfinished Kanban column** across all non-superseded Changes (`queued` Changes count as **Implement** so the **Intake** column stays reserved for started Runs awaiting intake). Faster sibling Changes never pull the Story ahead prematurely, genuine workflow backtracking (such as `backtrack_implement` or PR review fixes) moves the Story accurately back to **Implement**, and once all live Changes are merged any remaining post-Change workflow stages (such as `doc`) govern placement until the Run completes and enters **Done**.
 - **Chamfered Subtask (Change) Sub-Cards & 3-Mode Board Toggle:**
   - Use the Board toolbar **Subtasks** toggle (persisted in `localStorage`) to choose between **Selected Story** *(default — automatically displays chamfered Change sub-cards across their individual columns whenever a Story is open in the side drawer)*, **All** *(expands all multi-Change Stories)*, or **Stories Only** *(high-level collapsed view)*, plus a per-Story `N/M subtasks` toggle button directly on every multi-Change Story card.
 
