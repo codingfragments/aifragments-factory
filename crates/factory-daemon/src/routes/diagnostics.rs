@@ -342,6 +342,7 @@ pub(super) async fn post_unblock_run(
                 run_id.clone(),
                 InterveneRunRequest {
                     action,
+                    change_id: None,
                     note: req.reason,
                 },
                 None,

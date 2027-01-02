@@ -1291,6 +1291,10 @@ pub struct UnblockRunResponse {
 #[ts(export)]
 pub struct InterveneRunRequest {
     pub action: InterveneAction,
+    // Pin external merge acceptance to one Change instead of selecting parent-first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub change_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub note: Option<String>,

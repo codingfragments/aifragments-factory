@@ -96,6 +96,11 @@ pub struct GateAdvanceFailure {
     pub safe_to_reopen_gate: bool,
 }
 
+enum StuckSelection<'a> {
+    Latest { allow_orphaned_queued: bool },
+    ExternalMerge { change_id: Option<&'a str> },
+}
+
 /// Trait-only Factory Orchestrator composing `NodeTransport`, `MultiplexerAdapter`,
 /// `HarnessAdapter`, `FactoryStore` (via short-lived `Mutex` guards — never held across `.await`),
 /// and `MemoryRepository` (RFC-003).
@@ -15694,6 +15699,21 @@ impl FactoryEngine {
         run_id: &str,
         allow_orphaned_queued: bool,
     ) -> EngineResult<StageAttempt> {
+        self.select_stuck_attempt(
+            store,
+            run_id,
+            StuckSelection::Latest {
+                allow_orphaned_queued,
+            },
+        )
+    }
+
+    fn select_stuck_attempt(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        selection: StuckSelection<'_>,
+    ) -> EngineResult<StageAttempt> {
         with_store(store, |s| {
             let run = s
                 .list_runs()?
@@ -15744,16 +15764,37 @@ impl FactoryEngine {
                     !blocked_scopes.contains(*scope)
                         && a.status == StageAttemptStatus::NeedsIntervention
                 })
-                .map(|(_, a)| *a)
-                .max_by_key(|a| a.started_at_ms)
-                .cloned();
-            if let Some(found) = direct_stuck {
+                .map(|(_, a)| *a);
+            if let StuckSelection::ExternalMerge { change_id } = selection {
+                let mut eligible = Vec::new();
+                for a in direct_stuck {
+                    if change_id.is_some() && a.change_id.as_deref() != change_id {
+                        continue;
+                    }
+                    if let Some((_, _, _, depth)) = Self::external_merge_target(s, &run, a)? {
+                        eligible.push((depth, a));
+                    }
+                }
+                return eligible
+                    .into_iter()
+                    .min_by_key(|&(depth, a)| (depth, a.started_at_ms, &a.id))
+                    .map(|(_, a)| a.clone())
+                    .ok_or_else(|| {
+                        EngineError::InvalidState(
+                            "no eligible external merge wait with merged ancestry".into(),
+                        )
+                    });
+            }
+            if let Some(found) = direct_stuck.max_by_key(|a| a.started_at_ms).cloned() {
                 return Ok(found);
             }
 
             // Item #12 (Deadlock escape hatch — strictly scoped to `RetryStage` so `SpawnController`
             // can NEVER leave a queued parent eligible for concurrent FIFO dispatch!):
-            if allow_orphaned_queued {
+            if let StuckSelection::Latest {
+                allow_orphaned_queued: true,
+            } = selection
+            {
                 let changes = s.list_changes(Some(run_id), None)?;
                 if let Some(orphan) = latest_by_scope
                     .into_iter()
@@ -15782,8 +15823,79 @@ impl FactoryEngine {
         })
     }
 
-    /// Only waive the old head pin. Reuse the normal external-merge validator
-    /// with the operator-confirmed head for ownership, base, policy and lineage.
+    /// Use the sensor observation to identify exactly one PR, but derive stack
+    /// depth from current same-repository lineage, not historical parent_state.
+    fn external_merge_target(
+        s: &FactoryStore,
+        run: &Run,
+        stuck: &StageAttempt,
+    ) -> EngineResult<Option<(Change, ChangeRepoPr, Repository, usize)>> {
+        let (Some(cid), Some(reason)) = (
+            stuck.change_id.as_deref(),
+            stuck.intervention_reason.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if stuck.stage_kind != StageKind::Wait
+            || Self::resolve_wait_stage_for_retry(run, stuck).is_none()
+        {
+            return Ok(None);
+        }
+        let Some(plan) = s.get_active_plan(&run.id)? else {
+            return Ok(None);
+        };
+        let Some(change) = s
+            .list_changes(Some(&run.id), Some(&plan.id))?
+            .into_iter()
+            .find(|c| c.id == cid && c.status == ChangeStatus::NeedsIntervention)
+        else {
+            return Ok(None);
+        };
+        let mut prs = s.list_change_repo_prs(Some(cid))?.into_iter().filter(|p| {
+            p.run_id == run.id
+                && p.plan_id == plan.id
+                && change.target_repos.contains(&p.repo_id)
+                && p.pr_number.is_some_and(|n| {
+                    reason.starts_with(&format!("PR #{n} for repo `{}` merged into ", p.repo_slug))
+                })
+        });
+        let Some(pr) = prs.next() else {
+            return Ok(None);
+        };
+        let Some(repo) = s
+            .list_repositories()?
+            .into_iter()
+            .find(|r| r.id == pr.repo_id)
+        else {
+            return Ok(None);
+        };
+        let head = pr.remote_head_sha.as_deref().unwrap_or_default();
+        if prs.next().is_some()
+            || !pr.can_recover_external_head(head)
+            || !reason.contains(&format!("merged into `{}` (", repo.default_branch))
+            || !reason.ends_with(&format!("live_head=`{head}`, approved_green=true)"))
+        {
+            return Ok(None);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut parent = pr.parent_change_id.clone();
+        while let Some(id) = parent {
+            if !seen.insert(id.clone()) {
+                return Ok(None);
+            }
+            let Some(row) = s.list_change_repo_prs(Some(&id))?.into_iter().find(|p| {
+                p.run_id == run.id
+                    && p.plan_id == plan.id
+                    && p.repo_id == pr.repo_id
+                    && p.state == ChangePrState::Merged
+            }) else {
+                return Ok(None);
+            };
+            parent = row.parent_change_id;
+        }
+        Ok(Some((change, pr, repo, seen.len())))
+    }
+
     async fn confirm_operator_external_merge(
         &self,
         store: &Mutex<FactoryStore>,
@@ -15792,67 +15904,17 @@ impl FactoryEngine {
         stuck: &StageAttempt,
         note: Option<&str>,
     ) -> EngineResult<(ChangeRepoPr, Repository, String, RunComment)> {
-        let invalid = || {
-            EngineError::InvalidState(
-                "expected a stuck PR wait with external merge head drift".into(),
-            )
-        };
-        if stuck.stage_kind != StageKind::Wait || self.transport.node_id() != &run.node_id {
+        let invalid =
+            || EngineError::InvalidState("expected an eligible external merge wait".into());
+        let (change, pr, repo, _) =
+            with_store(store, |s| Self::external_merge_target(s, run, stuck))?
+                .ok_or_else(invalid)?;
+        if self.transport.node_id() != &run.node_id || repo.project_id != project.id {
             return Err(invalid());
         }
-        let cid = stuck.change_id.as_deref().ok_or_else(invalid)?;
-        let reason = stuck.intervention_reason.as_deref().ok_or_else(invalid)?;
-        let (change, pr, repo, parent) = with_store(store, |s| {
-            let plan = s.get_active_plan(&run.id)?.ok_or_else(invalid)?;
-            let change = s
-                .list_changes(Some(&run.id), Some(&plan.id))?
-                .into_iter()
-                .find(|c| c.id == cid && c.status == ChangeStatus::NeedsIntervention)
-                .ok_or_else(invalid)?;
-            let mut prs = s.list_change_repo_prs(Some(cid))?.into_iter().filter(|p| {
-                p.run_id == run.id
-                    && p.plan_id == plan.id
-                    && change.target_repos.contains(&p.repo_id)
-                    && p.state != ChangePrState::Merged
-                    && p.pr_number.is_some_and(|n| {
-                        reason.starts_with(&format!(
-                            "PR #{n} for repo `{}` merged into ",
-                            p.repo_slug
-                        ))
-                    })
-            });
-            let pr = prs.next().ok_or_else(invalid)?;
-            if prs.next().is_some() {
-                return Err(invalid());
-            }
-            let repo = s
-                .list_repositories()?
-                .into_iter()
-                .find(|r| r.id == pr.repo_id && r.project_id == project.id)
-                .ok_or_else(invalid)?;
-            let parent = if let Some(pid) = &pr.parent_change_id {
-                s.list_change_repo_prs(Some(pid))?
-                    .into_iter()
-                    .find(|p| p.run_id == run.id && p.plan_id == plan.id && p.repo_id == pr.repo_id)
-                    .map(|p| p.state)
-            } else {
-                None
-            };
-            Ok((change, pr, repo, parent))
-        })?;
-        let old = pr
-            .expected_head_sha
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(invalid)?;
-        let head = pr
-            .remote_head_sha
-            .as_deref()
-            .filter(|v| !v.trim().is_empty() && *v != old)
-            .ok_or_else(invalid)?;
-        if !reason.contains(&format!("live_head=`{head}`")) {
-            return Err(invalid());
-        }
+        let parent = pr.parent_change_id.as_ref().map(|_| ChangePrState::Merged);
+        let old = pr.expected_head_sha.as_deref().ok_or_else(invalid)?;
+        let head = pr.remote_head_sha.as_deref().ok_or_else(invalid)?;
         let number = pr.pr_number.ok_or_else(invalid)?;
         let path = crate::repo_resolver::resolve_change_pr_repo_path(
             &change,
@@ -15890,8 +15952,8 @@ impl FactoryEngine {
             .validate_live_external_merge_for_pr(&candidate, &repo, parent, &live, &path)
             .await?;
         let mut body = format!(
-            "Operator accepted external merge of {} PR #{number} into {} ({merge}); expected head changed from {old} to {head}.",
-            repo.slug, repo.default_branch
+            "Operator accepted external merge of {} PR #{number} into {} ({merge}); expected head {old}, confirmed head {head}, prior restack state {:?}.",
+            repo.slug, repo.default_branch, pr.restack_state
         );
         if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
             let remaining =
@@ -15929,6 +15991,7 @@ impl FactoryEngine {
             run_id,
             None,
             action,
+            None,
             note,
             llm_arch_report,
             docs_diff_artifact,
@@ -15944,6 +16007,7 @@ impl FactoryEngine {
         run_id: &str,
         audit_id: Option<&str>,
         action: InterveneAction,
+        change_id: Option<&str>,
         note: Option<&str>,
         llm_arch_report: Option<ArchCheckReport>,
         docs_diff_artifact: Option<&str>,
@@ -15982,11 +16046,15 @@ impl FactoryEngine {
                 })
             });
         }
-        let stuck_attempt = self.find_current_stuck_attempt_for_run_scoped(
-            store,
-            run_id,
-            action == InterveneAction::RetryStage,
-        )?;
+        let stuck_attempt = if action == InterveneAction::AcceptExternalMerge {
+            self.select_stuck_attempt(store, run_id, StuckSelection::ExternalMerge { change_id })?
+        } else {
+            self.find_current_stuck_attempt_for_run_scoped(
+                store,
+                run_id,
+                action == InterveneAction::RetryStage,
+            )?
+        };
         let (project, requirement, run, prior_attempts) = with_store(store, |s| {
             let (project, requirement, run, prior_attempts, _) =
                 load_run_context(s, run_id, &stuck_attempt.id)?;

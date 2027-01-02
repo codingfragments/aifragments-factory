@@ -121,7 +121,11 @@ impl FactoryClient {
         Self::decode_json(
             self.http
                 .post(url)
-                .json(&InterveneRunRequest { action, note })
+                .json(&InterveneRunRequest {
+                    action,
+                    note,
+                    change_id: None,
+                })
                 .send()
                 .await?,
         )
