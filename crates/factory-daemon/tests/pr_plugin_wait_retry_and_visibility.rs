@@ -1442,15 +1442,26 @@ impl PrSensorPlugin for PendingCiMergePlugin {
 
 #[tokio::test]
 async fn hybrid_external_merge_handles_pending_ci_under_solo_and_require_approved_policies() {
-    exercise_external_merge(false).await;
+    exercise_external_merge(MergeScenario::Policy).await;
 }
 
 #[tokio::test]
 async fn pure_update_advances_but_direct_push_requires_audited_external_merge_acceptance() {
-    exercise_external_merge(true).await;
+    exercise_external_merge(MergeScenario::HeadDrift).await;
 }
 
-async fn exercise_external_merge(head_drift: bool) {
+#[tokio::test]
+async fn external_merge_recovers_three_stacked_waits_parent_first() {
+    exercise_external_merge(MergeScenario::Stack).await;
+}
+
+enum MergeScenario {
+    Policy,
+    HeadDrift,
+    Stack,
+}
+
+async fn exercise_external_merge(scenario: MergeScenario) {
     let tmp = std::env::temp_dir().join(format!(
         "factoryd-hybrid-merge-{}",
         uuid::Uuid::new_v4().simple()
@@ -1676,7 +1687,164 @@ async fn exercise_external_merge(head_drift: bool) {
         }
     };
 
-    if head_drift {
+    if matches!(scenario, MergeScenario::Stack) {
+        let (run, root, _, now) =
+            setup_wait_run("stack", 1, RepoApprovalPolicy::AllowGreenWithoutReviewRule).await;
+        let ids = [root.clone(), "ch-middle".into(), "ch-leaf".into()];
+        let key = format!("control/restack_target_base/{repo_id}");
+        let mut pr = state
+            .store
+            .lock()
+            .unwrap()
+            .list_change_repo_prs(Some(&root))
+            .unwrap()
+            .remove(0);
+        pr.restack_state = RestackState::PushedPendingRetarget;
+        pr.pre_push_remote_sha = Some("abc1234".into());
+        pr.pending_push_head_sha.clone_from(&pr.expected_head_sha);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_change_repo_pr(&pr)
+            .unwrap();
+        state
+            .engine
+            .poll_external_waits_for_run(&state.store, &run, now)
+            .await
+            .unwrap();
+        {
+            let s = state.store.lock().unwrap();
+            let mut change = s.list_changes(Some(&run), None).unwrap().remove(0);
+            assert_eq!(change.status, ChangeStatus::NeedsIntervention);
+            let mut attempt = s
+                .list_stage_attempts(Some(&run))
+                .unwrap()
+                .into_iter()
+                .find(|a| a.change_id.as_ref() == Some(&root))
+                .unwrap();
+            s.upsert_task_memory_entry(&TaskMemoryEntry {
+                id: "checkpoint".into(),
+                run_id: run.clone(),
+                change_id: Some(root.clone()),
+                scope_kind: TaskMemoryScopeKind::Change,
+                mem_key: key.clone(),
+                revision: 1,
+                content: "main".into(),
+                content_sha256: "checkpoint".into(),
+                updated_at_ms: now,
+            })
+            .unwrap();
+            // Children were parked while their parents were still Open. Their historical
+            // reasons must not override the current, successfully integrated parent rows.
+            let mut child = pr.clone();
+            for i in 1..=2 {
+                let n = i + 1;
+                change.id.clone_from(&ids[i]);
+                change.slug = format!("ch-{n}");
+                change.branch_strategy = BranchStrategy::Stacked;
+                change.depends_on = vec![ids[i - 1].clone()];
+                s.upsert_change(&change).unwrap();
+                child.id = format!("pr-{n}");
+                child.change_id.clone_from(&ids[i]);
+                child.parent_change_id = Some(ids[i - 1].clone());
+                child.pr_number = Some(n as u32);
+                child.branch = format!("factory/ch-{n}");
+                child.pr_url = Some(format!("https://git.example.org/org/app/pull/{n}"));
+                child.restack_state = if i == 1 {
+                    RestackState::Pending
+                } else {
+                    RestackState::Idle
+                };
+                s.upsert_change_repo_pr(&child).unwrap();
+                attempt.id = format!("att-{n}");
+                attempt.change_id = Some(ids[i].clone());
+                attempt.started_at_ms += 1;
+                attempt.intervention_reason = Some(format!(
+                    "PR #{n} for repo `app` merged into `main` (expected `main`, parent_state=Some(Open), restack={:?}, live_head=`{}`, approved_green=true)",
+                    child.restack_state,
+                    child.remote_head_sha.as_ref().unwrap()
+                ));
+                s.upsert_stage_attempt(&attempt).unwrap();
+            }
+        }
+        let post = |action: &str, id: Option<&str>| {
+            let mut body = serde_json::json!({"action": action});
+            if let Some(id) = id {
+                body["change_id"] = id.into();
+            }
+            app.clone().oneshot(
+                Request::post(format!("/api/runs/{run}/intervene"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let accept = "accept_external_merge";
+        for (action, id, status) in [
+            ("abort", root.as_str(), StatusCode::BAD_REQUEST),
+            (accept, "../bad", StatusCode::BAD_REQUEST),
+            (accept, "absent", StatusCode::CONFLICT),
+            (accept, &ids[1], StatusCode::CONFLICT),
+            (accept, &ids[2], StatusCode::CONFLICT),
+        ] {
+            assert_eq!(post(action, Some(id)).await.unwrap().status(), status);
+        }
+        for blocked in [
+            RestackState::Conflict,
+            RestackState::RebasedPendingPush,
+            RestackState::Pending,
+            RestackState::Idle,
+        ] {
+            pr.restack_state = blocked;
+            state
+                .store
+                .lock()
+                .unwrap()
+                .upsert_change_repo_pr(&pr)
+                .unwrap();
+            assert_eq!(
+                post(accept, None).await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+        }
+        pr.restack_state = RestackState::PushedPendingRetarget;
+        state
+            .store
+            .lock()
+            .unwrap()
+            .upsert_change_repo_pr(&pr)
+            .unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let resp = post(accept, (i == 1).then_some(id.as_str())).await.unwrap();
+            let status = resp.status();
+            let result: serde_json::Value = json_body(resp).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let s = state.store.lock().unwrap();
+            let saved = s.list_change_repo_prs(Some(id)).unwrap().remove(0);
+            assert_eq!(saved.state, ChangePrState::Merged, "{result}");
+            assert_eq!(saved.restack_state, RestackState::Idle);
+            assert!(saved.pending_push_head_sha.is_none() && saved.pre_push_remote_sha.is_none());
+            assert!(
+                !s.list_task_memory_entries(&run, Some(id))
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.mem_key == key)
+            );
+            assert_eq!(s.list_run_comments(Some(&run)).unwrap().len(), i + 1);
+            assert!(
+                s.list_operator_audit(Some(&run))
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.outcome == "success"
+                        && a.attempt_id.as_deref() == result["attempt_id"].as_str())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return;
+    }
+
+    if matches!(scenario, MergeScenario::HeadDrift) {
         // Real integration commits: automatic branch update versus a direct unreviewed push.
         let git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1736,6 +1904,9 @@ async fn exercise_external_merge(head_drift: bool) {
             let mut row = pr();
             if let Some(prior) = prior_state {
                 row.state = prior;
+            }
+            if number == 123 {
+                row.restack_state = RestackState::PushedPendingRetarget;
             }
             row.expected_head_sha = Some(expected.clone());
             row.remote_head_sha = Some(expected.clone());
@@ -1809,6 +1980,7 @@ async fn exercise_external_merge(head_drift: bool) {
                             None,
                             None,
                             None,
+                            None,
                             None
                         )
                         .await
@@ -1816,6 +1988,7 @@ async fn exercise_external_merge(head_drift: bool) {
                 );
                 assert_eq!(pr().expected_head_sha.as_ref(), Some(&expected));
                 assert_eq!(pr().state, prior);
+                assert_eq!(pr().restack_state, row.restack_state);
                 {
                     let s = state.store.lock().unwrap();
                     assert!(s.list_run_comments(Some(&run)).unwrap().is_empty());

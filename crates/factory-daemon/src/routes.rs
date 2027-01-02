@@ -4643,6 +4643,15 @@ async fn intervene_locked(
 ) -> ApiResult<Json<InterveneRunResponse>> {
     let note = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
+    if let Some(id) = &req.change_id {
+        validate_safe_id(id, "change_id")?;
+        if req.action != InterveneAction::AcceptExternalMerge {
+            return Err(ApiError::BadRequest(
+                "change_id requires accept_external_merge".into(),
+            ));
+        }
+    }
+
     // P0 #7 & P1 #5: Validate closure reason BEFORE dispatching any abort commands, route
     // through `abort_run_holding_lock` with takeover veto, and surface any dispatch warnings!
     if req.action == InterveneAction::Abort {
@@ -4687,6 +4696,7 @@ async fn intervene_locked(
             &run_id,
             audit_id,
             req.action,
+            req.change_id.as_deref(),
             note,
             llm_arch,
             docs_diff.as_deref(),

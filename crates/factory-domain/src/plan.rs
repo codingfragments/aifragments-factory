@@ -306,12 +306,35 @@ impl ChangeRepoPr {
             && self.mergeable_state != Some(PrMergeableState::Conflicting)
     }
 
+    /// Local preconditions only. The caller must still verify merged ancestry,
+    /// final base, ownership, head and approval/check policy against the provider.
+    pub fn can_recover_external_head(&self, head: &str) -> bool {
+        let stacked = self.parent_change_id.is_some();
+        !matches!(
+            self.state,
+            ChangePrState::Merged | ChangePrState::ClosedWithoutMerge
+        ) && !head.trim().is_empty()
+            && self.remote_head_sha.as_deref() == Some(head)
+            && self.expected_head_sha.as_deref().is_some_and(|old| {
+                !old.trim().is_empty()
+                    && match self.restack_state {
+                        RestackState::Idle => stacked || old != head,
+                        RestackState::Pending => stacked,
+                        RestackState::PushedPendingRetarget => true,
+                        RestackState::RebasedPendingPush | RestackState::Conflict => false,
+                    }
+            })
+    }
+
     /// Prepare an operator-confirmed head for live policy validation and wait retry.
     /// Negative outcomes on the previous head are stale; this grants no approval.
     pub fn with_operator_external_head(&self, head: &str) -> Self {
         let mut candidate = self.clone();
         candidate.expected_head_sha = Some(head.into());
         candidate.remote_head_sha = Some(head.into());
+        candidate.restack_state = RestackState::Idle;
+        candidate.pending_push_head_sha = None;
+        candidate.pre_push_remote_sha = None;
         if matches!(
             self.state,
             ChangePrState::ChecksFailed | ChangePrState::ChangesRequested

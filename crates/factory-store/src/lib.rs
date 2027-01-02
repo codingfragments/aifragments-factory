@@ -4957,11 +4957,7 @@ impl FactoryStore {
                     || self.get_active_plan(&pr.run_id)?.map(|p| p.id) != Some(pr.plan_id.clone())
                     || pr.repo_id != repo.id
                     || !self.list_repositories()?.contains(repo)
-                    || pr.restack_state != RestackState::Idle
-                    || pr.state == ChangePrState::Merged
-                    || head.trim().is_empty()
-                    || pr.remote_head_sha.as_deref() != Some(head)
-                    || pr.expected_head_sha.as_deref() == Some(head)
+                    || !pr.can_recover_external_head(head)
                 {
                     return Err(StoreError::TransitionConflict(
                         "external merge target changed".into(),
@@ -4980,8 +4976,14 @@ impl FactoryStore {
                     ));
                 }
                 let mut synced = pr.with_operator_external_head(head);
+                synced.base_branch.clone_from(&repo.default_branch);
                 synced.updated_at_ms = retry.started_at_ms;
                 self.upsert_change_repo_pr(&synced)?;
+                self.delete_task_memory_entry_by_key(
+                    &pr.run_id,
+                    Some(&pr.change_id),
+                    &format!("control/restack_target_base/{}", pr.repo_id),
+                )?;
                 self.insert_run_comment(comment)?;
                 let pending: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM operator_audit_log WHERE id=?1 AND run_id=?2
