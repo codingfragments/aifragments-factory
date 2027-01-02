@@ -2,6 +2,7 @@
 import type { ChangePrState } from "./ChangePrState";
 import type { DeliveryMode } from "./DeliveryMode";
 import type { PrChecksSummary } from "./PrChecksSummary";
+import type { PrMergeableState } from "./PrMergeableState";
 import type { RestackState } from "./RestackState";
 
 /**
@@ -19,7 +20,7 @@ pr_title: string | null,
 /**
  * Optional CI check counts fetched via `pr.poll` (vendor-neutral, Track 2A).
  */
-checks_summary: PrChecksSummary | null, 
+checks_summary: PrChecksSummary | null, mergeable_state: PrMergeableState | null, 
 /**
  * Timestamp of the last completed or attempted PR poll (Track 2A).
  */

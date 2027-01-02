@@ -94,6 +94,7 @@ impl PrSensorPlugin for ToggleablePrPlugin {
     async fn poll_pr(&self, req: &PrPollRequest) -> PluginResult<PrPollResponse> {
         let approved = *self.approved_on_merge.lock().unwrap();
         Ok(PrPollResponse {
+            mergeable_state: None,
             events: vec![ExternalEvent::PrMerged {
                 change_id: req.change_id.clone(),
                 repo_id: req.repo_id.clone(),
@@ -414,6 +415,7 @@ async fn external_pr_plugin_surfaces_in_snapshot_and_wait_stage_retry_recovers_p
                 updated_at_ms: now_ms,
                 pr_title: None,
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 delivery_mode: Default::default(),
@@ -569,6 +571,7 @@ impl PrSensorPlugin for ScriptedPrPlugin {
         let mode = *self.mode.lock().unwrap();
         match mode {
             ScriptedPrMode::ClosedWithoutMerge => Ok(PrPollResponse {
+                mergeable_state: None,
                 events: vec![ExternalEvent::PrClosedWithoutMerge {
                     change_id: req.change_id.clone(),
                     repo_id: req.repo_id.clone(),
@@ -587,6 +590,7 @@ impl PrSensorPlugin for ScriptedPrPlugin {
                 review_status: None,
             }),
             ScriptedPrMode::OmittedLiveStateNoEvents => Ok(PrPollResponse {
+                mergeable_state: None,
                 events: vec![],
                 next_cursor_json: "{}".into(),
                 live_head_sha: Some("sha-head-2".into()),
@@ -601,6 +605,7 @@ impl PrSensorPlugin for ScriptedPrPlugin {
             ScriptedPrMode::MergedUnapproved | ScriptedPrMode::MergedApproved => {
                 let approved = matches!(mode, ScriptedPrMode::MergedApproved);
                 Ok(PrPollResponse {
+                    mergeable_state: None,
                     events: vec![ExternalEvent::PrMerged {
                         change_id: req.change_id.clone(),
                         repo_id: req.repo_id.clone(),
@@ -859,6 +864,7 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 updated_at_ms: now_ms,
                 pr_title: None,
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 delivery_mode: Default::default(),
@@ -891,6 +897,7 @@ async fn closed_pr_retry_re_escalates_stacked_merged_parent_stays_merged_and_con
                 updated_at_ms: now_ms,
                 pr_title: None,
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: None,
                 last_poll_error: None,
                 delivery_mode: Default::default(),
@@ -1403,6 +1410,7 @@ impl PrSensorPlugin for PendingCiMergePlugin {
             _ => vec![merged_ev],
         };
         Ok(PrPollResponse {
+            mergeable_state: None,
             events,
             next_cursor_json: "{}".into(),
             live_head_sha: Some(head.into()),
@@ -1610,6 +1618,7 @@ async fn exercise_external_merge(head_drift: bool) {
                     pr_url: Some(format!("https://git.example.org/org/app/pull/{pr_num}")),
                     pr_title: Some("Test PR".into()),
                     checks_summary: None,
+                    mergeable_state: None,
                     last_polled_at_ms: None,
                     last_poll_error: None,
                     expected_head_sha: Some("13a9413b5d5b4ff3cc0c29f9d5af5fad087c9b52".into()),

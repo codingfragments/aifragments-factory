@@ -337,9 +337,9 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms, mergeable_state
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
                  ON CONFLICT(id) DO UPDATE SET
                     delivery_mode = excluded.delivery_mode,
                     base_branch = excluded.base_branch,
@@ -347,6 +347,12 @@ impl FactoryStore {
                     pr_number = COALESCE(excluded.pr_number, change_repo_prs.pr_number),
                     pr_url = COALESCE(excluded.pr_url, change_repo_prs.pr_url),
                     pr_title = COALESCE(excluded.pr_title, change_repo_prs.pr_title),
+                    mergeable_state = CASE
+                        WHEN excluded.last_polled_at_ms IS NOT NULL
+                          OR excluded.expected_head_sha IS NOT change_repo_prs.expected_head_sha
+                        THEN excluded.mergeable_state
+                        ELSE COALESCE(excluded.mergeable_state, change_repo_prs.mergeable_state)
+                    END,
                     checks_summary_json = CASE
                         WHEN excluded.last_polled_at_ms IS NOT NULL THEN excluded.checks_summary_json
                         ELSE COALESCE(excluded.checks_summary_json, change_repo_prs.checks_summary_json)
@@ -393,6 +399,7 @@ impl FactoryStore {
                     pr.cursor_json,
                     pr.hidden_at_ms,
                     pr.updated_at_ms,
+                    pr.mergeable_state.as_ref().map(encode_enum).transpose()?,
                 ],
             )?;
             Ok(())
@@ -510,7 +517,7 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms, mergeable_state
              FROM change_repo_prs WHERE id = ?1",
         )?;
         let raw = stmt
@@ -525,14 +532,14 @@ impl FactoryStore {
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms, mergeable_state
              FROM change_repo_prs WHERE change_id = ?1 ORDER BY merge_order ASC, repo_slug ASC"
         } else {
             "SELECT id, run_id, plan_id, change_id, repo_id, repo_slug, delivery_mode, branch, base_branch,
                     merge_order, pr_number, pr_url, pr_title, checks_summary_json,
                     last_polled_at_ms, last_poll_error, expected_head_sha, remote_head_sha,
                     pre_push_remote_sha, pending_push_head_sha, parent_change_id, branch_point_sha,
-                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms
+                    restack_state, merge_commit_sha, state, cursor_json, hidden_at_ms, updated_at_ms, mergeable_state
              FROM change_repo_prs ORDER BY merge_order ASC, repo_slug ASC, id ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -4690,6 +4697,7 @@ fn map_change_repo_pr_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeRep
         cursor_json: row.get(25)?,
         hidden_at_ms: row.get(26)?,
         updated_at_ms: row.get(27)?,
+        mergeable_state: row.get(28)?,
     })
 }
 
@@ -4727,6 +4735,11 @@ fn decode_change_repo_pr_row(r: ChangeRepoPrRow) -> StoreResult<ChangeRepoPr> {
         state: decode_enum("change_repo_prs.state", &r.state)?,
         cursor_json: r.cursor_json,
         hidden_at_ms: r.hidden_at_ms,
+        mergeable_state: r
+            .mergeable_state
+            .as_deref()
+            .map(|state| decode_enum("change_repo_prs.mergeable_state", state))
+            .transpose()?,
         updated_at_ms: r.updated_at_ms,
     })
 }
@@ -4759,6 +4772,7 @@ struct ChangeRepoPrRow {
     state: String,
     cursor_json: String,
     hidden_at_ms: Option<i64>,
+    mergeable_state: Option<String>,
     updated_at_ms: i64,
 }
 

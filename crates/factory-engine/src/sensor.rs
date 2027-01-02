@@ -1309,7 +1309,7 @@ fn evaluate_verified_batch(
                     }
                 }
             }
-            ExternalEvent::PrMerged { .. } => {}
+            ExternalEvent::PrMerged { .. } | ExternalEvent::PrMergeConflict { .. } => {}
         }
     }
 
@@ -2056,6 +2056,7 @@ fn event_change_id(ev: &ExternalEvent) -> &str {
         ExternalEvent::PrReviewComment { change_id, .. }
         | ExternalEvent::PrChangesRequested { change_id, .. }
         | ExternalEvent::PrChecksFailed { change_id, .. }
+        | ExternalEvent::PrMergeConflict { change_id, .. }
         | ExternalEvent::PrApprovedAndGreen { change_id, .. }
         | ExternalEvent::PrMerged { change_id, .. }
         | ExternalEvent::PrClosedWithoutMerge { change_id, .. } => change_id,

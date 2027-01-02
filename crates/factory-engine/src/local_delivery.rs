@@ -413,6 +413,7 @@ where
                     worktree.branch, change.title
                 )),
                 checks_summary: None,
+                mergeable_state: None,
                 last_polled_at_ms: Some(now_ms),
                 last_poll_error: None,
                 expected_head_sha: Some(change_head_sha.clone()),
@@ -898,6 +899,7 @@ fn build_local_merged_record(
             change.title
         )),
         checks_summary: None,
+        mergeable_state: None,
         last_polled_at_ms: Some(now_ms),
         last_poll_error: None,
         expected_head_sha: Some(change_head_sha.to_string()),

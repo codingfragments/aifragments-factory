@@ -642,27 +642,48 @@ function fetchInlineReviewComments(prNumber, cwd) {
 	}
 }
 
+function mergeableState(pr) {
+	// A transient computation can coexist with a stale DIRTY status.
+	if (pr.mergeable === 'UNKNOWN') return 'unknown';
+	if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
+	if (pr.mergeStateStatus === 'BEHIND') return 'behind';
+	return pr.mergeable === 'MERGEABLE' ? 'clean' : 'unknown';
+}
+
 function handlePoll(params) {
 	const { change_id, repo_id, repo_path, pr_number, config } = params;
 	const ignoreAuthors = new Set((config && config.ignore_authors) || []);
-	const raw = runGh(
-		[
-			'pr',
-			'view',
-			String(pr_number),
-			'--json',
-			'title,state,baseRefName,headRefOid,mergeCommit,mergedBy,reviewDecision,reviews,comments,statusCheckRollup'
-		],
-		repo_path
-	);
-	const pr = JSON.parse(raw);
+	const fields = 'title,state,baseRefName,headRefOid,mergeCommit,mergedBy,reviewDecision,reviews,comments,statusCheckRollup,mergeable,mergeStateStatus';
+	const view = (selection) =>
+		JSON.parse(runGh(['pr', 'view', String(pr_number), '--json', selection], repo_path));
+	let pr;
+	try {
+		// Read the base SHA in the same snapshot, without another request per poll.
+		pr = view(`${fields},baseRefOid`);
+	} catch (err) {
+		if (!String(err.stderr).includes('baseRefOid')) throw err;
+		pr = view(fields);
+	}
+	const mergeability = mergeableState(pr);
 	const nowMs = Date.now();
 	const headSha = pr.headRefOid || '';
 	const baseBranch = pr.baseRefName || '';
 	const prTitle = typeof pr.title === 'string' && pr.title.trim() ? pr.title.trim() : null;
 	const events = [];
 
-	if (pr.state === 'MERGED' && pr.mergeCommit?.oid) {
+	if (pr.state === 'OPEN' && mergeability === 'conflicting') {
+		const suffix = pr.baseRefOid ? `:${pr.baseRefOid}` : '';
+		events.push({
+			type: 'pr_merge_conflict',
+			change_id,
+			repo_id,
+			pr_number,
+			external_event_id: `conflict:${pr_number}:${headSha}:${baseBranch}${suffix}`,
+			head_sha: headSha,
+			base_branch: baseBranch,
+			ts_ms: nowMs
+		});
+	} else if (pr.state === 'MERGED' && pr.mergeCommit?.oid) {
 		events.push({
 			type: 'pr_merged',
 			change_id,
@@ -881,7 +902,9 @@ function handlePoll(params) {
 			pr.reviewDecision === null);
 	const checksGreenAndApproved =
 		checksGreen &&
-		(pr.state === 'MERGED' ? reviewSatisfiedForMerged : reviewSatisfiedForOpen);
+		(pr.state === 'MERGED'
+			? reviewSatisfiedForMerged
+			: reviewSatisfiedForOpen && mergeability !== 'conflicting');
 
 	if (pr.state === 'OPEN' && checksGreenAndApproved) {
 		events.push({
@@ -910,6 +933,7 @@ function handlePoll(params) {
 		live_head_sha: headSha || null,
 		live_base_branch: baseBranch || null,
 		live_state: liveState,
+		mergeable_state: mergeability,
 		approved_and_green_for_head_and_base: checksGreenAndApproved,
 		pr_title: prTitle,
 		checks_summary: checksSummary,

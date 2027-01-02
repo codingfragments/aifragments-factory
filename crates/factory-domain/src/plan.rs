@@ -174,6 +174,18 @@ pub enum RestackState {
     Conflict,
 }
 
+/// Provider's mergeability assessment for the polled head and base.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PrMergeableState {
+    Clean,
+    Conflicting,
+    Behind,
+    #[default]
+    Unknown,
+}
+
 /// Per-repository PR state, stacked lineage, and crash-safe restack checkpoints (RFC-004 §5.2 & §7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -201,6 +213,8 @@ pub struct ChangeRepoPr {
     /// Optional CI check counts fetched via `pr.poll` (vendor-neutral, Track 2A).
     #[serde(default)]
     pub checks_summary: Option<PrChecksSummary>,
+    #[serde(default)]
+    pub mergeable_state: Option<PrMergeableState>,
     /// Timestamp of the last completed or attempted PR poll (Track 2A).
     #[serde(default)]
     #[ts(type = "number | null")]
@@ -289,6 +303,7 @@ impl ChangeRepoPr {
             live_head_sha,
             approved_and_green_for_head_and_base,
         ) && self.state == ChangePrState::Approved
+            && self.mergeable_state != Some(PrMergeableState::Conflicting)
     }
 
     /// Prepare an operator-confirmed head for live policy validation and wait retry.
@@ -456,6 +471,16 @@ pub enum ExternalEvent {
         #[ts(type = "number")]
         ts_ms: i64,
     },
+    PrMergeConflict {
+        change_id: String,
+        repo_id: String,
+        pr_number: u32,
+        external_event_id: String,
+        head_sha: String,
+        base_branch: String,
+        #[ts(type = "number")]
+        ts_ms: i64,
+    },
     PrApprovedAndGreen {
         change_id: String,
         repo_id: String,
@@ -497,6 +522,7 @@ impl ExternalEvent {
             Self::PrChangesRequested { .. } => "changes_requested",
             Self::PrReviewComment { .. } => "review_comment",
             Self::PrChecksFailed { .. } => "ci_failed",
+            Self::PrMergeConflict { .. } => "restack_conflict",
             Self::PrApprovedAndGreen { .. } => "approved_and_green",
         }
     }
@@ -509,7 +535,8 @@ impl ExternalEvent {
             Self::PrChangesRequested { .. } => 3,
             Self::PrReviewComment { .. } => 4,
             Self::PrChecksFailed { .. } => 5,
-            Self::PrApprovedAndGreen { .. } => 6,
+            Self::PrMergeConflict { .. } => 6,
+            Self::PrApprovedAndGreen { .. } => 7,
         }
     }
 
@@ -522,6 +549,9 @@ impl ExternalEvent {
                 external_event_id, ..
             }
             | Self::PrChecksFailed {
+                external_event_id, ..
+            }
+            | Self::PrMergeConflict {
                 external_event_id, ..
             }
             | Self::PrApprovedAndGreen {
@@ -541,6 +571,7 @@ impl ExternalEvent {
             Self::PrReviewComment { repo_id, .. }
             | Self::PrChangesRequested { repo_id, .. }
             | Self::PrChecksFailed { repo_id, .. }
+            | Self::PrMergeConflict { repo_id, .. }
             | Self::PrApprovedAndGreen { repo_id, .. }
             | Self::PrMerged { repo_id, .. }
             | Self::PrClosedWithoutMerge { repo_id, .. } => repo_id,
@@ -552,6 +583,7 @@ impl ExternalEvent {
             Self::PrReviewComment { pr_number, .. }
             | Self::PrChangesRequested { pr_number, .. }
             | Self::PrChecksFailed { pr_number, .. }
+            | Self::PrMergeConflict { pr_number, .. }
             | Self::PrApprovedAndGreen { pr_number, .. }
             | Self::PrMerged { pr_number, .. }
             | Self::PrClosedWithoutMerge { pr_number, .. } => *pr_number,
@@ -563,6 +595,7 @@ impl ExternalEvent {
             Self::PrReviewComment { head_sha, .. }
             | Self::PrChangesRequested { head_sha, .. }
             | Self::PrChecksFailed { head_sha, .. }
+            | Self::PrMergeConflict { head_sha, .. }
             | Self::PrApprovedAndGreen { head_sha, .. } => Some(head_sha.as_str()),
             Self::PrMerged { .. } | Self::PrClosedWithoutMerge { .. } => None,
         }
@@ -573,6 +606,7 @@ impl ExternalEvent {
             Self::PrReviewComment { ts_ms, .. }
             | Self::PrChangesRequested { ts_ms, .. }
             | Self::PrChecksFailed { ts_ms, .. }
+            | Self::PrMergeConflict { ts_ms, .. }
             | Self::PrApprovedAndGreen { ts_ms, .. }
             | Self::PrMerged { ts_ms, .. }
             | Self::PrClosedWithoutMerge { ts_ms, .. } => *ts_ms,

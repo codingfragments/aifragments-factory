@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use factory_domain::{
-    ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrReviewStatus,
-    RemoteRepoCandidate, RequirementPriority, classify_plugin_env_value, is_sensitive_env_key,
-    validate_credential_free_git_url,
+    ChangePrState, ExternalEvent, MergeMode, PluginEnvValueKind, PrChecksSummary, PrMergeableState,
+    PrReviewStatus, RemoteRepoCandidate, RequirementPriority, classify_plugin_env_value,
+    is_sensitive_env_key, validate_credential_free_git_url,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -94,6 +94,8 @@ pub struct PrPollResponse {
     /// Optional normalized CI check counts (Track 2A, vendor-neutral).
     #[serde(default)]
     pub checks_summary: Option<PrChecksSummary>,
+    #[serde(default)]
+    pub mergeable_state: Option<PrMergeableState>,
     /// Optional boolean indicating all observed CI checks are green with zero pending/failed checks.
     #[serde(default)]
     pub checks_green: Option<bool>,

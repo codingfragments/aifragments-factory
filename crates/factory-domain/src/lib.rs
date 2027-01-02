@@ -678,6 +678,7 @@ mod tests {
         StageSendInputResponse::export_all_to(&out_dir).expect("export StageSendInputResponse");
         RepoApprovalPolicy::export_all_to(&out_dir).expect("export RepoApprovalPolicy");
         PrChecksSummary::export_all_to(&out_dir).expect("export PrChecksSummary");
+        ExternalEvent::export_all_to(&out_dir).expect("export ExternalEvent");
         PrReviewStatus::export_all_to(&out_dir).expect("export PrReviewStatus");
         PrRegistryEntry::export_all_to(&out_dir).expect("export PrRegistryEntry");
         ListPrsResponse::export_all_to(&out_dir).expect("export ListPrsResponse");
@@ -897,6 +898,7 @@ mod tests {
             "ResolveGateResponse",
             "ResolvedPersona",
             "RestackState",
+            "PrMergeableState",
             "RestackTiming",
             "Run",
             "RunComment",
@@ -1096,6 +1098,7 @@ mod tests {
             updated_at_ms: 1,
             pr_title: None,
             checks_summary: None,
+            mergeable_state: None,
             last_polled_at_ms: None,
             last_poll_error: None,
             delivery_mode: Default::default(),
@@ -1179,6 +1182,8 @@ mod tests {
             "stale999",
             true
         ));
+        pr.mergeable_state = Some(PrMergeableState::Conflicting);
+        assert!(!pr.is_merge_eligible(Some(ChangePrState::Merged), "main", "main", "aaa111", true));
         assert!(pr.is_final_external_merge(
             Some(ChangePrState::Merged),
             "main",
@@ -1212,7 +1217,13 @@ mod tests {
         };
         assert_eq!(closed.transition_key(), "closed_without_merge");
         assert_eq!(approved.transition_key(), "approved_and_green");
-        assert!(closed.poll_precedence() < approved.poll_precedence());
+        let mut payload = serde_json::to_value(&approved).unwrap();
+        payload["type"] = "pr_merge_conflict".into();
+        let conflict: ExternalEvent = serde_json::from_value(payload).unwrap();
+        assert_eq!(conflict.transition_key(), "restack_conflict");
+        assert_eq!(conflict.head_sha(), Some("abc"));
+        assert!(closed.poll_precedence() < conflict.poll_precedence());
+        assert!(conflict.poll_precedence() < approved.poll_precedence());
 
         assert_eq!(
             HarnessEvent::resolve_stage_transition(StageVerdict::Pass, Some("re_discover")),
