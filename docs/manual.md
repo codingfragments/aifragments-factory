@@ -436,6 +436,20 @@ Custom Workflow v2 YAML (`version: 2`) exposes three primary configuration level
     - Under **`allow_green_without_review_rule` (Solo / Default):** a valid external merge is accepted immediately when CI checks are genuinely in progress (`pending > 0 && failed == 0`), while still failing closed on failed, cancelled, or unverifiable checks and `CHANGES_REQUESTED` / `REVIEW_REQUIRED`.
     - Under **`require_approved` (Strict):** when review is `APPROVED` and checks are genuinely in progress (`pending > 0 && failed == 0`), Factory keeps the `ExternalWait` open in `WaitingForExternal` (suppressing spurious review/check backtracks) and automatically advances once CI turns green — escalating to `NeedsIntervention` only if CI finishes non-green or unverifiable.
 
+#### When an open PR conflicts with its base
+
+The PR Registry, Stack Merge Queue, Board and task details show **Merge Conflict** for open PRs when a poll reports a Git conflict or a restack hits one. Look in **Attention** even if the run is still waiting for external checks or running. A conflict blocks Active Merge for that PR, pauses Merge Next for the stack and prevents stack promotion. Superseded plans and merged or closed PRs do not raise this warning.
+
+Set `delivery.rebase_on_main.auto_rebase_on_main_drift` in Workflow v2 (or bind a workflow parameter to `auto_rebase_on_main_drift`):
+
+- `on_conflict`: attempt a rebase when the PR sensor detects a conflict.
+- `on_merge`: also rebase eligible open standalone siblings when a Factory Change merges into the default branch. An external commit that merely leaves a PR behind does not trigger a rebase.
+- `never`: report conflicts but do not automatically rebase for main drift.
+
+Factory checks the remote head against its expected SHA and defers automation during Human Takeover. For a standalone PR it first tries a **0-token Git rebase** onto the fetched default branch in the worker worktree. A clean result is pushed with `--force-with-lease` and Factory updates the expected head. Normally the PR stays in review wait; `delivery.stacked.verify_after_restack: true` schedules `test_review` even for a clean rebase.
+
+If Git cannot apply the commits, inspect the Change’s `conflict_summary` task memory for the repository, branch, target base and conflicted files. With `delivery.conflict_policy.mode: harness_resolve`, the resolver and verifier run before review and repush (`conflict_resolve` → `merge_verify` → `test_review` → `push_pr`). Use `human_gate` to request operator input instead. Missing resolver stages or exhausted `conflict_resolve.max_retries` require intervention; the conflict summary is retained.
+
 ### 3.11 Workflow v2 Parameters & Presets + Local / Non-GitHub Repositories (`fb-0960371b`, `fb-1bbd62e1` / Track 2B)
 - **Typed Workflow Parameters & Named Presets (`fb-0960371b`):**
   - Core workflows (`feature-sdlc-v2`, `bugfix-fast-v2`) declare typed `parameters:` (`enum`, `bool`, `int`, `string`) and named `presets:` (`wait-per-pr`, `autopush-stacked`, `local-merge`, `local-branch`) while preserving all 10 built-in workflow IDs.

@@ -1,3 +1,4 @@
+import { isPrConflicting } from './board';
 import { activePlanPrsForRun, buildAttentionInbox } from './attention';
 import { buildTaskDisplaySummary, type TaskDisplaySummary } from './task-display';
 import type {
@@ -219,7 +220,7 @@ export function buildRunListRows(snapshot: FactorySnapshot): RunListRow[] {
 			(c) => !activePlan || c.plan_id === activePlan.id
 		);
 		const activePlanPrs = activePlanPrsForRun(snapshot, run.id);
-		const hasConflict = activePlanPrs.some((p) => p.restack_state === 'conflict');
+		const hasConflict = activePlanPrs.some(isPrConflicting);
 		const attempts = attemptsByRun.get(run.id) ?? [];
 		const pendingGates = pendingGatesByRun.get(run.id) ?? [];
 

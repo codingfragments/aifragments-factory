@@ -106,6 +106,15 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 		const sdkPr = rows.find((r) => r.pr.id === 'pr-gw-sdk')!;
 		expect(sdkPr.isActivePlan).toBe(true);
 		expect(sdkPr.canActiveMerge).toBe(true);
+		sdkPr.pr.mergeable_state = 'conflicting';
+		const conflictRows = buildPrRegistryRows(snap);
+		const conflict = conflictRows.find((r) => r.pr.id === sdkPr.pr.id)!;
+		expect(conflict.canActiveMerge).toBe(false);
+		expect(conflict.activeMergeBlockedReason).toMatch(/merge conflict/i);
+		expect(filterPrRows(conflictRows, {
+			projectId: 'all', bucket: 'attention', query: '', includeSuperseded: false
+		})).toContain(conflict);
+		sdkPr.pr.mergeable_state = null;
 		expect(sdkPr.activeMergeBlockedReason).toBeNull();
 		expect(sdkPr.stackDepth).toBe(0);
 
@@ -350,6 +359,9 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 
 		// Conflict pauses the stack queue cleanly AND blocks Merge Next across the entire stack (P1 #6)!
 		const webPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-web-sdk')!;
+		webPr.mergeable_state = 'conflicting';
+		expect(buildStackMergeQueues(snap).find((q) => q.runId === webPr.run_id)!.nextMergeableRow).toBeNull();
+		webPr.mergeable_state = null;
 		webPr.restack_state = 'conflict';
 		const paused = buildStackMergeQueues(snap).find((q) => q.runId === 'run-atlas-stacked-v2')!;
 		expect(paused.hasConflict).toBe(true);
@@ -470,6 +482,9 @@ describe('PR Registry helpers (#32 / Track 2A)', () => {
 
 		// Restack conflict blocks promotion immediately
 		const sdkPr = snap.change_repo_prs!.find((p) => p.id === 'pr-gw-sdk')!;
+		sdkPr.mergeable_state = 'conflicting';
+		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
+		sdkPr.mergeable_state = null;
 		sdkPr.restack_state = 'conflict';
 		expect(canPromoteRunToStacked(snap, runId).eligible).toBe(false);
 	});

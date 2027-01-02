@@ -1,4 +1,4 @@
-import { runNeedsAttention } from './board';
+import { currentPlanPrs, isPrConflicting, runNeedsAttention } from './board';
 import type { ChangeRepoPr, FactorySnapshot, Run } from './generated';
 import { formatFriendlyStageName } from './task-display';
 
@@ -40,9 +40,7 @@ export function activePlanPrsForRun(snapshot: FactorySnapshot, runId: string): C
 		.filter((p) => p.run_id === runId)
 		.sort((a, b) => b.version - a.version);
 	const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
-	return activePlan
-		? snapshot.change_repo_prs.filter((p) => p.run_id === runId && p.plan_id === activePlan.id)
-		: snapshot.change_repo_prs.filter((p) => p.run_id === runId);
+	return currentPlanPrs(snapshot, runId, activePlan);
 }
 
 /**
@@ -65,7 +63,7 @@ export function buildAttentionInbox(snapshot: FactorySnapshot): AttentionInboxIt
 			(g) => g.run_id === run.id && g.status === 'pending'
 		);
 		const runPrs = activePlanPrsForRun(snapshot, run.id);
-		const hasConflict = runPrs.some((p) => p.restack_state === 'conflict');
+		const hasConflict = runPrs.some(isPrConflicting);
 		if (!runNeedsAttention(run, pendingGates, runPrs)) continue;
 
 		const latestAttempt = snapshot.stage_attempts
@@ -91,7 +89,7 @@ export function buildAttentionInbox(snapshot: FactorySnapshot): AttentionInboxIt
 			tone = 'mauve';
 			priority = 1;
 		} else if (hasConflict) {
-			reasonLabel = 'Stacked PR restack conflict';
+			reasonLabel = 'Merge Conflict';
 			tone = 'red';
 			priority = 1;
 		} else if (pendingGates.length > 0) {
@@ -151,7 +149,7 @@ export function buildSidebarActiveRuns(
 		);
 		const runPrs = activePlanPrsForRun(snapshot, run.id);
 		const needsAttention = runNeedsAttention(run, pendingGates, runPrs);
-		const hasConflict = runPrs.some((p) => p.restack_state === 'conflict');
+		const hasConflict = runPrs.some(isPrConflicting);
 		const attentionTone: 'red' | 'mauve' | 'yellow' | null = !needsAttention
 			? null
 			: run.status === 'needs_intervention' || hasConflict

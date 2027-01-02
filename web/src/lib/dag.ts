@@ -1,3 +1,4 @@
+import { isPrConflicting } from './board';
 import type {
 	ArtifactRecord,
 	Change,
@@ -606,9 +607,9 @@ export function buildRunTaskDag(
 		for (const ch of planChanges) {
 			const chLaneId = `lane:change:${ch.id}`;
 			const chLaneY = nextLaneY;
-			const chPrs = allPrs.filter((p) => p.change_id === ch.id);
-			const chConflict = chPrs.some((p) => p.restack_state === 'conflict');
+			const chPrs = allPrs.filter((p) => p.change_id === ch.id && p.plan_id === plan.id);
 			const chSuperseded = isSuperseded || ch.status === 'superseded';
+			const chConflict = !chSuperseded && chPrs.some(isPrConflicting);
 			const chAttempts = allAttempts.filter((a) => a.change_id === ch.id);
 			const chCollapsed = chAttempts.length > 0 && collapsedChangeIds.has(ch.id);
 			lanes.push({
@@ -841,7 +842,9 @@ export function buildRunTaskDag(
 			changeCount: allChanges.length,
 			attemptCount: allAttempts.length,
 			backtrackCount,
-			conflictCount: allPrs.filter((p) => p.restack_state === 'conflict').length,
+			conflictCount: allPrs.filter(
+				(p) => planStatusById.get(p.plan_id) !== 'superseded' && isPrConflicting(p)
+			).length,
 			prCount: allPrs.length,
 			activeAgentCount
 		}

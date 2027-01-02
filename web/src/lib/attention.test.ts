@@ -1,6 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import { buildAttentionInbox, buildSidebarActiveRuns } from './attention';
+import { buildProjectSwimlanes, isPrConflicting } from './board';
+import { buildRunTaskDag } from './dag';
+import { buildRunListRows } from './runs-list';
 import { createStaticDemoSnapshot } from './demo-snapshot';
+
+describe('current-plan merge conflicts', () => {
+	it.each(['waiting_for_external', 'running'] as const)('surfaces an idle conflicting PR while %s', (status) => {
+		const snap = createStaticDemoSnapshot();
+		const pr = snap.change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		snap.runs.find((r) => r.id === pr.run_id)!.status = status;
+		snap.gates = snap.gates.filter((g) => g.run_id !== pr.run_id);
+		pr.mergeable_state = 'conflicting';
+		const card = buildProjectSwimlanes(snap)
+			.flatMap((lane) => Object.values(lane.byColumn).flat())
+			.find((c) => c.run.id === pr.run_id)!;
+		expect(card.hasConflict).toBe(true);
+		expect(card.subCards.find((c) => c.change.id === pr.change_id)?.hasConflict).toBe(true);
+		const row = buildRunListRows(snap).find((r) => r.run.id === pr.run_id)!;
+		expect(row.needsAttention).toBe(true);
+		expect(row.display.attentionBadge?.label).toBe('Merge Conflict');
+		expect(buildRunTaskDag(snap, pr.run_id)?.stats.conflictCount).toBe(1);
+		snap.plans.find((p) => p.id === pr.plan_id)!.status = 'superseded';
+		expect(buildRunTaskDag(snap, pr.run_id)?.stats.conflictCount).toBe(0);
+		expect(buildAttentionInbox(snap).some((i) => i.runId === pr.run_id)).toBe(false);
+	});
+
+	it('ignores stale terminal conflicts and non-conflict poll results', () => {
+		const pr = createStaticDemoSnapshot().change_repo_prs.find((p) => p.id === 'pr-gw-sdk')!;
+		for (const state of ['merged', 'closed_without_merge'] as const) {
+			expect(isPrConflicting({ ...pr, state, restack_state: 'conflict', mergeable_state: 'conflicting' })).toBe(false);
+		}
+		for (const mergeable_state of [null, 'clean', 'behind', 'unknown'] as const) {
+			expect(isPrConflicting({ ...pr, mergeable_state })).toBe(false);
+		}
+	});
+});
 
 describe('attention inbox & sidebar active runs (Track 1B PR 1)', () => {
 	it('prioritizes NeedsIntervention > PausedForTakeover > Pending Gate and excludes terminal/archived runs', () => {

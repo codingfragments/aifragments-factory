@@ -285,6 +285,20 @@ export function isAttentionStatus(status: RunStatus): boolean {
 	);
 }
 
+/** Call with current-plan PRs only; plan status lives on Plan, not ChangeRepoPr. */
+export function isPrConflicting(pr: ChangeRepoPr): boolean {
+	return (
+		pr.state !== 'merged' &&
+		pr.state !== 'closed_without_merge' &&
+		(pr.restack_state === 'conflict' || pr.mergeable_state === 'conflicting')
+	);
+}
+
+export function currentPlanPrs(snapshot: FactorySnapshot, runId: string, plan?: Plan): ChangeRepoPr[] {
+	if (plan?.status === 'superseded') return [];
+	return snapshot.change_repo_prs.filter((p) => p.run_id === runId && (!plan || p.plan_id === plan.id));
+}
+
 export function runNeedsAttention(
 	run: Run,
 	pendingGates: GateRecord[],
@@ -293,7 +307,7 @@ export function runNeedsAttention(
 	return (
 		isAttentionStatus(run.status) ||
 		pendingGates.length > 0 ||
-		prs.some((p) => p.restack_state === 'conflict')
+		prs.some(isPrConflicting)
 	);
 }
 
@@ -330,10 +344,8 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 			.slice()
 			.sort((a, b) => a.created_at_ms - b.created_at_ms || a.id.localeCompare(b.id));
 		const mergedChangeCount = changes.filter((c) => c.status === 'merged').length;
-		const prs = activePlan
-			? snapshot.change_repo_prs.filter((p) => p.run_id === run.id && p.plan_id === activePlan.id)
-			: snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
-		const hasConflict = prs.some((p) => p.restack_state === 'conflict');
+		const prs = currentPlanPrs(snapshot, run.id, activePlan);
+		const hasConflict = prs.some(isPrConflicting);
 
 		const changeLatestAttempts = new Map<string, StageAttempt>();
 		for (const att of attempts) {
@@ -349,7 +361,7 @@ export function buildProjectSwimlanes(snapshot: FactorySnapshot): ProjectSwimlan
 		const subCards: ChangeSubCardView[] = liveChanges.map((ch, idx) => {
 			const chAtt = changeLatestAttempts.get(ch.id);
 			const chPrs = prs.filter((p) => p.change_id === ch.id);
-			const chConflict = chPrs.some((p) => p.restack_state === 'conflict');
+			const chConflict = chPrs.some(isPrConflicting);
 			const chGates = pendingGates.filter((g) => {
 				const att = attempts.find((a) => a.id === g.attempt_id);
 				return att?.change_id === ch.id;
@@ -447,10 +459,7 @@ export function countTotalAttention(snapshot: FactorySnapshot): number {
 			.filter((p) => p.run_id === run.id)
 			.sort((a, b) => b.version - a.version);
 		const activePlan = runPlans.find((p) => p.status === 'active') ?? runPlans[0];
-		const prs = activePlan
-			? snapshot.change_repo_prs.filter((p) => p.run_id === run.id && p.plan_id === activePlan.id)
-			: snapshot.change_repo_prs.filter((p) => p.run_id === run.id);
-		return runNeedsAttention(run, pendingGates, prs);
+		return runNeedsAttention(run, pendingGates, currentPlanPrs(snapshot, run.id, activePlan));
 	}).length;
 }
 

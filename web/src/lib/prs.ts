@@ -1,3 +1,4 @@
+import { isPrConflicting } from './board';
 import { CONTROLLER_RECOVER_STAGE_ID, isLiveAttemptStatus } from './dag';
 import type {
 	ChangePrState,
@@ -311,6 +312,8 @@ export function buildPrRegistryRows(snapshot: FactorySnapshot): PrRegistryRow[] 
 			blockedReason = 'Blocked by a pending human gate';
 		} else if (activeNonWaitChangeIds.has(pr.change_id)) {
 			blockedReason = 'An active stage attempt is still in flight for this Change';
+		} else if (isPrConflicting(pr)) {
+			blockedReason = 'Merge conflict with the base branch';
 		} else if (pr.restack_state !== 'idle') {
 			blockedReason = `Waiting for restack (${pr.restack_state})`;
 		} else if (pr.parent_change_id && parentPr?.state !== 'merged') {
@@ -370,7 +373,7 @@ function matchesPrBucket(row: PrRegistryRow, bucket: PrStatusBucket): boolean {
 			return (
 				row.pr.state === 'checks_failed' ||
 				row.pr.state === 'changes_requested' ||
-				row.pr.restack_state === 'conflict' ||
+				(row.isActivePlan && isPrConflicting(row.pr)) ||
 				Boolean(row.pr.last_poll_error)
 			);
 		case 'merged':
@@ -651,7 +654,7 @@ export function buildStackMergeQueues(
 
 		const run = runById.get(runId);
 		const first = ordered[0];
-		const hasConflict = ordered.some((r) => r.pr.restack_state === 'conflict');
+		const hasConflict = ordered.some((r) => isPrConflicting(r.pr));
 		const hasPendingGate = pendingGatesByRun.has(runId);
 		const hasStackReviewOrCiBlocker =
 			ordered.some(
@@ -703,7 +706,7 @@ export function buildStackMergeQueues(
 			pauseReason = 'Paused for Human Takeover';
 			planWideBlocked = true;
 		} else if (hasConflict) {
-			pauseReason = 'Paused on restack merge conflict';
+			pauseReason = 'Paused on merge conflict';
 			planWideBlocked = true;
 		} else if (hasPendingGate) {
 			pauseReason = 'Waiting on pending human gate';
@@ -800,7 +803,7 @@ export function canPromoteRunToStacked(
 	const planPrs = (snapshot.change_repo_prs ?? []).filter(
 		(p) => p.run_id === runId && p.plan_id === activePlan.id
 	);
-	if (planPrs.some((p) => p.restack_state === 'conflict')) {
+	if (planPrs.some(isPrConflicting)) {
 		return { eligible: false, queuedCount: 0 };
 	}
 	const hasWaitingPredecessor = planChanges.some(
