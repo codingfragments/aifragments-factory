@@ -8,6 +8,7 @@
 		previewCanonicalMemoryPath,
 		type DurableMemoryLayer
 	} from '$lib/memory-docs';
+	import { templatePacks } from '$lib/memory-templates';
 	import { missionStore } from '$lib/store.svelte';
 
 	interface Props {
@@ -76,6 +77,7 @@
 				return r?.slug ?? scopeId;
 			}
 			case 'project_template':
+				return scopeId.trim();
 			case 'workflow_type':
 			case 'persona':
 				return scopeId;
@@ -242,6 +244,7 @@
 								class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono text-xs text-ctp-text disabled:opacity-60"
 							>
 								<option value="project">project (Project Memory)</option>
+								<option value="project_template">project_template (Project Template)</option>
 								<option value="repository">repository (Repository Memory)</option>
 								<option value="global">global (Global Factory Memory)</option>
 								<option value="workflow_type">workflow_type (Workflow Memory)</option>
@@ -258,6 +261,15 @@
 									value="global"
 									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base/60 px-2.5 py-1.5 font-mono text-xs text-ctp-subtext0"
 								/>
+							{:else if layerDraft === 'project_template'}
+								<input list="memory-template-slugs" placeholder="Choose or type a template slug"
+									readonly={Boolean(editing)} bind:value={scopeIdDraft}
+									class="w-full rounded-md border border-ctp-surface1 bg-ctp-base px-2.5 py-1.5 font-mono" />
+								<datalist id="memory-template-slugs">
+									{#each templatePacks(missionStore.snapshot.memory_docs).keys() as slug}
+										<option value={slug}></option>
+									{/each}
+								</datalist>
 							{:else if layerDraft === 'project'}
 								<select
 									disabled={Boolean(editing)}

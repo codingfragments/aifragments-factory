@@ -58,10 +58,21 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(filterMemoryProposals([approved], []).Open).toEqual([]);
 	});
 
-	it('covers all 6 RFC-004 orthogonal memory dimensions with governance tiers', () => {
+	it('filters packs by template scope or project subscription', () => {
+		const snap = createStaticDemoSnapshot();
+		const project = snap.projects[0];
+		project.memory_templates = ['ui'];
+		const ui = { ...snap.memory_docs[0], layer: 'project_template' as const, scope_id: 'ui' };
+		const packs = [ui, { ...ui, scope_id: 'api' }];
+		expect(filterMemoryDocsByScope([...packs, snap.memory_docs[0]], 'templates', snap)).toEqual(packs);
+		expect(filterMemoryDocsByScope(packs, `project:${project.id}`, snap)).toEqual([ui]);
+	});
+
+	it('covers all memory dimensions with governance tiers', () => {
 		expect(MEMORY_DIMENSIONS.map((d) => d.layer)).toEqual([
 			'global',
 			'project',
+			'project_template',
 			'repository',
 			'workflow_type',
 			'persona',
@@ -72,6 +83,8 @@ describe('Factory Hub view-model helpers (M1b PR 2)', () => {
 		expect(dimensionMetaFor('persona').governance).toBe('auto_with_awareness');
 
 		const snap = createStaticDemoSnapshot();
+		expect(dimensionMetaFor('project_template').governance).toBe('approval_gate');
+		snap.memory_docs.push({ ...snap.memory_docs[0], layer: 'project_template', source_kind: 'factory_repo' });
 		for (const dim of MEMORY_DIMENSIONS) {
 			const matching = filterMemoryDocs(snap.memory_docs, dim.layer, 'all');
 			expect(matching.length).toBeGreaterThanOrEqual(1);

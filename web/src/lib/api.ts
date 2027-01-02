@@ -16,6 +16,8 @@ import type {
 	DeleteHarnessProfileResponse,
 	DeleteNodeGroupResponse,
 	DeletePersonaResponse,
+	ApplyMemoryToProjectsRequest,
+	ApplyMemoryToProjectsResponse,
 	DeleteMemoryDocResponse,
 	DeletePluginProfileResponse,
 	DeleteProjectResponse,
@@ -591,6 +593,14 @@ export const factoryApi = {
 	): Promise<MemorySearchResponse> {
 		const params = new URLSearchParams({ q: query, limit: String(limit) });
 		return fetchJson<MemorySearchResponse>(`${base}/api/memory/search?${params.toString()}`, {
+			signal
+		});
+	},
+
+	async applyMemory(payload: ApplyMemoryToProjectsRequest, base = DEFAULT_API_BASE, signal?: AbortSignal) {
+		return fetchJson<ApplyMemoryToProjectsResponse>(`${base}/api/memory/apply`, {
+			method: 'POST',
+			body: JSON.stringify(payload),
 			signal
 		});
 	},
