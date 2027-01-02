@@ -4915,6 +4915,94 @@ impl FactoryStore {
         retry_wait: &ExternalWait,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.retry_wait_atomic(
+            run_id,
+            stuck_attempt_id,
+            retry_attempt,
+            retry_wait,
+            now_ms,
+            |_| Ok(()),
+        )
+    }
+
+    /// Complete the middleware's pending audit in the same commit as the override,
+    /// even if the coordinator crashes before returning the HTTP response.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_external_merge_and_retry_wait_atomic(
+        &self,
+        stuck: &StageAttempt,
+        retry: &StageAttempt,
+        wait: &ExternalWait,
+        pr: &ChangeRepoPr,
+        repo: &Repository,
+        head: &str,
+        comment: &RunComment,
+        audit_id: &str,
+    ) -> StoreResult<()> {
+        self.retry_wait_atomic(
+            &stuck.run_id,
+            &stuck.id,
+            retry,
+            wait,
+            retry.started_at_ms,
+            |tx| {
+                if pr.run_id != stuck.run_id
+                    || stuck.change_id.as_ref() != Some(&pr.change_id)
+                    || self.get_change_repo_pr(&pr.id)?.as_ref() != Some(pr)
+                    || self.get_active_plan(&pr.run_id)?.map(|p| p.id) != Some(pr.plan_id.clone())
+                    || pr.repo_id != repo.id
+                    || !self.list_repositories()?.contains(repo)
+                    || pr.restack_state != RestackState::Idle
+                    || pr.state == ChangePrState::Merged
+                    || head.trim().is_empty()
+                    || pr.remote_head_sha.as_deref() != Some(head)
+                    || pr.expected_head_sha.as_deref() == Some(head)
+                {
+                    return Err(StoreError::TransitionConflict(
+                        "external merge target changed".into(),
+                    ));
+                }
+                if let Some(parent) = &pr.parent_change_id
+                    && !self.list_change_repo_prs(Some(parent))?.iter().any(|p| {
+                        p.run_id == pr.run_id
+                            && p.plan_id == pr.plan_id
+                            && p.repo_id == pr.repo_id
+                            && p.state == ChangePrState::Merged
+                    })
+                {
+                    return Err(StoreError::TransitionConflict(
+                        "external merge parent is not merged".into(),
+                    ));
+                }
+                let mut synced = pr.with_operator_external_head(head);
+                synced.updated_at_ms = retry.started_at_ms;
+                self.upsert_change_repo_pr(&synced)?;
+                self.insert_run_comment(comment)?;
+                let pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operator_audit_log WHERE id=?1 AND run_id=?2
+                 AND action='intervene:accept_external_merge' AND outcome='pending')",
+                    params![audit_id, pr.run_id],
+                    |r| r.get(0),
+                )?;
+                if !pending {
+                    return Err(StoreError::TransitionConflict(
+                        "missing external merge audit".into(),
+                    ));
+                }
+                self.finish_operator_audit(audit_id, 200, Some(&retry.id), None)
+            },
+        )
+    }
+
+    fn retry_wait_atomic(
+        &self,
+        run_id: &str,
+        stuck_attempt_id: &str,
+        retry_attempt: &StageAttempt,
+        retry_wait: &ExternalWait,
+        now_ms: i64,
+        on_retry: impl FnOnce(&Connection) -> StoreResult<()>,
+    ) -> StoreResult<()> {
         self.with_write_tx(|tx| {
             Self::assert_no_run_takeover_tx(tx, run_id)?;
             let meta: Option<(Option<String>, String)> = tx
@@ -4963,6 +5051,7 @@ impl FactoryStore {
             )?;
             self.upsert_stage_attempt(retry_attempt)?;
             self.upsert_external_wait(retry_wait)?;
+            on_retry(tx)?;
             if change_id.is_some() {
                 self.recompute_run_status_and_reason_for_changes_tx(
                     tx,

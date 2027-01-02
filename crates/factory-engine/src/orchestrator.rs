@@ -15638,6 +15638,133 @@ impl FactoryEngine {
         })
     }
 
+    /// Only waive the old head pin. Reuse the normal external-merge validator
+    /// with the operator-confirmed head for ownership, base, policy and lineage.
+    async fn confirm_operator_external_merge(
+        &self,
+        store: &Mutex<FactoryStore>,
+        project: &Project,
+        run: &Run,
+        stuck: &StageAttempt,
+        note: Option<&str>,
+    ) -> EngineResult<(ChangeRepoPr, Repository, String, RunComment)> {
+        let invalid = || {
+            EngineError::InvalidState(
+                "expected a stuck PR wait with external merge head drift".into(),
+            )
+        };
+        if stuck.stage_kind != StageKind::Wait || self.transport.node_id() != &run.node_id {
+            return Err(invalid());
+        }
+        let cid = stuck.change_id.as_deref().ok_or_else(invalid)?;
+        let reason = stuck.intervention_reason.as_deref().ok_or_else(invalid)?;
+        let (change, pr, repo, parent) = with_store(store, |s| {
+            let plan = s.get_active_plan(&run.id)?.ok_or_else(invalid)?;
+            let change = s
+                .list_changes(Some(&run.id), Some(&plan.id))?
+                .into_iter()
+                .find(|c| c.id == cid && c.status == ChangeStatus::NeedsIntervention)
+                .ok_or_else(invalid)?;
+            let mut prs = s.list_change_repo_prs(Some(cid))?.into_iter().filter(|p| {
+                p.run_id == run.id
+                    && p.plan_id == plan.id
+                    && change.target_repos.contains(&p.repo_id)
+                    && p.state != ChangePrState::Merged
+                    && p.pr_number.is_some_and(|n| {
+                        reason.starts_with(&format!(
+                            "PR #{n} for repo `{}` merged into ",
+                            p.repo_slug
+                        ))
+                    })
+            });
+            let pr = prs.next().ok_or_else(invalid)?;
+            if prs.next().is_some() {
+                return Err(invalid());
+            }
+            let repo = s
+                .list_repositories()?
+                .into_iter()
+                .find(|r| r.id == pr.repo_id && r.project_id == project.id)
+                .ok_or_else(invalid)?;
+            let parent = if let Some(pid) = &pr.parent_change_id {
+                s.list_change_repo_prs(Some(pid))?
+                    .into_iter()
+                    .find(|p| p.run_id == run.id && p.plan_id == plan.id && p.repo_id == pr.repo_id)
+                    .map(|p| p.state)
+            } else {
+                None
+            };
+            Ok((change, pr, repo, parent))
+        })?;
+        let old = pr
+            .expected_head_sha
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let head = pr
+            .remote_head_sha
+            .as_deref()
+            .filter(|v| !v.trim().is_empty() && *v != old)
+            .ok_or_else(invalid)?;
+        if !reason.contains(&format!("live_head=`{head}`")) {
+            return Err(invalid());
+        }
+        let number = pr.pr_number.ok_or_else(invalid)?;
+        let path = crate::repo_resolver::resolve_change_pr_repo_path(
+            &change,
+            &repo.id,
+            Some(&repo),
+            self.transport.kind() == TransportKind::Local,
+        )?;
+        let plugin = self
+            .require_pr_plugin_for_repo(Some(project), Some(&repo), Some(&path), &pr.repo_slug)
+            .await?;
+        let live = plugin
+            .poll_pr(&PrPollRequest {
+                change_id: cid.into(),
+                repo_id: repo.id.clone(),
+                repo_path: path.clone(),
+                pr_number: number,
+                cursor_json: "{}".into(),
+                config: serde_json::json!({}),
+            })
+            .await
+            .map_err(|e| {
+                EngineError::InvalidState(format!("cannot confirm external merge: {e}"))
+            })?;
+        if live.live_state != Some(ChangePrState::Merged)
+            || live.live_head_sha.as_deref() != Some(head)
+        {
+            return Err(EngineError::InvalidState(
+                "remote PR is not merged at the observed head".into(),
+            ));
+        }
+        let candidate = pr.with_operator_external_head(head);
+        let merge = self
+            .validate_live_external_merge_for_pr(&candidate, &repo, parent, &live, &path)
+            .await?;
+        let mut body = format!(
+            "Operator accepted external merge of {} PR #{number} into {} ({merge}); expected head changed from {old} to {head}.",
+            repo.slug, repo.default_branch
+        );
+        if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+            let remaining =
+                FactoryStore::MAX_RUN_COMMENT_CHARS.saturating_sub(body.chars().count());
+            body.extend(std::iter::once('\n').chain(note.chars()).take(remaining));
+        }
+        let comment = RunComment {
+            id: Uuid::new_v4().to_string(),
+            run_id: run.id.clone(),
+            requirement_id: run.requirement_id.clone(),
+            stage_id: Some(stuck.stage_id.clone()),
+            attempt_id: Some(stuck.id.clone()),
+            body,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let head = head.to_owned();
+        Ok((pr, repo, head, comment))
+    }
+
     /// Execute an explicit operator recovery action (`RetryStage`, `ReingestAndAdvance`, or
     /// `SpawnController`) strictly against a Run currently in `NeedsIntervention` (PR 0).
     #[allow(clippy::too_many_arguments)]
@@ -15645,6 +15772,31 @@ impl FactoryEngine {
         &self,
         store: &Mutex<FactoryStore>,
         run_id: &str,
+        action: InterveneAction,
+        note: Option<&str>,
+        llm_arch_report: Option<ArchCheckReport>,
+        docs_diff_artifact: Option<&str>,
+        memory_proposals_json: Option<&str>,
+    ) -> EngineResult<InterveneRunResponse> {
+        self.intervene_run_audited(
+            store,
+            run_id,
+            None,
+            action,
+            note,
+            llm_arch_report,
+            docs_diff_artifact,
+            memory_proposals_json,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn intervene_run_audited(
+        &self,
+        store: &Mutex<FactoryStore>,
+        run_id: &str,
+        audit_id: Option<&str>,
         action: InterveneAction,
         note: Option<&str>,
         llm_arch_report: Option<ArchCheckReport>,
@@ -15696,46 +15848,96 @@ impl FactoryEngine {
         })?;
 
         match action {
-            InterveneAction::RetryStage => {
+            InterveneAction::RetryStage | InterveneAction::AcceptExternalMerge => {
                 // Support explicit operator Retry Stage on `kind: wait` stages (e.g. `pr_review_wait`):
                 // opens a fresh `WaitingForExternal` attempt + pending `ExternalWait` and immediately
                 // triggers a sensor poll so already-merged PRs advance without waiting for the interval!
                 if let Some(wait_stage_spec) =
                     Self::resolve_wait_stage_for_retry(&run, &stuck_attempt)
                 {
+                    let accept = action == InterveneAction::AcceptExternalMerge;
                     let (retry_attempt, retry_wait) = build_wait_stage_and_external_wait(
                         &prior_attempts,
                         &run.id,
                         stuck_attempt.change_id.as_deref(),
                         &wait_stage_spec,
                         Some(&stuck_attempt.id),
-                        Some("operator_retry"),
+                        Some(if accept {
+                            "accept_external_merge"
+                        } else {
+                            "operator_retry"
+                        }),
                         now_ms,
                     )?;
-                    with_store(store, |s| {
-                        s.create_operator_wait_retry_attempt_atomic(
-                            &run.id,
-                            &stuck_attempt.id,
-                            &retry_attempt,
-                            &retry_wait,
-                            now_ms,
-                        )?;
-                        Ok(())
-                    })?;
+                    if accept {
+                        let audit_id = audit_id.ok_or_else(|| {
+                            EngineError::InvalidState(
+                                "external merge acceptance requires an audit entry".into(),
+                            )
+                        })?;
+                        let (pr, repo, head, comment) = self
+                            .confirm_operator_external_merge(
+                                store,
+                                &project,
+                                &run,
+                                &stuck_attempt,
+                                note,
+                            )
+                            .await?;
+                        with_store(store, |s| {
+                            s.accept_external_merge_and_retry_wait_atomic(
+                                &stuck_attempt,
+                                &retry_attempt,
+                                &retry_wait,
+                                &pr,
+                                &repo,
+                                &head,
+                                &comment,
+                                audit_id,
+                            )?;
+                            Ok(())
+                        })?;
+                    } else {
+                        with_store(store, |s| {
+                            s.create_operator_wait_retry_attempt_atomic(
+                                &run.id,
+                                &stuck_attempt.id,
+                                &retry_attempt,
+                                &retry_wait,
+                                now_ms,
+                            )?;
+                            Ok(())
+                        })?;
+                    }
                     if let Ok(mut guard) = self.wait_last_polled_ms.lock() {
                         guard.remove(&retry_wait.id);
                     }
-                    let triggered = self
-                        .poll_external_waits_for_run(store, &run.id, now_ms)
-                        .await
-                        .unwrap_or(0);
+                    // The override is already durable. Poll only its fresh wait, not
+                    // siblings, and distinguish a pending retry from advancement.
+                    let triggered = if accept {
+                        matches!(
+                            self.poll_specific_external_wait_now(
+                                store,
+                                &run.id,
+                                &retry_wait.id,
+                                chrono::Utc::now().timestamp_millis()
+                            )
+                            .await,
+                            Ok(SensorEvaluationOutcome::TransitionTriggered { .. })
+                        )
+                    } else {
+                        self.poll_external_waits_for_run(store, &run.id, now_ms)
+                            .await
+                            .unwrap_or(0)
+                            > 0
+                    };
                     return Ok(InterveneRunResponse {
                         ok: true,
                         run_id: run.id,
                         action,
                         attempt_id: Some(retry_attempt.id),
                         gate_id: None,
-                        message: if triggered > 0 {
+                        message: if triggered {
                             format!(
                                 "Retried wait stage `{}` (attempt #{}) and immediately processed external sensor update",
                                 retry_attempt.stage_id, retry_attempt.attempt_no
@@ -15749,6 +15951,11 @@ impl FactoryEngine {
                     });
                 }
 
+                if action == InterveneAction::AcceptExternalMerge {
+                    return Err(EngineError::InvalidState(
+                        "external merge acceptance requires a PR review wait".into(),
+                    ));
+                }
                 self.teardown_stuck_attempt_pane_safe(store, &run.id, &stuck_attempt, now_ms)
                     .await?;
                 let (next_attempt_no, _max_r, persona, stage_label, board_column, base_prompt) =

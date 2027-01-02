@@ -291,6 +291,21 @@ impl ChangeRepoPr {
         ) && self.state == ChangePrState::Approved
     }
 
+    /// Prepare an operator-confirmed head for live policy validation and wait retry.
+    /// Negative outcomes on the previous head are stale; this grants no approval.
+    pub fn with_operator_external_head(&self, head: &str) -> Self {
+        let mut candidate = self.clone();
+        candidate.expected_head_sha = Some(head.into());
+        candidate.remote_head_sha = Some(head.into());
+        if matches!(
+            self.state,
+            ChangePrState::ChecksFailed | ChangePrState::ChangesRequested
+        ) {
+            candidate.state = ChangePrState::Open;
+        }
+        candidate
+    }
+
     /// Enforce the COMPLETE RFC-004 §5.2 Per-Repository Merge Eligibility Invariant for external
     /// merge integration: requires idle restack, parent integrated, final `repo_default_branch`,
     /// known matching `expected_head_sha` (absent expected SHA is rejected!), verified checks/approval,
