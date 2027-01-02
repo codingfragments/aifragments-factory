@@ -227,6 +227,7 @@ async fn rfc006_phase4_security_concurrency_dry_run_and_trusted_discovery() {
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             },
             &[Repository {

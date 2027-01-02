@@ -391,6 +391,7 @@ async fn phase_d4_cumulative_verification_report_footer_and_zero_inbound_worker_
                 default_harness_id: None,
                 pr_plugin_id: None,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })
@@ -823,6 +824,7 @@ async fn phase_d4_regression_matrix_hardening_and_edge_cases() {
                 default_harness_id: None,
                 pr_plugin_id: None,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: BTreeMap::new(),
                 created_at_ms: now,
             })

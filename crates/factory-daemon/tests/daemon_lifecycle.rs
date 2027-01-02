@@ -204,6 +204,7 @@ fn failed_bind_does_not_mutate_existing_queued_launch_intent_in_live_db() {
             pr_plugin_id: None,
             created_at_ms: 1,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: Default::default(),
         };
         let repo = Repository {

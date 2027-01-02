@@ -869,6 +869,7 @@ export class FactoryMissionStore {
 			);
 		}
 		const { project_id, plugin_id, dry_run } = payload;
+		if (!plugin_id) throw new Error('A tracker plugin is required for demo sync.');
 		const id = `demo-sync-${project_id}-${plugin_id}`;
 		const exists = this.snapshot.requirements.some((r) => r.id === id);
 		const item: Requirement = {

@@ -9,6 +9,145 @@ fn default_true() -> bool {
     true
 }
 
+fn empty_config() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectTrackerLink {
+    pub plugin_id: String,
+    #[serde(default = "empty_config")]
+    pub config: serde_json::Value,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub target_repo_ids: Vec<String>,
+    #[serde(default)]
+    pub preferred_workflow_id: Option<String>,
+    /// Include in bulk sync. Explicit single-project sync remains available.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrackerDiscoverRequest {
+    #[serde(default = "empty_config")]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TrackerFilterFieldKind {
+    SingleSelect,
+    MultiSelect,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrackerFilterOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrackerFilterFieldSpec {
+    pub key: String,
+    pub label: String,
+    pub kind: TrackerFilterFieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<TrackerFilterOption>,
+    #[serde(default)]
+    pub allow_custom: bool,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrackerDiscoverResponse {
+    pub supported: bool,
+    #[serde(default)]
+    pub fields: Vec<TrackerFilterFieldSpec>,
+    pub message: Option<String>,
+}
+
+/// Match credential keys regardless of case, separators or plugin-specific prefixes.
+pub fn is_tracker_secret_key(key: &str) -> bool {
+    let canonical = key
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect::<String>();
+    [
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "bearer",
+        "cookie",
+        "credential",
+        "privatekey",
+    ]
+    .iter()
+    .any(|needle| canonical.contains(needle))
+}
+
+pub fn validate_tracker_config(config: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    fn visit(value: &Value, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err("tracker config exceeds depth 8".into());
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if is_tracker_secret_key(key) {
+                        return Err(
+                            "tracker credentials must be configured in the plugin environment"
+                                .into(),
+                        );
+                    }
+                    visit(child, depth + 1)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    visit(child, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    if !config.is_object() {
+        return Err("tracker config must be a JSON object".into());
+    }
+    visit(config, 0)?;
+    if config.to_string().len() > 16 * 1024 {
+        return Err("tracker config exceeds 16 KiB".into());
+    }
+    Ok(())
+}
+
+pub fn validate_project_tracker_link(link: &ProjectTrackerLink) -> Result<(), String> {
+    crate::validate_safe_domain_id(&link.plugin_id, "tracker plugin ID")?;
+    if link.limit.is_some_and(|n| !(1..=500).contains(&n)) {
+        return Err("tracker limit must be between 1 and 500".into());
+    }
+    validate_tracker_config(&link.config)
+}
+
 /// Logical category of an out-of-process JSON-RPC 2.0 plugin profile (Phase D6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -500,6 +639,81 @@ pub fn matches_any_repo_pattern(patterns: &[String], candidates: &[String]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_config_enforces_recursive_keys_and_inclusive_bounds() {
+        use serde_json::json;
+        validate_tracker_config(
+            &json!({"project_key":"X", "states":["Todo"], "labels":[], "assignee":"me"}),
+        )
+        .unwrap();
+        for key in [
+            "API_Key",
+            "client-secret",
+            "Access.Token",
+            "password",
+            "passwd",
+            "Authorization",
+            "bearer",
+            "cookie",
+            "credentials",
+            "privateKey",
+        ] {
+            let error =
+                validate_tracker_config(&json!({"filters":[{key:"sensitive"}]})).unwrap_err();
+            assert!(!error.contains("sensitive"));
+        }
+        for bad in [json!(null), json!([]), json!(1), json!("{}")] {
+            assert!(validate_tracker_config(&bad).is_err());
+        }
+        let mut nested = json!(true);
+        for _ in 0..8 {
+            nested = json!({"child":nested});
+        }
+        validate_tracker_config(&nested).unwrap();
+        assert!(validate_tracker_config(&json!({"child":nested})).is_err());
+        let at_limit = "é".repeat((16384 - 8) / 2);
+        validate_tracker_config(&json!({"x":at_limit})).unwrap();
+        assert!(validate_tracker_config(&json!({"x":at_limit + "a"})).is_err());
+    }
+
+    #[test]
+    fn tracker_link_defaults_and_patch_semantics() {
+        use crate::{PreviewProjectTrackerRequest, SyncTrackerRequest, UpdateProjectRequest};
+        use serde_json::{from_value, json};
+        let mut link: ProjectTrackerLink = from_value(json!({"plugin_id":"tracker"})).unwrap();
+        assert!(link.enabled);
+        assert_eq!(link.config, json!({}));
+        validate_project_tracker_link(&link).unwrap();
+        let patch = |v| from_value::<UpdateProjectRequest>(v).unwrap().tracker_link;
+        assert_eq!(patch(json!({})), None);
+        assert_eq!(patch(json!({"tracker_link":null})), Some(None));
+        assert_eq!(
+            patch(json!({"tracker_link":link})),
+            Some(Some(link.clone()))
+        );
+        assert!(
+            from_value::<PreviewProjectTrackerRequest>(json!({}))
+                .unwrap()
+                .reset_cursor
+        );
+        assert!(
+            from_value::<SyncTrackerRequest>(json!({"project_id":"demo"}))
+                .unwrap()
+                .plugin_id
+                .is_none()
+        );
+        for n in [0, 1, 500, 501] {
+            link.limit = Some(n);
+            assert_eq!(
+                validate_project_tracker_link(&link).is_ok(),
+                (1..=500).contains(&n)
+            );
+        }
+        link.limit = None;
+        link.plugin_id.clear();
+        assert!(validate_project_tracker_link(&link).is_err());
+    }
 
     #[test]
     fn normalizes_ssh_and_https_remotes_and_matches_globs() {

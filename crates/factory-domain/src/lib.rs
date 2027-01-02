@@ -624,6 +624,14 @@ mod tests {
         MemorySearchResponse::export_all_to(&out_dir).expect("export MemorySearchResponse");
         PersonaActionResponse::export_all_to(&out_dir).expect("export PersonaActionResponse");
         DeletePersonaResponse::export_all_to(&out_dir).expect("export DeletePersonaResponse");
+        ProjectTrackerLink::export_all_to(&out_dir).expect("export ProjectTrackerLink");
+        TrackerDiscoverRequest::export_all_to(&out_dir).expect("export TrackerDiscoverRequest");
+        TrackerFilterFieldKind::export_all_to(&out_dir).expect("export TrackerFilterFieldKind");
+        TrackerFilterOption::export_all_to(&out_dir).expect("export TrackerFilterOption");
+        TrackerFilterFieldSpec::export_all_to(&out_dir).expect("export TrackerFilterFieldSpec");
+        TrackerDiscoverResponse::export_all_to(&out_dir).expect("export TrackerDiscoverResponse");
+        PreviewProjectTrackerRequest::export_all_to(&out_dir)
+            .expect("export PreviewProjectTrackerRequest");
         SyncTrackerRequest::export_all_to(&out_dir).expect("export SyncTrackerRequest");
         SyncTrackerResponse::export_all_to(&out_dir).expect("export SyncTrackerResponse");
         CommentTrackerPrLinkRequest::export_all_to(&out_dir)
@@ -998,6 +1006,13 @@ mod tests {
             "RequirementPriority",
             "RequirementWorkKind",
             "StartQueuedRequirementRequest",
+            "ProjectTrackerLink",
+            "TrackerDiscoverRequest",
+            "TrackerFilterFieldKind",
+            "TrackerFilterOption",
+            "TrackerFilterFieldSpec",
+            "TrackerDiscoverResponse",
+            "PreviewProjectTrackerRequest",
             "SyncTrackerRequest",
             "SyncTrackerResponse",
             "CommentTrackerPrLinkRequest",

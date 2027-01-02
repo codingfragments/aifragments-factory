@@ -1187,6 +1187,7 @@ mod tests {
             pr_plugin_id: None,
             created_at_ms: 1,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: Default::default(),
         };
         store.upsert_project(&custom_proj).unwrap();
@@ -1226,6 +1227,7 @@ mod tests {
             pr_plugin_id: None,
             created_at_ms: 2,
             memory_templates: Vec::new(),
+            tracker_link: None,
             workflow_param_defaults: Default::default(),
         };
         let repo = Repository {
@@ -1566,6 +1568,7 @@ mod tests {
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             })
             .unwrap();
@@ -4430,6 +4433,7 @@ mod tests {
                     pr_plugin_id: None,
                     created_at_ms: 700,
                     memory_templates: Vec::new(),
+                    tracker_link: None,
                     workflow_param_defaults: Default::default(),
                 })
                 .unwrap();
@@ -4855,6 +4859,7 @@ mod tests {
                 pr_plugin_id: None,
                 created_at_ms: 720,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             })
             .unwrap();
@@ -11757,6 +11762,7 @@ if (req.method === 'pr.poll') {{
                 pr_plugin_id: None,
                 created_at_ms: 1,
                 memory_templates: Vec::new(),
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             };
             let race_repo = Repository {

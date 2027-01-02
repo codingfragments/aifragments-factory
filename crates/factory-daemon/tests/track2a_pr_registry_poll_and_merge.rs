@@ -312,6 +312,7 @@ async fn track2a_pr_registry_poll_and_active_merge_enforce_all_invariants() {
         pr_plugin_id: None,
         created_at_ms: now_ms,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     };
     let repo = Repository {

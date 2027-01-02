@@ -1276,6 +1276,7 @@ async fn post_launch_stage(
         pr_plugin_id: None,
         created_at_ms: now_ms,
         memory_templates: Vec::new(),
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     };
     let repo_record = Repository {
@@ -2733,6 +2734,7 @@ async fn post_create_project(
         pr_plugin_id,
         created_at_ms: now_ms,
         memory_templates,
+        tracker_link: None,
         workflow_param_defaults: Default::default(),
     };
     if let Some(ref hid) = project.default_harness_id {
@@ -3516,7 +3518,12 @@ async fn post_sync_tracker_requirements(
             "sync limit must be between 1 and 500 (got {lim})"
         )));
     }
-    let plugin_id = req.plugin_id.trim().to_ascii_lowercase();
+    let plugin_id = req
+        .plugin_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     validate_safe_id(&plugin_id, "plugin_id")?;
     let plugin = state.tracker_plugin(&plugin_id).ok_or_else(|| {
         let avail = state.list_tracker_plugin_ids();
@@ -8006,6 +8013,12 @@ async fn put_update_project(
 ) -> ApiResult<Json<UpdateProjectResponse>> {
     validate_safe_id(&project_id, "project_id")?;
     let Json(mut req) = payload.map_err(|rej| ApiError::BadRequest(rej.body_text()))?;
+    // Do not accept bindings before the route can validate plugin and project references.
+    if req.tracker_link.is_some() {
+        return Err(ApiError::BadRequest(
+            "tracker link updates are not supported yet".into(),
+        ));
+    }
     if let Some(slugs) = &req.memory_templates {
         req.memory_templates = Some(normalize_templates(slugs)?);
     }

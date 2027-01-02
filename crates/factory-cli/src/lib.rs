@@ -3868,7 +3868,7 @@ async fn dispatch_inner(cli: FactoryCli) -> Result<i32, Box<dyn std::error::Erro
                     let resp = client
                         .sync_tracker_requirements(&SyncTrackerRequest {
                             project_id: args.project,
-                            plugin_id: args.plugin,
+                            plugin_id: Some(args.plugin),
                             config: serde_json::Value::Object(cfg_map),
                             limit: args.limit,
                             target_repo_ids: args.target_repos,

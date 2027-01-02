@@ -249,6 +249,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         sql: include_str!("../migrations/0025_ephemeral_runs.sql"),
         requires_fk_rebuild: false,
     },
+    MigrationSpec {
+        version: 26,
+        sql: include_str!("../migrations/0026_project_tracker_link.sql"),
+        requires_fk_rebuild: false,
+    },
 ];
 
 /// RAII guard restoring `PRAGMA foreign_keys = ON` after an outside-transaction table-rebuild migration.
@@ -265,6 +270,17 @@ pub const MAX_MEMORY_SEARCH_LIMIT: usize = 200;
 
 pub struct FactoryStore {
     conn: Connection,
+}
+
+fn tracker_link_json(project: &Project) -> StoreResult<Option<String>> {
+    project
+        .tracker_link
+        .as_ref()
+        .map(|link| {
+            validate_project_tracker_link(link).map_err(StoreError::CorruptRecord)?;
+            Ok(serde_json::to_string(link)?)
+        })
+        .transpose()
 }
 
 fn normalize_memory_templates(templates: &[String]) -> StoreResult<Vec<String>> {
@@ -584,14 +600,15 @@ impl FactoryStore {
     pub fn upsert_project(&self, project: &Project) -> StoreResult<()> {
         let params_json = serde_json::to_string(&project.workflow_param_defaults)?;
         self.conn.execute(
-            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json, tracker_link_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                slug = excluded.slug,
                name = excluded.name,
                workflow_id = excluded.workflow_id,
                memory_root = excluded.memory_root,
                memory_templates_json = excluded.memory_templates_json,
+               tracker_link_json = excluded.tracker_link_json,
                trust_project_pi = excluded.trust_project_pi,
                trust_project_workflows = excluded.trust_project_workflows,
                strict_arch_blocking = excluded.strict_arch_blocking,
@@ -614,6 +631,7 @@ impl FactoryStore {
                 params_json,
                 project.created_at_ms,
                 serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
+                tracker_link_json(project)?,
             ],
         )?;
         Ok(())
@@ -621,7 +639,7 @@ impl FactoryStore {
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json
+            "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, workflow_param_defaults_json, created_at_ms, memory_templates_json, tracker_link_json
              FROM projects ORDER BY created_at_ms ASC, id ASC",
         )?;
         let raw = collect_rows(stmt.query_map([], |row| {
@@ -640,6 +658,7 @@ impl FactoryStore {
                 row.get::<_, String>(11)?,
                 row.get::<_, i64>(12)?,
                 row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(14)?,
             ))
         })?)?;
         let mut out = Vec::with_capacity(raw.len());
@@ -658,9 +677,11 @@ impl FactoryStore {
             params_s,
             created_at_ms,
             templates_json,
+            link_json,
         ) in raw
         {
             out.push(Project {
+                tracker_link: link_json.as_deref().map(serde_json::from_str).transpose()?,
                 memory_templates: serde_json::from_str(&templates_json)?,
                 id,
                 slug,
@@ -775,6 +796,9 @@ impl FactoryStore {
                     .map_err(StoreError::CorruptRecord)?;
                 project.workflow_id = wf.to_string();
             }
+            if let Some(link) = &req.tracker_link {
+                project.tracker_link.clone_from(link);
+            }
             if let Some(templates) = &req.memory_templates {
                 project.memory_templates = normalize_memory_templates(templates)?;
             }
@@ -869,7 +893,8 @@ impl FactoryStore {
                      default_harness_id = ?9,
                      pr_plugin_id = ?10,
                      workflow_param_defaults_json = ?11,
-                     memory_templates_json = ?12
+                     memory_templates_json = ?12,
+                     tracker_link_json = ?13
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -884,6 +909,7 @@ impl FactoryStore {
                     project.pr_plugin_id,
                     params_json,
                     serde_json::to_string(&project.memory_templates)?,
+                    tracker_link_json(&project)?,
                 ],
             )?;
             if let Some(docs) = synced_memory_docs {
@@ -6082,8 +6108,8 @@ impl FactoryStore {
                 }
             }
             tx.execute(
-                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO projects (id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json, tracker_link_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     project.id,
                     project.slug,
@@ -6097,6 +6123,7 @@ impl FactoryStore {
                     project.pr_plugin_id,
                     project.created_at_ms,
                     serde_json::to_string(&normalize_memory_templates(&project.memory_templates)?)?,
+                    tracker_link_json(project)?,
                 ],
             )?;
             for repo in repositories {
@@ -7171,7 +7198,7 @@ impl FactoryStore {
         self.with_write_tx(|tx| {
             let existing_proj: Option<Project> = tx
                 .query_row(
-                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json
+                    "SELECT id, slug, name, workflow_id, memory_root, trust_project_pi, trust_project_workflows, strict_arch_blocking, pr_auto_reply, default_harness_id, pr_plugin_id, created_at_ms, memory_templates_json, tracker_link_json
                      FROM projects WHERE slug = ?1",
                     params![default_project.slug],
                     |row| {
@@ -7189,6 +7216,7 @@ impl FactoryStore {
                             pr_plugin_id: row.get(10)?,
                             created_at_ms: row.get(11)?,
                             memory_templates: serde_json::from_str(&row.get::<_,String>(12)?).map_err(|err| rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(err)))?,
+                            tracker_link: row.get::<_,Option<String>>(13)?.as_deref().map(serde_json::from_str).transpose().map_err(|err| rusqlite::Error::FromSqlConversionFailure(13, rusqlite::types::Type::Text, Box::new(err)))?,
                             workflow_param_defaults: Default::default(),
                         })
                     },
@@ -9250,6 +9278,77 @@ mod tests {
     }
 
     #[test]
+    fn project_tracker_round_trip_redaction_and_secret_rejection() {
+        let store = FactoryStore::open_in_memory().unwrap();
+        demo::seed_demo(&store).unwrap();
+        let mut project = store.list_projects().unwrap().remove(0);
+        assert!(project.tracker_link.is_none());
+        let link: ProjectTrackerLink = serde_json::from_value(serde_json::json!({
+            "plugin_id":"tracker", "enabled":false, "limit":20,
+            "config":{"project_key":"demo", "filters":[{"repo_path":"/Users/local/work"}]}
+        }))
+        .unwrap();
+        let settings = |link| UpdateProjectRequest {
+            tracker_link: Some(link),
+            ..Default::default()
+        };
+        store
+            .update_project_settings(&project.id, &settings(Some(link.clone())))
+            .unwrap();
+        project.tracker_link = Some(link);
+        store
+            .update_project_settings(&project.id, &UpdateProjectRequest::default())
+            .unwrap();
+        assert_eq!(store.list_projects().unwrap()[0], project);
+        let created = FactoryStore::open_in_memory().unwrap();
+        created
+            .create_project_with_repositories(&project, &[])
+            .unwrap();
+        assert_eq!(
+            created.list_projects().unwrap()[0].tracker_link,
+            project.tracker_link
+        );
+        let mut bundle = store
+            .export_bundle(&portability::ExportBundleOptions {
+                entities: vec!["projects".into()],
+                with_deps: false,
+                redact_paths: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let redacted = bundle.data.projects[0].tracker_link.as_ref().unwrap();
+        assert_eq!(redacted.config["project_key"], "demo");
+        assert!(!redacted.config.to_string().contains("/Users/local"));
+        let imported = FactoryStore::open_in_memory().unwrap();
+        imported
+            .import_bundle(&bundle, &Default::default())
+            .unwrap();
+        assert_eq!(
+            imported.list_projects().unwrap()[0].tracker_link.as_ref(),
+            Some(redacted)
+        );
+        let mut invalid = redacted.clone();
+        invalid.config["filters"][0]["apiKey"] = "not allowed".into();
+        bundle.data.projects[0].tracker_link = Some(invalid.clone());
+        assert!(
+            imported
+                .import_bundle(&bundle, &Default::default())
+                .is_err()
+        );
+        assert!(store.upsert_project(&bundle.data.projects[0]).is_err());
+        assert!(
+            store
+                .update_project_settings(&project.id, &settings(Some(invalid)))
+                .is_err()
+        );
+        assert_eq!(store.list_projects().unwrap()[0], project);
+        store
+            .update_project_settings(&project.id, &settings(None))
+            .unwrap();
+        assert!(store.list_projects().unwrap()[0].tracker_link.is_none());
+    }
+
+    #[test]
     fn project_templates_round_trip_and_bulk_updates_are_atomic() {
         let store = FactoryStore::open_in_memory().unwrap();
         demo::seed_demo(&store).unwrap();
@@ -10581,6 +10680,7 @@ mod tests {
                 default_harness_id: None,
                 pr_plugin_id: None,
                 created_at_ms: 1,
+                tracker_link: None,
                 workflow_param_defaults: Default::default(),
             })
             .unwrap();
@@ -10997,6 +11097,8 @@ mod tests {
             .unwrap();
         assert_eq!(run.harness_id, "pi-gw");
         assert_eq!(run.node_id, NodeId("ssh-worker-1".into()));
+        // Migration 0026 leaves existing projects unlinked.
+        assert!(store.list_projects().unwrap()[0].tracker_link.is_none());
         // Migration 0025 must preserve populated legacy rows as permanent history.
         assert!(!run.ephemeral);
         assert!(
